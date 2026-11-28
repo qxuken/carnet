@@ -17,6 +17,7 @@ import { WidgetType, type EditorView } from '@codemirror/view';
 import type { PageEditor } from '../../wasm/carnet_web.js';
 import { inkCss, washCss } from '../colors';
 import { show, unshown } from '../pictures';
+import { checkSpelling, dictionaryRevision, learnedRanges } from './spelling';
 import { styleOfKey } from './styles';
 
 export type Run = [number, number, number, number, number];
@@ -71,9 +72,25 @@ function paint(el: HTMLElement, text: string, runs: Run[], pics: CellPic[], ctx:
   }
   el.textContent = '';
   let at = 0;
-  const plain = (to: number) => {
-    if (to > at) el.append(text.slice(at, to));
+  const exemptions = learnedRanges(text);
+  let nextExemption = 0;
+  const append = (parent: HTMLElement, start: number, end: number) => {
+    if (end <= start) return;
+    let pos = start;
+    while (nextExemption < exemptions.length && exemptions[nextExemption][1] <= start) nextExemption++;
+    for (let i = nextExemption; i < exemptions.length; i++) {
+      const [a, b] = exemptions[i];
+      if (a >= end) break;
+      if (pos < a) parent.append(text.slice(pos, a));
+      const word = document.createElement('span');
+      word.spellcheck = false;
+      word.textContent = text.slice(Math.max(a, start), Math.min(b, end));
+      parent.append(word);
+      pos = Math.min(b, end);
+    }
+    if (pos < end) parent.append(text.slice(pos, end));
   };
+  const plain = (to: number) => append(el, at, to);
   for (const [a, b, flags, mark, ink] of runs) {
     plain(a);
     if (flags & 32) {
@@ -97,7 +114,7 @@ function paint(el: HTMLElement, text: string, runs: Run[], pics: CellPic[], ctx:
     s.className = c.join(' ');
     if (ink) s.style.color = inkCss(ink);
     if (mark) s.style.backgroundColor = washCss(mark);
-    s.textContent = text.slice(a, b);
+    append(s, a, b);
     el.append(s);
     at = b;
   }
@@ -168,8 +185,10 @@ export class TableWidget extends WidgetType {
     super();
   }
 
+  readonly dictionary = dictionaryRevision();
+
   eq(o: TableWidget) {
-    return o.line === this.line && o.head === this.head && JSON.stringify(o.cells) === JSON.stringify(this.cells);
+    return o.dictionary === this.dictionary && o.line === this.line && o.head === this.head && JSON.stringify(o.cells) === JSON.stringify(this.cells);
   }
 
   toDOM() {
@@ -200,14 +219,18 @@ export class TableWidget extends WidgetType {
         if (!el || el.tagName !== tag) {
           const fresh = document.createElement(tag.toLowerCase()) as HTMLTableCellElement;
           fresh.contentEditable = 'true';
-          fresh.spellcheck = true;
           if (el) tr.replaceChild(fresh, el);
           else tr.appendChild(fresh);
           el = fresh;
         }
         el.dataset.r = String(r);
         el.dataset.c = String(c);
-        const drawn = JSON.stringify(cell);
+        const checking = checkSpelling();
+        if (el.getAttribute('spellcheck') !== String(checking)) {
+          el.spellcheck = checking;
+          el.setAttribute('autocorrect', checking ? 'on' : 'off');
+        }
+        const drawn = this.dictionary + JSON.stringify(cell);
         // A cell an input method is composing in is left as it is.
         if (el.dataset.drawn !== drawn && el.dataset.composing !== '1') {
           paint(el, cell.t, cell.r, cell.p ?? [], this.ctx);

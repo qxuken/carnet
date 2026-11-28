@@ -33,7 +33,7 @@ def main [
     } else {
         [record --template ($env.CARNET_METAL_TEMPLATE? | default --empty "Metal System Trace")]
     }
-    for name in [KUI_FRAME_LATENCY KUI_FRAME_PACING KUI_WINDOW_AT KUI_SPECIALIZE KUI_ACQUIRE_THREAD CARNET_PERF_WINDOW] {
+    for name in [KUI_FRAME_LATENCY KUI_FRAME_PACING KUI_WINDOW_AT KUI_SPECIALIZE KUI_ACQUIRE_THREAD CARNET_PERF_WINDOW CARNET_PERF_SPELLCHECK CARNET_PERF_TYPING] {
         let value = ($env | get -o $name)
         if $value != null {
             $options = ($options | append [--env $"($name)=($value)"])

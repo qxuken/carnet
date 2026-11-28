@@ -1897,15 +1897,6 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "font-types"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b38ad915f6dadd993ced50848a8291a543bd41ca62bc10740d5e64e2ab4cfd7"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
-name = "font-types"
 version = "0.12.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
@@ -2245,7 +2236,7 @@ checksum = "c03d949a14aa089bbb282f7dd76a498a7f684428e4257202efc119ec010376f9"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "read-fonts 0.41.0",
+ "read-fonts",
  "smallvec",
 ]
 
@@ -2950,19 +2941,20 @@ dependencies = [
 
 [[package]]
 name = "kui-access"
-version = "0.1.0-alpha.83"
+version = "0.1.0-alpha.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e46fc7cdb19993f46499ef67f32262f2ec30d52236261cc2787761835d430"
+checksum = "946c79355cd9eb6ed0028ff10378e394b4e2ea6f350d725fef19f8c428c53868"
 dependencies = [
  "accesskit",
  "kui-core",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]
 name = "kui-channel"
-version = "0.1.0-alpha.83"
+version = "0.1.0-alpha.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b187f988ab4e5508258e33943659733b1c67895098f4dcede9f8c5a1a5f265a0"
+checksum = "c3e12c4e828a8eb2044f75a8b0b46d1634410a15aebff0a3a7412ca51a4e7433"
 dependencies = [
  "kui-value",
  "rustc-hash 2.1.3",
@@ -2970,9 +2962,9 @@ dependencies = [
 
 [[package]]
 name = "kui-core"
-version = "0.1.0-alpha.83"
+version = "0.1.0-alpha.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00d3efd7d9485f983d9bc7d296f0c31402ea2cf477cf53360959c2f36575c80e"
+checksum = "ca68c18913faabc3054c5132d5dbb1e0c9c965e8039bc996d36fd6f530663383"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2989,7 +2981,7 @@ dependencies = [
  "resvg",
  "rustc-hash 2.1.3",
  "self_cell",
- "skrifa 0.44.0",
+ "skrifa",
  "slotmap",
  "smallvec",
  "smol_str 0.3.6",
@@ -3003,9 +2995,9 @@ dependencies = [
 
 [[package]]
 name = "kui-derive"
-version = "0.1.0-alpha.83"
+version = "0.1.0-alpha.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af7cb5a615a0fd22bcaf519bda64e13db687aab39d2ebc27cdead5d7cb1702fb"
+checksum = "4f1c19ea35ef9ff4827d812ce563a7ee1c67539598725fe541c42c5280ddf1fc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3014,13 +3006,14 @@ dependencies = [
 
 [[package]]
 name = "kui-native"
-version = "0.1.0-alpha.83"
+version = "0.1.0-alpha.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24443483dfb54842fcc9c48f94cf4a6c03da4395243c038eb9ef499cedd6b87e"
+checksum = "b6c21bc511765798d813d6600dfc5089c1258b0359255f4fdfe5080608030b2d"
 dependencies = [
  "accesskit_winit",
  "arboard",
  "block2 0.6.2",
+ "cc",
  "fontdb",
  "gif",
  "image",
@@ -3038,12 +3031,14 @@ dependencies = [
  "png 0.18.1",
  "pollster 1.0.1",
  "rfd",
+ "spellkit",
  "sys-locale",
  "tempfile",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-plasma",
+ "windows",
  "windows-sys 0.52.0",
  "winit",
  "x11rb",
@@ -3051,21 +3046,21 @@ dependencies = [
 
 [[package]]
 name = "kui-trace"
-version = "0.1.0-alpha.83"
+version = "0.1.0-alpha.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b08ae8e0e8bef538c80f45b9321eedaff6d9d9a348a26190d1978caee2323401"
+checksum = "296e418444085da58cc0ebaa19f99676474e46e79bef7835eb655958d0ac9d2b"
 
 [[package]]
 name = "kui-value"
-version = "0.1.0-alpha.83"
+version = "0.1.0-alpha.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a98682cb39ea5584436bb194cfccf346227fbc41b4899ef9c9e953f1e8b8d023"
+checksum = "721f8b8166fcf88286e9203ba6d1db2c558a792905db88bc31b8bd0faff6d365"
 
 [[package]]
 name = "kui-wgpu"
-version = "0.1.0-alpha.83"
+version = "0.1.0-alpha.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43bba1453e99f8b2651d81ce5d3cbca28bb55d8af51dfccdc3e0ccad6e46e59d"
+checksum = "9a42f15dc2b3f7422882cde84d0f01231047233d210b316e95eac61fdc3be8ea"
 dependencies = [
  "bytemuck",
  "kui-core",
@@ -3758,8 +3753,8 @@ dependencies = [
  "block2 0.5.1",
  "libc",
  "objc2 0.5.3",
- "objc2-core-data",
- "objc2-core-image",
+ "objc2-core-data 0.2.2",
+ "objc2-core-image 0.2.2",
  "objc2-foundation 0.2.2",
  "objc2-quartz-core 0.2.2",
 ]
@@ -3772,9 +3767,15 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
+ "objc2-cloud-kit 0.3.2",
+ "objc2-core-data 0.3.2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-core-image 0.3.2",
+ "objc2-core-text",
+ "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
 ]
@@ -3816,6 +3817,17 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-cloud-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -3865,6 +3877,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-data"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b402a653efbb5e82ce4df10683b6b28027616a2715e90009947d50b8dd298fa"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3903,6 +3926,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-image"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-core-location"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3912,6 +3945,31 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-contacts",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-core-text"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+]
+
+[[package]]
+name = "objc2-core-video"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -4048,9 +4106,9 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.5.1",
  "objc2 0.5.3",
- "objc2-cloud-kit",
- "objc2-core-data",
- "objc2-core-image",
+ "objc2-cloud-kit 0.2.2",
+ "objc2-core-data 0.2.2",
+ "objc2-core-image 0.2.2",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
  "objc2-link-presentation",
@@ -4803,22 +4861,12 @@ dependencies = [
 
 [[package]]
 name = "read-fonts"
-version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b634fabf032fab15307ffd272149b622260f55974d9fad689292a5d33df02e5"
-dependencies = [
- "bytemuck",
- "font-types 0.11.3",
-]
-
-[[package]]
-name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
 dependencies = [
  "bytemuck",
- "font-types 0.12.7",
+ "font-types",
  "once_cell",
 ]
 
@@ -5479,22 +5527,12 @@ dependencies = [
 
 [[package]]
 name = "skrifa"
-version = "0.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fbdfe3d2475fbd7ddd1f3e5cf8288a30eb3e5f95832829570cd88115a7434ac"
-dependencies = [
- "bytemuck",
- "read-fonts 0.37.0",
-]
-
-[[package]]
-name = "skrifa"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
 dependencies = [
  "bytemuck",
- "read-fonts 0.41.0",
+ "read-fonts",
 ]
 
 [[package]]
@@ -5581,6 +5619,20 @@ dependencies = [
  "hkdf 0.12.4",
  "rand_core 0.6.4",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "spellkit"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f97ed766830658f2855a0dff0ff3bfa89348617452b40d61121398b80753556"
+dependencies = [
+ "cfg-if",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "pkg-config",
+ "windows",
 ]
 
 [[package]]
@@ -5696,7 +5748,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.40.0",
+ "skrifa",
  "yazi",
  "zeno",
 ]

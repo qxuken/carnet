@@ -25,6 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use carnet_core::doc::{self, Block, Doc, Kind, ListStyle, Table};
 use carnet_sync::invite::InviteCode;
+use carnet_sync::session::Docs;
 use carnet_sync::vault::{self, FolderRefusal, Layout, Place};
 use carnet_sync::{Key, Newer, Origin, Replica, Revision, Version};
 
@@ -268,6 +269,39 @@ pub struct Store {
     vault_read: Option<(Version, Arc<Layout>)>,
 }
 
+/// A replica keeps history even when a file leaves the library. At login,
+/// offer the files in this folder and resume incoming rooms awaiting a file.
+pub struct FolderDocs<'a> {
+    dir: &'a Path,
+    notes: &'a [Note],
+    replica: &'a mut Replica,
+}
+
+impl FolderDocs<'_> {
+    fn file_filter(&self) -> impl Fn(Key) -> bool + '_ {
+        let live: HashMap<_, _> = self.notes.iter().filter_map(|n| Some((n.key?, n.path.as_deref()?))).collect();
+        move |key| {
+            if let Some(path) = live.get(&key) {
+                return path.is_file();
+            }
+            self.replica.entry(key).is_some_and(|e| trashed_file(self.dir, &e.path).is_some())
+        }
+    }
+}
+
+impl Docs for FolderDocs<'_> {
+    fn rooms(&self) -> Vec<String> {
+        let present = self.file_filter();
+        let mut rooms = self.replica.rooms();
+        rooms.retain(|room| Key::parse(room).is_none_or(|key| self.replica.entry(key).is_none() || present(key)));
+        rooms
+    }
+
+    fn doc(&mut self, room: &str) -> &carnet_sync::NoteDoc {
+        self.replica.doc(room)
+    }
+}
+
 /// What sync has to tell the server of things gone (docs/SYNC.md §4): the
 /// notes deleted forever, whose rooms go, and the files no note shows
 /// any more (their blob ids, hex), which it may drop.
@@ -371,6 +405,14 @@ fn replica_dir(notes: &Path) -> Option<PathBuf> {
 
 const PINS: &str = ".pinned";
 const TRASH: &str = ".trash";
+
+/// A tracked file still in Deleted, relative to that directory.
+fn trashed_file<'a>(dir: &Path, rel: &'a str) -> Option<&'a str> {
+    let rest = rel.strip_prefix(TRASH)?.strip_prefix('/')?;
+    let path = Path::new(rest);
+    (path.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        && dir.join(rel).is_file()).then_some(rest)
+}
 /// Inside `.trash/`: where each thing in it came from, and when it went —
 /// a line each, `name in the trash`, tab, `folder`, tab, `its name there`,
 /// tab, `milliseconds since 1970`. What lets the Deleted folder put anything
@@ -1612,6 +1654,8 @@ impl Store {
         let mut out = Layout::default();
         for n in &self.notes {
             if let (Some(key), Some(path)) = (n.key, n.path.as_deref()) {
+                // A save can precede the folder watcher's removal event.
+                if !vault.notes.contains_key(&key) && !path.is_file() { continue; }
                 let stem = stem_of(path);
                 let titled = slug(n.display_title());
                 let name = match vault.notes.get(&key) {
@@ -1630,12 +1674,12 @@ impl Store {
                 if out.notes.contains_key(&key) {
                     continue;
                 }
-                let Some(rest) = r.entry(key).and_then(|e| e.path.strip_prefix(&format!("{TRASH}/")).map(str::to_string)) else {
+                let Some(rest) = r.entry(key).and_then(|e| trashed_file(&self.dir, &e.path)) else {
                     continue;
                 };
                 let (top, inner) = match rest.split_once('/') {
                     Some((t, i)) => (t.to_string(), Some(i.to_string())),
-                    None => (rest.clone(), None),
+                    None => (rest.to_string(), None),
                 };
                 let (from_folder, from_name, was_pinned) = origins.get(&top).map(|(f, n, _, p)| (f.clone(), n.clone(), *p)).unwrap_or_default();
                 let place = match inner {
@@ -1961,6 +2005,10 @@ impl Store {
     /// The replica's folder, where sync keeps what it knows beside it.
     pub fn replica_dir(&self) -> Option<PathBuf> {
         self.replica.as_ref().map(|r| r.dir().to_path_buf())
+    }
+
+    pub fn sync_docs(&mut self) -> Option<FolderDocs<'_>> {
+        Some(FolderDocs { dir: &self.dir, notes: &self.notes, replica: self.replica.as_mut()? })
     }
 
     /// Whether the vault doc took changes made here since last asked: what
@@ -2295,7 +2343,13 @@ impl Store {
     /// The notes whose files took a new text here since last asked: what
     /// sync sends.
     pub fn take_changed(&mut self) -> Vec<Key> {
-        std::mem::take(&mut self.changed)
+        let mut changed = std::mem::take(&mut self.changed);
+        // A file can leave after a save but before sync drains the queue.
+        if !changed.is_empty() && let Some(docs) = self.sync_docs() {
+            let present = docs.file_filter();
+            changed.retain(|key| present(*key));
+        }
+        changed
     }
 
     /// A replica copy of an unavailable note. The caller must wait for sync

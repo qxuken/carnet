@@ -76,8 +76,10 @@ impl Carnet {
             Msg::SetWindow { to } => s.translucent = to == 1,
             Msg::SetToolbar { to } => s.fade_tools = to == 1,
             Msg::SetFocus { to } => s.focus = to == 1,
+            Msg::SetSpellcheck { to } => s.spellcheck = to == 1,
             Msg::SetTypewriter { to } => s.typewriter = to == 1,
             Msg::SetLinkOpen { to } => s.link_open = page::LinkOpen::ALL[(to as usize).min(page::LinkOpen::ALL.len() - 1)],
+            Msg::SetWheelLimit { to } => s.max_wheel_acceleration = to.min(3) as u8 + 1,
             Msg::SetWheel { to } => s.wheel = Wheel::ALL[(to as usize).min(Wheel::ALL.len() - 1)],
             Msg::SetCheckUpdates { to } => s.check_updates = to == 1,
             Msg::OpenRelease => {
@@ -701,6 +703,10 @@ impl Carnet {
                 segmented(ui, l, "typewriter", &["Off", "On"], cur, |to| Msg::SetTypewriter { to });
             });
             rule(ui, l);
+            setting(ui, l, "Check spelling", Some("Underline misspelled words using the system dictionary"), |ui| {
+                segmented(ui, l, "spellcheck", &["Off", "On"], usize::from(s.spellcheck), |to| Msg::SetSpellcheck { to });
+            });
+            rule(ui, l);
             setting(ui, l, "Open links with", Some("How a link in a note opens while you write"), |ui| {
                 let cur = page::LinkOpen::ALL.iter().position(|h| *h == s.link_open).unwrap_or(0);
                 let cmd = if cfg!(target_os = "macos") { "\u{2318}-click" } else { "Ctrl-click" };
@@ -856,6 +862,9 @@ impl Carnet {
                 let cur = Wheel::ALL.iter().position(|w| *w == s.wheel).unwrap_or(0);
                 let names = Wheel::ALL.map(Wheel::name);
                 segmented(ui, l, "wheel", &names, cur, |to| Msg::SetWheel { to });
+            });
+            setting(ui, l, "Max wheel acceleration", Some("Maximum travel per notch during a fast spin"), |ui| {
+                segmented(ui, l, "wheel-limit", &["1×", "2×", "3×", "4×"], usize::from(s.max_wheel_acceleration - 1), |to| Msg::SetWheelLimit { to });
             });
         });
         if std::env::var_os("KUI_WHEEL").is_some() {

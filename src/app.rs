@@ -194,10 +194,12 @@ pub enum Msg {
     SetFocus { to: u64 },
     /// The caret's line: 0 wherever it is, 1 held near the middle.
     SetTypewriter { to: u64 },
+    SetSpellcheck { to: u64 },
     /// How links open: `page::LinkOpen::ALL`'s index.
     SetLinkOpen { to: u64 },
     /// How a wheel's notch scrolls: an index into `settings::Wheel::ALL`.
     SetWheel { to: u64 },
+    SetWheelLimit { to: u64 },
     /// Shows the library beside the page, or hides it.
     ToggleSidebar,
     /// The library shows the Deleted folder: what is in the trash.
@@ -457,6 +459,8 @@ pub enum Act {
     TrashPicked,
     /// The page's right-click menu (`page_action`).
     Page { what: String },
+    CorrectSpelling { index: u64 },
+    LearnSpelling,
     /// A folder's ("" the notes folder itself: "All notes").
     Folder { folder: String, what: String },
     /// A note's, by its id; moved into `folder`.
@@ -698,6 +702,7 @@ pub struct Carnet {
     cell_rects: HashMap<Slot, Rect>,
     table_columns: crate::table_layout::Cache,
     inline_layouts: HashMap<Slot, Rc<page_view::InlineLayout>>,
+    page_groups: page_view::PageGroups,
     table_views: HashMap<u64, page_view::TableView>,
     table_revision: i64,
     table_window: Option<(f32, f32)>,
@@ -730,6 +735,7 @@ pub struct Carnet {
 
     last_edit: Instant,
     pub error: Option<String>,
+    block_words: Vec<(std::rc::Weak<Block>, usize)>,
     words: (u64, u64, usize),
     /// Checklist progress of the open note, (done, all): kept with `words`.
     todos: Option<(usize, usize)>,
@@ -764,6 +770,7 @@ pub struct Carnet {
     /// A context menu to open on the next frame: the node it is about,
     /// where, and what.
     pending_menu: Option<(Key, Vec2, MenuFor)>,
+    spelling_menu: Option<page_view::PageMisspelling>,
     /// On a narrow window: the list of notes is showing, not a note.
     list_view: bool,
     /// The folder the library shows; `None` shows every note.
@@ -1110,6 +1117,7 @@ macro_rules! editor {
 }
 
 editor! {
+    page_groups: page_view::PageGroups,
     current: usize,
     unavailable_open: Option<std::path::PathBuf>,
     find: search_view::Find,
@@ -1146,6 +1154,7 @@ editor! {
     center_reveal: bool,
     paste_pending: bool,
     last_sort: Option<(u64, bool)>,
+    block_words: Vec<(std::rc::Weak<Block>, usize)>,
     words: (u64, u64, usize) = (u64::MAX, 0, 0),
     todos: Option<(usize, usize)>,
     styler: Styler,
@@ -1160,6 +1169,7 @@ editor! {
     picture_out: Option<(u32, u32, Vec<u8>)>,
     files_out: Option<Vec<String>>,
     pending_menu: Option<(Key, Vec2, MenuFor)>,
+    spelling_menu: Option<page_view::PageMisspelling>,
     list_view: bool,
     settings_open: bool,
     text_w: f32 = 600.0,
@@ -1386,6 +1396,7 @@ impl Carnet {
             cell_rects: HashMap::new(),
             table_columns: crate::table_layout::Cache::default(),
             inline_layouts: HashMap::new(),
+            page_groups: Default::default(),
             table_views: HashMap::new(),
             table_revision: 0,
             table_window: None,
@@ -1402,6 +1413,7 @@ impl Carnet {
             last_sort: None,
             last_edit: Instant::now(),
             error: None,
+            block_words: Vec::new(),
             words: (u64::MAX, 0, 0),
             todos: None,
             styler: Styler::default(),
@@ -1417,6 +1429,7 @@ impl Carnet {
             picture_out: None,
             files_out: None,
             pending_menu: None,
+            spelling_menu: None,
             list_view: false,
             folder: None,
             picked: Vec::new(),
@@ -2749,8 +2762,11 @@ impl Carnet {
 
     /// What a menu row chosen in window `here` asked for: a context
     /// menu's, or the bar's.
-    fn on_act(&mut self, act: Act, here: kui_native::WindowId) {
+    fn on_act(&mut self, act: Act, core: &mut Core) {
+        let here = core.env.window.id;
         let (id, what) = match act {
+            Act::CorrectSpelling { index } => return self.spelling_action(Some(index as usize), core),
+            Act::LearnSpelling => return self.spelling_action(None, core),
             Act::App { what } => return self.on_bar(&what, here),
             // A tool from the More menu.
             Act::Tool { at } => {
@@ -4273,9 +4289,11 @@ impl Carnet {
             | Msg::SetWindow { .. }
             | Msg::SetToolbar { .. }
             | Msg::SetFocus { .. }
+            | Msg::SetSpellcheck { .. }
             | Msg::SetTypewriter { .. }
             | Msg::SetLinkOpen { .. }
             | Msg::SetWheel { .. }
+            | Msg::SetWheelLimit { .. }
             | Msg::ToggleSidebar
             | Msg::SetSize { .. }
             | Msg::SetDivider { .. }
@@ -5129,6 +5147,7 @@ impl App for Carnet {
     fn view(&mut self, ui: &mut Ui<'_>) {
         // The wheel as Settings has it, in this window: taken the frame
         // it's chosen, unless `KUI_WHEEL` asks for another to compare.
+        ui.core().set_max_wheel_acceleration(f32::from(self.settings.max_wheel_acceleration));
         let feel = self.settings.wheel.feel();
         if ui.core().wheel_feel() != feel && std::env::var_os("KUI_WHEEL").is_none() {
             ui.core().set_wheel_feel(feel);
@@ -5390,21 +5409,7 @@ impl Carnet {
         if self.paste_pending {
             ui.request_paste();
         }
-        if let Some((key, at, what)) = self.pending_menu.take() {
-            let hung = what == MenuFor::Tools;
-            let items = match what {
-                MenuFor::Note(id) => self.note_menu(id),
-                MenuFor::Folder(f) => self.folder_menu(&f),
-                MenuFor::Tools => self.tools_menu(),
-            MenuFor::Deleted(i) => self.deleted_menu(i),
-                MenuFor::Picked => self.picked_menu(),
-                MenuFor::Page => self.page_menu(),
-            };
-            // A menu hung from a toolbar button opens under it, but kept
-            // inside the window: near the right edge, moved left.
-            let at = if hung { chrome::keep_in_window(ui, at, &items) } else { at };
-            ui.open_menu(Menu::new(key, at, items));
-        }
+        self.open_pending_menu(ui);
         self.menu_open = ui.core().menu().is_some();
         if let Some(cmd) = self.window_cmd.take() {
             ui.window_command(cmd);
@@ -5593,7 +5598,7 @@ impl Carnet {
             }
             (Msg::Chose, Event::Menu(c)) => {
                 if let Ok(act) = Act::try_from(&c.item) {
-                    self.on_act(act, core.env.window.id);
+                    self.on_act(act, core);
                 }
             }
             // The folder dialog's answer, and the pictures dialog's.

@@ -10,6 +10,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use kui_native::{KeyPress, Span};
 
@@ -30,6 +31,7 @@ const BESIDE_MIN: f32 = 180.0;
 /// How many blocks' rows are kept as last laid out, across notes, before
 /// those of notes not open are let go.
 const ROWS_KEPT: usize = 20_000;
+const TABLE_ROW_CHUNK: usize = 16;
 /// How far a selection's wash, and inline code's, reaches past its first
 /// and last letters: drawn flush with them, it read as cut to the glyphs.
 const SPAN_AIR: f32 = 3.0;
@@ -117,6 +119,45 @@ pub(super) struct InlineLayout {
     pictures: Vec<carnet_core::doc::CellPicture>,
     visible: Option<inline::Visible>,
     drawn: u64,
+    spelling: std::cell::OnceCell<std::cell::RefCell<CheckedSpelling>>,
+}
+
+pub(super) struct PageMisspelling {
+    note: u64,
+    revision: u64,
+    slot: Slot,
+    start: usize,
+    end: usize,
+    word: String,
+    choices: kui_native::spelling::SpellingChoices,
+}
+
+#[derive(Default)]
+struct CheckedSpelling {
+    dictionary_revision: u64,
+    checked_at: Option<u64>,
+    complete: bool,
+    changed_at: i64,
+    ranges: Rc<[(usize, usize)]>,
+}
+
+/// Exact heights and editor text for contiguous groups of ordinary blocks.
+/// Live blocks still use their usual renderer, including their caret and links.
+#[derive(Default)]
+pub(super) struct PageGroups {
+    context: Option<(Look, f32, f32, TableWidth, f32)>,
+    groups: Vec<PageGroup>,
+}
+
+#[derive(Default)]
+struct PageGroup {
+    blocks: Vec<Rc<Block>>,
+    // Coordinates relative to the group, from its last full layout.
+    rows: Vec<Rect>,
+    height: f32,
+    lines: Option<Arc<[Arc<str>]>>,
+    simple: bool,
+    culled: bool,
 }
 
 #[derive(Default)]
@@ -124,6 +165,7 @@ pub(super) struct TableView {
     source: Option<(Table, Look, Vec<f32>)>,
     revision: i64,
     paint_revision: i64,
+    spelling_revision: Option<u64>,
     pictures: bool,
     interactive: bool,
     culled: bool,
@@ -131,6 +173,10 @@ pub(super) struct TableView {
     layouts: Vec<Vec<Rc<InlineLayout>>>,
     heights: Vec<f32>,
     visible: Vec<bool>,
+    assistive: bool,
+    access_rows: Vec<Arc<[Arc<str>]>>,
+    access_table: Option<Arc<[Arc<str>]>>,
+    access_chunks: HashMap<usize, Arc<[Arc<str>]>>,
 }
 
 struct CellNode {
@@ -142,6 +188,52 @@ struct CellNode {
 }
 
 impl InlineLayout {
+    /// The editor exposes one line per cell. Offscreen cells need their
+    /// display text in the same order, without an interactive cell subtree.
+    fn accessible_text(&self) -> Arc<str> {
+        let text = self.visible.as_ref().map(|v| v.text(&self.source));
+        let text = text.as_deref().unwrap_or(&self.source);
+        // Match the empty line (including one after a trailing break)
+        // emitted by line_part so a scroll preserves the editor's value.
+        let padded;
+        let text = if text.is_empty() || text.ends_with('\n') {
+            padded = format!("{text}\u{200B}");
+            &padded
+        } else { text };
+        Arc::from(text)
+    }
+
+    // This layout owns an immutable source revision. Once its prose has
+    // been checked, another cell's answer never invalidates its paint.
+    fn spelling(&self, dictionary: &mut kui_native::spelling::Spelling) -> (i64, Rc<[(usize, usize)]>) {
+        let mut cached = self.spelling.get_or_init(Default::default).borrow_mut();
+        let generation = dictionary.dictionary_revision();
+        if cached.dictionary_revision != generation {
+            cached.complete = false;
+            cached.checked_at = None;
+            cached.dictionary_revision = generation;
+        }
+        let revision = dictionary.revision();
+        if !cached.complete && cached.checked_at != Some(revision) {
+            cached.checked_at = Some(revision);
+            let mut ranges = Vec::new();
+            cached.complete = true;
+            for &(a, b, style) in &self.runs {
+                if style.marker || style.code || a == b { continue; }
+                if let Some(found) = dictionary.check(&self.source[a..b]) {
+                    ranges.extend(found.iter().map(|r| (a + r.start, a + r.end)));
+                } else {
+                    cached.complete = false;
+                }
+            }
+            if cached.ranges.as_ref() != ranges.as_slice() {
+                cached.ranges = ranges.into();
+                cached.changed_at += 1;
+            }
+        }
+        (cached.changed_at, Rc::clone(&cached.ranges))
+    }
+
     fn new(text: &str, cell: bool) -> Self {
         let _cell = inline::cell_text(cell);
         let runs = inline::runs(text);
@@ -150,7 +242,7 @@ impl InlineLayout {
         let pictures = if text.contains("![") { inline::cell_pictures(text) } else { Vec::new() };
         let visible = (!hidden.is_empty() || !dashes.is_empty()).then(|| inline::Visible::page(text));
         let drawn = hash(&format!("{hidden:?}{text}"));
-        Self { source: text.into(), runs, hidden, dashes, pictures, visible, drawn }
+        Self { source: text.into(), runs, hidden, dashes, pictures, visible, drawn, spelling: Default::default() }
     }
 
     /// Shape the same visible runs as `line_part`. Paint-only selection,
@@ -199,7 +291,18 @@ impl Carnet {
         let note = &self.store.notes[self.current];
         let (note_id, modified, rev) = (note.id, note.modified, note.rev);
         if self.words.0 != note_id || self.words.1 != rev {
-            self.words = (note_id, rev, note.doc.word_count());
+            // Editing replaces the affected Rc<Block>. Recount only those
+            // blocks, while reordering, undo and note switches stay exact.
+            let blocks = note.doc.blocks();
+            self.block_words.resize_with(blocks.len(), Default::default);
+            let mut total = 0;
+            for (cached, block) in self.block_words.iter_mut().zip(blocks) {
+                if cached.0.as_ptr() != Rc::as_ptr(block) {
+                    *cached = (Rc::downgrade(block), block.word_count());
+                }
+                total += cached.1;
+            }
+            self.words = (note_id, rev, total);
             self.todos = note.doc.todos();
         }
         let words = self.words.2;
@@ -685,8 +788,16 @@ impl Carnet {
         self.shown.clear();
         // Pointers, not text: the blocks stay shared with the note.
         let blocks: Vec<Rc<Block>> = self.doc().blocks().to_vec();
-        self.table_columns.retain(|id| blocks.iter().any(|b| b.id == id && matches!(b.kind, Kind::Table(_))));
-        self.table_views.retain(|id, _| blocks.iter().any(|b| b.id == *id && matches!(b.kind, Kind::Table(_))));
+        let tables: HashSet<_> = blocks.iter().filter(|b| matches!(b.kind, Kind::Table(_))).map(|b| b.id).collect();
+        self.table_columns.retain(|id| tables.contains(&id));
+        self.table_views.retain(|id, _| tables.contains(id));
+        let mut groups = std::mem::take(&mut self.page_groups.groups);
+        let mut group_index = 0;
+        let context = (*l, self.text_w, self.page_rect.map_or(0.0, |r| r.w), self.settings.table_width, ui.scale());
+        if self.page_groups.context != Some(context) {
+            groups.clear();
+            self.page_groups.context = Some(context);
+        }
         // The rows as the last frame laid them out, each read by the key
         // it had there: how tall the blocks beside a picture are. Not
         // `row_rects`, which says it a frame later, and nothing for a
@@ -743,9 +854,24 @@ impl Carnet {
                 bi = end;
                 continue;
             }
-            self.block(ui, l, &blocks[bi], &mut cx);
-            bi += 1;
+            // Keep small notes on their ordinary path. Floats and interactive
+            // controls keep their own rows; a file drop needs individual targets.
+            let group_len = if blocks.len() >= 32 && drop_at.is_none() {
+                blocks[bi..].iter().take(8).take_while(|b| !b.initial && matches!(b.kind,
+                    Kind::Text(_) | Kind::Heading { .. } | Kind::Quote(_) | Kind::Table(_))).count()
+            } else { 0 };
+            if group_len >= 2 {
+                if group_index == groups.len() { groups.push(PageGroup::default()); }
+                self.page_group(ui, l, &blocks[bi..bi + group_len], &mut cx, &mut groups[group_index]);
+                group_index += 1;
+                bi += group_len;
+            } else {
+                self.block(ui, l, &blocks[bi], &mut cx);
+                bi += 1;
+            }
         }
+        groups.truncate(group_index);
+        self.page_groups.groups = groups;
         if drop_at.is_some_and(|i| i >= blocks.len()) {
             drop_line(ui, l);
         }
@@ -757,6 +883,89 @@ impl Carnet {
         {
             self.cell_ring(ui, l, slot);
         }
+    }
+
+    /// Scroll the measured group as one spacer while it is outside the
+    /// overscan window. The full ordered text stays in the accessible editor.
+    fn page_group(&mut self, ui: &mut Ui<'_>, l: &Look, blocks: &[Rc<Block>], cx: &mut Cx, group: &mut PageGroup) {
+        let key = ui.child_key("block-group").index(blocks[0].id);
+        let rect = ui.layout_of(key);
+        let away = rect.zip(self.table_window).is_some_and(|(r, (top, bottom))| r.y + r.h < top || r.y > bottom);
+        let assistive = ui.env().system.assistive.is_listening();
+        let same = group.blocks.len() == blocks.len() && blocks.iter().zip(&group.blocks).all(|(a, b)| Rc::ptr_eq(a, b));
+        if !same {
+            *group = PageGroup { blocks: blocks.to_vec(), ..Default::default() };
+        }
+        let spec = NodeSpec::column().grow_width().cross_align(Align::Center).on_layout(Value::Null);
+        let outside = away && group.simple && !self.find.open && !blocks.iter().any(|b| {
+            b.id == self.caret.head.slot.block || b.id == self.caret.anchor.slot.block || cx.cov.whole.contains(&b.id)
+        });
+        if outside && assistive && group.lines.is_none() {
+            // Only a group about to leave the viewport needs a flat copy.
+            // A checker attaching between frames may need one live pass.
+            group.lines = self.group_editor_lines(blocks);
+        }
+        if outside && let Some(r) = rect && r.h > 0.0 && r.h == group.height
+            && (!assistive || group.lines.is_some()) {
+            if !group.culled {
+                group.rows.clear();
+                for block in blocks {
+                    let Some((row, _)) = self.row_seen.get(&block.id) else { break };
+                    let Some(b) = ui.layout_of(*row) else { break };
+                    group.rows.push(Rect { x: b.x - r.x, y: b.y - r.y, ..b });
+                }
+            }
+            if group.rows.len() == blocks.len() {
+                for (b, local) in blocks.iter().zip(&group.rows) {
+                    let absolute = Rect { x: r.x + local.x, y: r.y + local.y, ..*local };
+                    self.row_rects.push((b.id, absolute));
+                    if let Some((_, last)) = self.row_seen.get_mut(&b.id) { *last = Some(absolute); }
+                }
+                ui.with_key(key, spec.height(r.h), |ui| {
+                    if assistive && let Some(lines) = &group.lines {
+                        ui.virtual_editor_lines(Arc::clone(lines));
+                    }
+                });
+                cx.numbers.clear();
+                group.culled = true;
+                return;
+            }
+        }
+        if group.culled {
+            if let Some(r) = rect {
+                for (b, local) in blocks.iter().zip(&group.rows) {
+                    if let Some((_, last)) = self.row_seen.get_mut(&b.id) {
+                        *last = Some(Rect { x: r.x + local.x, y: r.y + local.y, ..*local });
+                    }
+                }
+            }
+            ui.request_frame_for("page group geometry");
+        }
+        group.culled = false;
+        group.height = if same { rect.map_or(0.0, |r| r.h) } else { 0.0 };
+        ui.with_key(key, spec, |ui| {
+            for b in blocks { self.block(ui, l, b, cx); }
+        });
+        if !same {
+            group.simple = blocks.iter().all(|b| match b.kind {
+                Kind::Table(_) => self.table_views.get(&b.id).is_some_and(|view| !view.pictures),
+                _ => !self.cell_pieces.contains_key(&Slot::block(b.id)),
+            });
+        }
+    }
+
+    fn group_editor_lines(&self, blocks: &[Rc<Block>]) -> Option<Arc<[Arc<str>]>> {
+        let mut lines = Vec::new();
+        for block in blocks {
+            if let Kind::Table(table) = &block.kind {
+                let view = self.table_views.get(&block.id)?;
+                if view.access_rows.len() != table.rows.len() { return None; }
+                lines.extend(view.access_rows.iter().flat_map(|row| row.iter().cloned()));
+            } else {
+                lines.push(self.inline_layouts.get(&Slot::block(block.id))?.accessible_text());
+            }
+        }
+        Some(lines.into())
     }
 
     /// Where a floated picture's row ends, for one at block `i`: its
@@ -1619,13 +1828,27 @@ impl Carnet {
         // column.
         let head = l.page_type(Type::LABEL).family(l.body).color(t.muted);
         let pad = l.px(14.0);
-        let available = self.row_rects.iter().rev().find(|(b, _)| *b == id).map_or(self.text_w, |(_, r)| r.w - 16.0) - 4.0;
+        // Settings replaces the page tree. On the first frame back the last
+        // measured block width still belongs to this table. Using prose width
+        // here rewraps every row for one frame in a window-width table.
+        let row = self.row_seen.get(&id).and_then(|(_, last)| *last);
+        let available = row.map_or(self.text_w, |r| r.w - 16.0) - 4.0;
         let widths = self.table_columns.columns(id, table, available, pad, l.k, self.settings.table_width == TableWidth::Scroll, [body, head], |text, header| {
             ui.measure_text(text, &if header { head } else { body }, None).width
         });
         let table_w = widths.iter().sum::<f32>() + 4.0;
         let mut view = self.table_views.remove(&id).unwrap_or_default();
         let changed = view.source.as_ref().is_none_or(|(old, look, ws)| old != table || look != l || ws != &widths);
+        let assistive = ui.env().system.assistive.is_listening();
+        let spelling_revision = self.settings.spellcheck.then(|| ui.core().edit.spelling.revision());
+        if view.spelling_revision != spelling_revision {
+            self.table_revision += 1;
+            view.revision = self.table_revision;
+            if view.spelling_revision.is_some() != spelling_revision.is_some() {
+                view.paint_revision = self.table_revision;
+            }
+            view.spelling_revision = spelling_revision;
+        }
         if changed {
             if view.source.as_ref().is_none_or(|(old, look, ws)| look != l || ws != &widths || old.header != table.header) {
                 self.table_revision += 1;
@@ -1653,6 +1876,21 @@ impl Carnet {
             } else {
                 view.heights.clear();
             }
+            let access_rows: Vec<Arc<[Arc<str>]>> = if assistive {
+                table.rows.iter().enumerate().map(|(r, row)| {
+                    view.source.as_ref().and_then(|(old, _, _)| old.rows.get(r))
+                        .filter(|old| old.cells == row.cells)
+                        .and_then(|_| view.access_rows.get(r)).cloned()
+                        .unwrap_or_else(|| view.layouts[r].iter().map(|cell| cell.accessible_text()).collect())
+                }).collect()
+            } else { Vec::new() };
+            view.access_chunks.retain(|&start, _| {
+                let end = (start + TABLE_ROW_CHUNK).min(access_rows.len());
+                start < end && end == (start + TABLE_ROW_CHUNK).min(view.access_rows.len())
+                    && access_rows[start..end].iter().zip(&view.access_rows[start..end]).all(|(a, b)| Arc::ptr_eq(a, b))
+            });
+            view.access_rows = access_rows;
+            view.access_table = None;
             view.source = Some((table.clone(), *l, widths.clone()));
             self.table_revision += 1;
             view.revision = self.table_revision;
@@ -1669,11 +1907,15 @@ impl Carnet {
         view.interactive = interactive;
         // An assistive client reads the complete note from its line nodes.
         // Keep those nodes available when it is listening, even off screen.
-        let assistive = ui.env().system.assistive.is_listening();
-        let mut y = self.row_rects.iter().rev().find(|(block, _)| *block == id).map(|(_, r)| r.y + l.air(14.0) + 2.0);
+        if assistive && view.access_rows.is_empty() {
+            view.access_rows = view.layouts.iter().map(|row|
+                row.iter().map(|cell| cell.accessible_text()).collect::<Arc<[_]>>()
+            ).collect();
+        }
+        let mut y = row.map(|r| r.y + l.air(14.0) + 2.0);
         let visible: Vec<bool> = table.rows.iter().enumerate().map(|(r, row)| {
             let Some(&height) = view.heights.get(r) else { return true };
-            let show = assistive || match (y, self.table_window) {
+            let show = match (y, self.table_window) {
                 (Some(at), Some((top, bottom))) => at + height >= top && at <= bottom,
                 _ => true,
             } || (self.caret.head.slot.block == id && self.caret.head.slot.cell.is_some_and(|(r, _)| r == row.id));
@@ -1682,7 +1924,8 @@ impl Carnet {
         }).collect();
         let needs_geometry = changed || view.culled
             || visible.iter().enumerate().any(|(r, &show)| show && !view.visible.get(r).copied().unwrap_or(false));
-        if view.visible != visible {
+        if view.visible != visible || view.assistive != assistive {
+            view.assistive = assistive;
             view.visible = visible;
             self.table_revision += 1;
             view.revision = self.table_revision;
@@ -1690,9 +1933,9 @@ impl Carnet {
         let frame = NodeSpec::column().grow_width().pad_xy(0.0, l.air(14.0))
             .cross_align(if table_w < available { Align::Center } else { Align::Start });
         let frame = if self.settings.table_width == TableWidth::Scroll { frame.scroll_x().scrollbar_width(5.0) } else { frame };
-        if !assistive && !changed && !view.pictures && self.caret.head.slot.block != id
+        if !changed && !view.pictures && self.caret.head.slot.block != id
             && let Some((top, bottom)) = self.table_window
-            && let Some((_, rect)) = self.row_rects.iter().rev().find(|(block, _)| *block == id)
+            && let Some(rect) = row
             && (rect.y + rect.h < top || rect.y > bottom)
         {
             // A measured spacer keeps the document's exact height and the
@@ -1700,6 +1943,16 @@ impl Carnet {
             // out its cells. The parsed cells stay in `view` for its return.
             ui.with_keyed("table-scroll", frame.height(rect.h), |ui| {
                 ui.leaf(NodeSpec::column().width(table_w).height((rect.h - 2.0 * l.air(14.0)).max(0.0)));
+                if assistive {
+                    ui.with_keyed("accessible-lines", NodeSpec::column().size(0.0, 0.0).clip(), |ui| {
+                        ui.memo("text", &Value::Int(view.revision), |ui| {
+                            let lines = view.access_table.get_or_insert_with(||
+                                view.access_rows.iter().flat_map(|row| row.iter().cloned()).collect()
+                            );
+                            ui.virtual_editor_lines(Arc::clone(lines));
+                        });
+                    });
+                }
             });
             view.culled = true;
             self.table_views.insert(id, view);
@@ -1732,9 +1985,36 @@ impl Carnet {
                         .role(Role::Group)
                         .label(format!("Table, {} rows, {} columns", table.rows.len(), table.width())),
                     |ui| {
+                        let mut skip_until = 0;
                         for (r, row) in table.rows.iter().enumerate() {
+                            if r < skip_until { continue; }
+                            let end = (r + TABLE_ROW_CHUNK).min(table.rows.len());
+                            if r % TABLE_ROW_CHUNK == 0 && !view.visible[r..end].iter().any(|&v| v) {
+                                // A hidden run consumes its exact measured height. Keep its
+                                // accessible lines together across edits to other rows.
+                                let height: f32 = view.heights[r..end].iter().sum();
+                                let spacer = NodeSpec::row().grow_width().height(height);
+                                ui.with_keyed(&format!("hidden-rows-{}", row.id), spacer, |ui| {
+                                    if assistive {
+                                        let lines = view.access_chunks.entry(r).or_insert_with(||
+                                            view.access_rows[r..end].iter().flat_map(|row| row.iter().cloned()).collect());
+                                        ui.virtual_editor_lines(Arc::clone(lines));
+                                    }
+                                });
+                                skip_until = end;
+                                continue;
+                            }
                             if !view.visible[r] {
-                                ui.leaf_indexed(row.id, NodeSpec::row().grow_width().height(view.heights[r]).on_layout(Value::Null));
+                                let spacer = NodeSpec::row().grow_width().height(view.heights[r]).on_layout(Value::Null);
+                                if assistive {
+                                    ui.with_indexed(row.id, spacer, |ui| {
+                                        ui.with(NodeSpec::column().size(0.0, 0.0).clip(), |ui| {
+                                            ui.virtual_editor_lines(Arc::clone(&view.access_rows[r]));
+                                        });
+                                    });
+                                } else {
+                                    ui.leaf_indexed(row.id, spacer);
+                                }
                                 continue;
                             }
                             let is_head = table.is_header(r);
@@ -1783,7 +2063,10 @@ impl Carnet {
                                             let live = !view.layouts[r][c].pictures.is_empty() || self.find.open
                                                 || self.caret.head.slot == slot || cov.whole.contains(&id)
                                                 || cov.parts.contains_key(&slot) || self.initial.contains(&slot);
-                                            let stamp = Value::List(vec![Value::Int(view.paint_revision),
+                                            let spelling = if self.settings.spellcheck {
+                                                view.layouts[r][c].spelling(&mut ui.core().edit.spelling).0
+                                            } else { 0 };
+                                            let stamp = Value::List(vec![Value::Int(view.paint_revision), Value::Int(spelling),
                                                 Value::Int(view.layouts[r][c].drawn as i64),
                                                 Value::Int(if live { view.revision } else { 0 })]);
                                             ui.memo("content", &stamp, |ui| {
@@ -2282,6 +2565,11 @@ impl Carnet {
                 _ => None,
             }).collect()
         } else { Vec::new() };
+        // Check prose in source coordinates. Markdown syntax, addresses and code
+        // belong to separate style runs, so their bytes never enter a dictionary.
+        let checked = cell.as_ref().filter(|_| self.settings.spellcheck)
+            .map(|layout| layout.spelling(&mut ui.core().edit.spelling).1);
+        let misspelled = checked.as_deref().unwrap_or_default();
         let (dark, page_bg) = (l.c.dark, t.bg);
         let (cap_lines, cap_accent, text_w) = (self.settings.initial_lines, self.settings.initial_accent, self.text_w);
         let mut text_key = None;
@@ -2302,6 +2590,7 @@ impl Carnet {
                 // the composition.
                 let mut cuts = vec![lo, hi];
                 cuts.extend(runs.iter().map(|r| r.0));
+                cuts.extend(misspelled.iter().flat_map(|&(a, b)| [a, b]));
                 cuts.extend(find_ranges.iter().flat_map(|&(a, b, _)| [a, b]));
                 cuts.extend(hidden.iter().flat_map(|&(f, to)| [f, to]));
                 cuts.extend(dashes.iter().flat_map(|&(f, to)| [f, to]));
@@ -2393,6 +2682,9 @@ impl Carnet {
                         if s.link {
                             sp = sp.color(t.focus_ring).underline();
                         }
+                    }
+                    if misspelled.iter().any(|&(f, to)| f <= a && b <= to) {
+                        sp = sp.underline().underline_style(kui_native::UnderlineStyle::Wavy).underline_color(t.danger);
                     }
                     if cap.is_some_and(|(f, to)| a >= f && b <= to) {
                         // Styled below, once it's known to drop.
@@ -2609,6 +2901,13 @@ impl Carnet {
     /// The page sink's events: a key, typed or pasted text, an IME
     /// composition.
     pub(super) fn page_event(&mut self, event: Event, key: Key, core: &mut Core) {
+        if self.spelling_menu.is_some()
+            && self.pending_menu.as_ref().is_some_and(|(_, _, what)| *what == MenuFor::Page)
+            && matches!(event, Event::Key(KeyPhase::Down, _) | Event::Click(_) | Event::Text(_) | Event::Preedit(_) | Event::Scroll(_))
+        {
+            self.pending_menu = None;
+            self.spelling_menu = None;
+        }
         match event {
             Event::Key(phase, k) => {
                 if phase == KeyPhase::Down {
@@ -2662,12 +2961,16 @@ impl Carnet {
                 // On a tile: it, chosen, the menu its link's; unless the
                 // selection holds it, which the menu then acts on.
                 let tile = self.tile_under(core, x, y);
+                let pos = self.hit(core, x, y);
+                self.spelling_menu = if tile.is_none() {
+                    pos.and_then(|p| self.spelling_at(core, p, at))
+                } else { None };
                 if let Some((slot, a, b, _)) = tile {
                     let (pa, pb) = (Pos { slot, byte: a }, Pos { slot, byte: b });
                     if !(page::contains(self.doc(), self.caret, pa) && page::contains(self.doc(), self.caret, pb)) {
                         self.caret = Caret { anchor: pa, head: pb };
                     }
-                } else if let Some(pos) = self.hit(core, x, y)
+                } else if let Some(pos) = pos
                     && !page::contains(self.doc(), self.caret, pos)
                 {
                     self.caret = Caret::at(pos);
@@ -2680,6 +2983,160 @@ impl Carnet {
                 self.menu_at = at;
             }
             _ => {}
+        }
+    }
+
+    fn spelling_at(&self, core: &mut Core, pos: Pos, at: Vec2) -> Option<PageMisspelling> {
+        if !self.settings.spellcheck || self.reading() || self.preedit.is_some() {
+            return None;
+        }
+        let layout = self.inline_layouts.get(&pos.slot)?;
+        let text = page::text(self.doc(), pos.slot);
+        if layout.source != text {
+            return None;
+        }
+        let (_, ranges) = layout.spelling(&mut core.edit.spelling);
+        // hit() places a caret at the nearest edge, even outside the text.
+        // Use the two adjacent character boxes to require a hit on the word.
+        let left = text
+            .get(..pos.byte)?
+            .char_indices()
+            .next_back()
+            .map(|(a, _)| (a, pos.byte));
+        let right = text
+            .get(pos.byte..)?
+            .chars()
+            .next()
+            .map(|c| (pos.byte, pos.byte + c.len_utf8()));
+        for (a, b) in [left, right].into_iter().flatten() {
+            let Some(&(start, end)) = ranges.iter().find(|&&(f, t)| f <= a && b <= t) else {
+                continue;
+            };
+            let (Some(p), Some(q)) = (
+                self.rect_at(core, pos.slot, a),
+                self.rect_at(core, pos.slot, b),
+            ) else {
+                continue;
+            };
+            if (p.y - q.y).abs() > 1.0
+                || at.y < p.y
+                || at.y >= p.y + p.h
+                || at.x < p.x.min(q.x)
+                || at.x > p.x.max(q.x)
+            {
+                continue;
+            }
+            let note = &self.store.notes[self.current];
+            return Some(PageMisspelling {
+                note: note.id,
+                revision: note.rev,
+                slot: pos.slot,
+                start,
+                end,
+                word: text[start..end].to_owned(),
+                choices: Default::default(),
+            });
+        }
+        None
+    }
+
+    fn spelling_target_valid(&self, target: &PageMisspelling, core: &mut Core) -> bool {
+        let note = &self.store.notes[self.current];
+        self.settings.spellcheck
+            && !self.settings_open
+            && !self.reading()
+            && self.preedit.is_none()
+            && note.id == target.note
+            && note.rev == target.revision
+            && page::text(self.doc(), target.slot).get(target.start..target.end)
+                == Some(target.word.as_str())
+            && self.inline_layouts.get(&target.slot).is_some_and(|layout| {
+                layout
+                    .spelling(&mut core.edit.spelling)
+                    .1
+                    .contains(&(target.start, target.end))
+            })
+    }
+
+    pub(super) fn open_pending_menu(&mut self, ui: &mut Ui<'_>) {
+        let Some((key, at, what)) = self.pending_menu.take() else {
+            return;
+        };
+        let items = match &what {
+            MenuFor::Page => {
+                let Some(mut rows) = self.spelling_menu_rows(ui.core()) else {
+                    self.pending_menu = Some((key, at, what));
+                    return;
+                };
+                rows.extend(self.page_menu());
+                rows
+            }
+            MenuFor::Note(id) => self.note_menu(*id),
+            MenuFor::Folder(f) => self.folder_menu(f),
+            MenuFor::Tools => self.tools_menu(),
+            MenuFor::Deleted(i) => self.deleted_menu(*i),
+            MenuFor::Picked => self.picked_menu(),
+        };
+        let at = if what == MenuFor::Tools {
+            chrome::keep_in_window(ui, at, &items)
+        } else {
+            at
+        };
+        ui.open_menu(Menu::new(key, at, items));
+    }
+
+    fn spelling_menu_rows(&mut self, core: &mut Core) -> Option<Vec<MenuItem>> {
+        let Some(target) = self.spelling_menu.as_ref() else {
+            return Some(Vec::new());
+        };
+        if !self.spelling_target_valid(target, core) {
+            self.spelling_menu = None;
+            return Some(Vec::new());
+        }
+        let choices = core.edit.spelling.choices(&target.word)?;
+        let mut items: Vec<_> = choices
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| MenuItem::new(s).id(Act::CorrectSpelling { index: i as u64 }))
+            .collect();
+        if choices.can_learn {
+            items.push(MenuItem::new("Add to dictionary").id(Act::LearnSpelling));
+        }
+        if !items.is_empty() {
+            items.push(MenuItem::separator());
+        }
+        self.spelling_menu.as_mut().unwrap().choices = choices;
+        Some(items)
+    }
+
+    pub(super) fn spelling_action(&mut self, index: Option<usize>, core: &mut Core) {
+        let Some(target) = self.spelling_menu.take() else {
+            return;
+        };
+        if !self.spelling_target_valid(&target, core) {
+            return;
+        }
+        if index.is_none() {
+            if target.choices.can_learn {
+                core.edit.spelling.learn(&target.word);
+            }
+        } else if let Some(replacement) = index.and_then(|i| target.choices.suggestions.get(i)) {
+            self.focus_page = true;
+            self.editing = true;
+            self.edit(Step::Other, |doc, caret| {
+                *caret = Caret {
+                    anchor: Pos {
+                        slot: target.slot,
+                        byte: target.start,
+                    },
+                    head: Pos {
+                        slot: target.slot,
+                        byte: target.end,
+                    },
+                };
+                page::insert(doc, caret, replacement)
+            });
         }
     }
 
@@ -3451,7 +3908,7 @@ impl Carnet {
         let target = if url.starts_with('#') { Some(self.store.notes[self.current].id) }
         else { carnet_core::doc::note_link(&self.store.notes[self.current].folder, &url).and_then(|(p, _)| self.link_notes("").into_iter().find(|n| n.path == p).and_then(|n| n.id.parse().ok())) };
         let section = url.find('#').map(|i| url[i..].to_string());
-        self.link_edit = Some(LinkEdit { caret: self.caret, before: self.doc().clone(), notes: url.is_empty() || url.starts_with('#') || carnet_core::doc::is_note_link(&url), url, existing: existing.is_some(), query: String::new(), target, section, pick: 0, at: None, field_fresh: true });
+        self.link_edit = Some(LinkEdit { caret: self.caret, before: self.doc().clone(), notes: url.starts_with('#') || carnet_core::doc::is_note_link(&url), url, existing: existing.is_some(), query: String::new(), target, section, pick: 0, at: None, field_fresh: true });
         let sections = self.link_sections();
         if let Some(le) = &mut self.link_edit {
             le.pick = sections.iter().position(|s| Some(s.fragment.as_str()) == le.section.as_deref()).unwrap_or(0);
@@ -3661,7 +4118,7 @@ impl Carnet {
                 .label("Link"),
             |ui| {
                 ui.with(NodeSpec::row().grow_width().gap(6.0), |ui| {
-                    for (name, active, what) in [("Note", le.notes, 3), ("Web address", !le.notes, 4)] {
+                    for (name, active, what) in [("Web address", !le.notes, 4), ("Note", le.notes, 3)] {
                         ui.text_in(NodeSpec::row().pad_xy(10.0, 6.0).radius(radius::CONTROL).bg(if active { t.sunken } else { Color::TRANSPARENT }).on_click(Msg::LinkAct { what }).focusable().role(Role::Button).label(name), name, TextStyle::new(Type::SMALL.size).color(if active { t.fg } else { t.muted }));
                     }
                 });

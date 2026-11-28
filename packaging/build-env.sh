@@ -7,8 +7,8 @@
 # is the caller's to add.
 #
 #   Linux    cargo-zigbuild and zig, pinned as in kui's release, so the
-#            binaries need no newer glibc than 2.28; ALSA's headers for both
-#            architectures (kui's sound links libasound)
+#            binaries need no newer glibc than 2.28; ALSA and Hunspell development files for both
+#            architectures (native sound and spelling)
 #   Windows  cargo-xwin, with LLVM's clang-cl, lld-link, llvm-lib and
 #            llvm-rc (build.rs's icon) under their plain names; NSIS
 #   both     Nushell, which scripts/package.nu is written in
@@ -27,7 +27,7 @@ dpkg --add-architecture amd64
 dpkg --add-architecture arm64
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl pkg-config python3-pip zip \
-    nsis clang lld llvm libasound2-dev:amd64 libasound2-dev:arm64
+    nsis clang lld llvm libasound2-dev:amd64 libasound2-dev:arm64 libhunspell-dev:amd64 libhunspell-dev:arm64
 rm -rf /var/lib/apt/lists/*
 
 # Debian names LLVM's tools by version (clang-cl-14); cargo-xwin and

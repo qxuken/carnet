@@ -6,7 +6,7 @@
   // the page goes out of sight; what comes from another device meanwhile
   // is merged in. On a phone a toolbar rides on the keyboard.
   import { onDestroy, onMount } from 'svelte';
-  import { EditorState } from '@codemirror/state';
+  import { Compartment, EditorState } from '@codemirror/state';
   import { EditorView, keymap } from '@codemirror/view';
   import { defaultKeymap } from '@codemirror/commands';
   import { sync } from '../lib/sync.svelte';
@@ -21,6 +21,7 @@
   import { HUES, inkOf, inkCss, washCss } from '../lib/colors';
   import { PageEditor, picture_sizes } from '../wasm/carnet_web.js';
   import { drawnPicture, picked as pictureHere, textWidth, type Picked } from '../lib/editor/picture';
+  import { checkSpelling, learnWord, onSpellingChange, wordToLearn } from '../lib/editor/spelling';
   import { followFragment, linkOpening } from '../lib/editor/links';
   import { opener } from '../lib/open.svelte';
   import { isMarkdownName } from '../lib/files';
@@ -44,6 +45,22 @@
   let fresh = false;
   let host: HTMLElement;
   let view: EditorView | undefined;
+  const spellingAttributes = new Compartment();
+  const inputAttributes = (on: boolean) => EditorView.contentAttributes.of({
+    spellcheck: String(on), autocorrect: on ? 'on' : 'off', autocapitalize: 'sentences', 'aria-label': 'Note',
+  });
+  let spellingWord = $state<string | null>(null);
+
+  function updateSpellingWord() {
+    const s = document.getSelection();
+    spellingWord = s && !s.isCollapsed && view?.contentDOM.contains(s.anchorNode) && view.contentDOM.contains(s.focusNode)
+      ? wordToLearn(s.toString()) : null;
+  }
+
+  function learnSelection() {
+    updateSpellingWord();
+    if (spellingWord) learnWord(spellingWord);
+  }
   let pe: PageEditor | undefined;
   let run: ((f: () => boolean) => (v: EditorView) => boolean) | undefined;
   let show: ((v: EditorView) => void) | undefined;
@@ -503,6 +520,7 @@
     };
     const page = pageEditor(pe, { pictures, edited, moved });
     run = page.run;
+    let checking = checkSpelling();
     show = page.show;
     const text = pe.text();
     // A new note starts in its title; another, at the end of its words.
@@ -551,7 +569,7 @@
           keymap.of(defaultKeymap),
           theme,
           EditorView.lineWrapping,
-          EditorView.contentAttributes.of({ spellcheck: 'true', autocorrect: 'on', autocapitalize: 'sentences', 'aria-label': 'Note' }),
+          spellingAttributes.of(inputAttributes(checking)),
           // The caret kept clear of the toolbar (CodeMirror keeps it clear
           // of the keyboard, measuring what's seen).
           EditorView.scrollMargins.of(() => ({ bottom: (bar ? BAR : 0) + 12 })),
@@ -563,6 +581,18 @@
     });
     view.focus();
     moved();
+    if (checking) document.addEventListener('selectionchange', updateSpellingWord);
+    const unsubscribe = onSpellingChange(() => {
+      if (!view) return;
+      if (checking !== checkSpelling()) {
+        checking = checkSpelling();
+        view.dispatch({ effects: spellingAttributes.reconfigure(inputAttributes(checking)) });
+        if (checking) document.addEventListener('selectionchange', updateSpellingWord);
+        else document.removeEventListener('selectionchange', updateSpellingWord);
+      }
+      page.dictionaryChanged(view);
+      updateSpellingWord();
+    });
     document.addEventListener('visibilitychange', hidden);
     addEventListener('pagehide', leaving);
     touch.onchange = () => (small = touch.matches);
@@ -570,9 +600,11 @@
     window.visualViewport?.addEventListener('resize', follow);
     window.visualViewport?.addEventListener('scroll', follow);
     window.addEventListener('scroll', follow);
+    return unsubscribe;
   });
 
   onDestroy(() => {
+    document.removeEventListener('selectionchange', updateSpellingWord);
     document.removeEventListener('visibilitychange', hidden);
     removeEventListener('pagehide', leaving);
     touch.onchange = null;
@@ -643,6 +675,10 @@
         <button class="more start" tabindex="-1" aria-hidden="true" title="More tools" onclick={() => scrollTools(false)}><Icon name="chevron-right" size={18} /></button>
       {/if}
       <div class="tools" role="group" aria-label={SET_NAMES[kind] ?? 'Tools'} bind:this={toolsEl} use:ends>
+        {#if spellingWord}
+          <button aria-label={`Add “${spellingWord}” to dictionary`} title={`Add “${spellingWord}” to dictionary`}
+            onpointerdown={(e) => e.preventDefault()} onclick={learnSelection}><Icon name="check" size={20} /> Add word</button>
+        {/if}
         {#each groups as g, n (g)}
           {#if n > 0}<span class="gap"></span>{/if}
           {#each g as t (t.label)}

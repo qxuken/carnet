@@ -9,6 +9,7 @@
 // marks completed, `- ` turned into a list), the change becomes the page's.
 // While the input method composes, nothing is changed under it.
 
+import { learnedRanges } from './spelling';
 import { Annotation, EditorSelection, EditorState, StateEffect, StateField, type Extension, type Range, type Transaction, type TransactionSpec } from '@codemirror/state';
 import { dropFor, linesOf } from '../initial';
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, type DecorationSet, type ViewUpdate } from '@codemirror/view';
@@ -54,6 +55,7 @@ export { HIGHLIGHT };
 
 /// Ours: a change the page made, not to be made on it again.
 const own = Annotation.define<boolean>();
+const refreshSpelling = StateEffect.define<null>();
 const setLooks = StateEffect.define<Look[]>();
 export const looks = StateField.define<Look[]>({
   create: () => [],
@@ -544,6 +546,11 @@ function build(view: EditorView, toggle: (line: number) => void, tables: TableCo
       const look = all[n - 1];
       // A picture: a block of its own (`pictureBlocks`).
       if (look.k === 'image') continue;
+      if (look.k !== 'table') {
+        for (const [a, b] of learnedRanges(line.text)) {
+          out.push(Decoration.mark({ attributes: { spellcheck: 'false' } }).range(line.from + a, line.from + b));
+        }
+      }
       const cls = [`cm-${look.k}`];
       if (look.f && n > 1) cls.push('cm-block');
       if (look.d) cls.push('cm-ticked');
@@ -645,7 +652,7 @@ export function pageEditor(pe: PageEditor, o: PageOptions) {
       }
       update(u: ViewUpdate) {
         // The selection too: a tile chosen wears its ring (`FileTile`).
-        if (u.docChanged || u.viewportChanged || u.selectionSet || u.transactions.some((t) => t.effects.some((e) => e.is(setLooks)))) {
+        if (u.docChanged || u.viewportChanged || u.selectionSet || u.transactions.some((t) => t.effects.some((e) => e.is(setLooks) || e.is(refreshSpelling)))) {
           ({ deco: this.deco, atomic: this.atomic } = build(u.view, toggle, tables));
         }
         if (u.selectionSet || u.docChanged) o.moved();
@@ -845,5 +852,10 @@ export function pageEditor(pe: PageEditor, o: PageOptions) {
       },
     }),
   ];
-  return { extensions, run, show };
+  function dictionaryChanged(v: EditorView) {
+    const cell = inCell();
+    v.dispatch({ effects: refreshSpelling.of(null) });
+    if (cell) place(tables);
+  }
+  return { extensions, run, show, dictionaryChanged };
 }

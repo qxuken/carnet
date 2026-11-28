@@ -12,7 +12,7 @@ Security problems should not go in a public issue: see [SECURITY.md](SECURITY.md
 
 ## Building
 
-You need a recent stable [Rust](https://rustup.rs) (the 2024 edition, so 1.85 or later). On Linux, also `pkg-config` and ALSA's headers (`libasound2-dev` on Debian and Ubuntu), which the UI framework's sound links against.
+You need a recent stable [Rust](https://rustup.rs) (the 2024 edition, so 1.85 or later). On Linux, also `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu). Native sound uses ALSA and native spelling uses Hunspell.
 
 ```bash
 cargo run --release
@@ -20,7 +20,7 @@ cargo run --release
 
 `cargo build` and `cargo test` cover the whole workspace: the app, `carnet-core`, `carnet-sync`, `carnet-server` and `carnet-web`. `fuzz/` is a workspace of its own.
 
-Carnet's UI framework is [kui](https://github.com/qxuken/kui), used from crates.io as `kui-native` at the exact version `Cargo.toml` pins, so a release of Carnet names the kui it was built with. To try Carnet against a local checkout of kui, point the dependency at it with `path = "../kui/crates/kui-native"`.
+Carnet's UI framework is [kui](https://github.com/qxuken/kui), with `kui-native` pinned to an exact crates.io version in `Cargo.toml`. To try Carnet against a local checkout of kui, point the dependency at it with `path = "../kui/crates/kui-native"`.
 
 The fonts in `assets/fonts/` (Source Serif 4 and Inter, under the SIL Open Font License) are ordinary files in the repository, built into the binary.
 
@@ -117,16 +117,30 @@ cargo build --release -p carnet
 target/release/carnet --native-perf /path/to/note.md /tmp/native-perf window 10
 ```
 
-The last arguments select `page|window|scroll` and seconds per workload.
-After warming up, it scrolls through the note, then continuously commits and
-backspaces text in its largest table, checking that every operation changed
-the cell. It writes `metadata.json` and `frames.csv`. Inputs go through core
-dispatch and the real app handlers; they bypass OS event delivery. The driver
+To benchmark a change in a sibling KUI checkout, build Carnet with that source:
+
+```sh
+cargo build --release -p carnet --config 'patch.crates-io.kui-native.path="../kui/crates/kui-native"'
+```
+
+The last arguments to `--native-perf` select `page|window|scroll` and seconds per workload.
+After warming up, it scrolls through the note, then types and backspaces in a
+cell in the largest table. Set `CARNET_PERF_TYPING=prose` to type in the longest
+paragraph. `CARNET_PERF_SPELLCHECK=1` enables native spelling during capture.
+The runner writes frame timings to `frames.csv`. In `metadata.json`,
+`validated_edits` counts successful edits at the requested target and
+`typing_spelling_batches` counts frames that published dictionary updates
+during typing. Inputs go through core dispatch and the real app handlers. The driver
 uses `Launcher::run`, including the production display-link pacer, and injects
 input in `App::before_frame`, while the previous event tree is still intact.
 `PumpRunner` disables that pacer and must not stand in for this measurement.
-Focus counts are saved for each phase. Keep the window visible on
-the display being measured and avoid other benchmark/build work during a run.
+Compare `listening_frames_by_phase` and `focused_frames_by_phase` with
+`frames_by_phase` to verify accessibility and focus throughout each workload.
+`laid_out_cells` counts the interactive cells in the final frame.
+Within each workload, differences between consecutive `frame_started_ms`
+values include accessibility publication and event-loop scheduling.
+Keep the window visible on the display being measured and avoid other
+benchmark or build work during a run.
 
 To check that scrolling actually stops rendering, set
 `CARNET_PERF_IDLE_CHECK=1` with the same command. It enables the latency HUD,

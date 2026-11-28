@@ -1229,7 +1229,7 @@ impl Sync {
                                 self.update_soon = false;
                                 self.status = Status::Connecting;
                             }
-                            NetEvent::Frame(b) => session.receive(&b, replica, &mut OsRandom),
+                            NetEvent::Frame(b) => session.receive(&b, &mut store.sync_docs().expect("replica checked"), &mut OsRandom),
                             NetEvent::Disconnected(why) => {
                                 session.disconnected();
                                 // Asked to connect again (a new server
@@ -1620,8 +1620,8 @@ impl Sync {
         let name = self.name();
         let mut session = Session::new(identity(&config, keys, name), 0);
         session.connected();
-        if let Some(replica) = store.replica.as_mut() {
-            session.receive(&challenge, replica, &mut OsRandom);
+        if let Some(mut docs) = store.sync_docs() {
+            session.receive(&challenge, &mut docs, &mut OsRandom);
         }
         flush(&mut session, Some(&link));
         self.saved_cursor = 0;
