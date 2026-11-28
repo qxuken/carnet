@@ -163,14 +163,14 @@ proptest! {
     fn edits_to_lines_apart_both_survive_a_merge(
         count in 4..12usize,
         a in any::<Index>(),
-        gap in 2..6usize,
+        b in any::<Index>(),
         ours in select(&["oat milk", "Мой", "👩\u{200d}👩\u{200d}👧 fed"][..]),
         theirs in select(&["eggs ×12", "名前", "e\u{301}clair"][..]),
     ) {
         let lines: Vec<String> = (0..count).map(|i| format!("- [ ] item {i}")).collect();
         let i = a.index(count);
-        let j = (i + gap) % count;
-        prop_assume!(i.abs_diff(j) >= 2);
+        let apart: Vec<_> = (0..count).filter(|&line| i.abs_diff(line) >= 2).collect();
+        let j = apart[b.index(apart.len())];
         let base = lines.join("\n") + "\n";
         let mut mine = lines.clone();
         mine[i] = format!("- [ ] {ours}");
