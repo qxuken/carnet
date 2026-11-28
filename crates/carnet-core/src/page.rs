@@ -1220,7 +1220,7 @@ fn insert_text(doc: &mut Doc, c: &mut Caret, s: &str, mode: InsertMode) -> bool 
     } else { s };
     let marks = styled(doc, p.slot);
     let byte = if marks { settle_pos(doc, p).byte } else { p.byte };
-    let read = (marks && s.starts_with('\n')).then(|| reading(doc, p.slot));
+    let read = (marks && (s.starts_with('\n') || mode == InsertMode::PlainPaste)).then(|| reading(doc, p.slot));
     let Some(t) = text_mut(doc, p.slot) else { return false };
     let mut byte = floor_char(t, byte);
     // A line broken after its last letter: the marks closing the words
@@ -1229,12 +1229,12 @@ fn insert_text(doc: &mut Doc, c: &mut Caret, s: &str, mode: InsertMode) -> bool 
     if marks && s.starts_with('\n') {
         byte = break_at(t, byte);
     }
-    drop(read);
     if marks && mode == InsertMode::PlainPaste {
         let (split, at, _) = inline::cut(t, byte, byte);
         *t = split;
         byte = at;
     }
+    drop(read);
     t.insert_str(byte, &s);
     *c = Caret::at(Pos {
         byte: byte + s.len(),
