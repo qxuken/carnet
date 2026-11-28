@@ -2936,9 +2936,10 @@ impl Carnet {
             }
             Event::Text(t) => {
                 let s = t.text;
-                let pasted = std::mem::take(&mut self.paste_pending) || t.pasted;
                 self.preedit = None;
-                if pasted {
+                if t.pasted && self.paste_pending.take() == Some(PasteMode::Plain) {
+                    self.paste_plain_text(&s);
+                } else if t.pasted {
                     let s = self.pasted_here(s);
                     self.edit(Step::Other, |d, c| page::paste(d, c, &s));
                 } else {
@@ -3188,6 +3189,7 @@ impl Carnet {
         }
         items.extend([
             item("Paste", "paste").accel("mod+v"),
+            item("Paste without styles", "paste-plain").enabled(!self.reading()),
             item("Select all", "all").accel("mod+a"),
         ]);
         let mut note_items = vec![item("Copy note as Markdown", "copy-note")];
@@ -3237,6 +3239,7 @@ impl Carnet {
             return items;
         }
         items.push(MenuItem::separator());
+        items.push(item("Clear styles", "clear-styles").enabled(selected && !self.reading()));
         let mut format = vec![
             item("Bold", "style:0").accel("mod+b"),
             item("Italic", "style:1").accel("mod+i"),
@@ -3338,6 +3341,10 @@ impl Carnet {
                 self.copy_selection();
             }
             "paste" => self.paste(),
+            "paste-plain" if !self.reading() => self.paste_pending = Some(PasteMode::Plain),
+            "clear-styles" => {
+                self.edit(Step::Other, page::clear_styles);
+            }
             "copy-note" => self.on_plain(Msg::CopyText { what: 1 }),
             "duplicate" => {
                 self.edit(Step::Other, page::duplicate);
@@ -3514,7 +3521,7 @@ impl Carnet {
     /// so they reach the same files (`../attachments/…` from `Work`). Any
     /// other text as it is.
     pub(super) fn pasted_here(&self, s: String) -> String {
-        let Some((md, from)) = &self.clip_md else { return s };
+        let Some(CopiedMarkdown { source: md, folder: from, .. }) = &self.clip_md else { return s };
         let here = &self.store.notes[self.current].folder;
         if from == here || s.replace("\r\n", "\n").trim() != md.trim() {
             return s;
@@ -4270,8 +4277,16 @@ impl Carnet {
         match clip::read_media() {
             Some(clip::Media::Image { w, h, rgba }) => self.paste_picture(w, h, &rgba),
             Some(clip::Media::Files(files)) => self.insert_files(&files),
-            None => self.paste_pending = true,
+            None => self.paste_pending = Some(PasteMode::Markdown),
         }
+    }
+
+    fn paste_plain_text(&mut self, text: &str) {
+        let words = match &self.clip_md {
+            Some(copy) if !copy.verbatim && text.replace("\r\n", "\n") == copy.source => export::plain(&copy.source),
+            _ => text.to_owned(),
+        };
+        self.edit(Step::Other, |doc, caret| page::paste_plain(doc, caret, &words));
     }
 
     /// A picture's pixels kept as a PNG beside the notes, and put in at the

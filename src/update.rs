@@ -1,11 +1,7 @@
-//! Whether a newer Carnet is out: GitHub's latest release of the
-//! repository, asked when the app starts and then once a day while it
-//! runs, never more often (a question that got no answer at all, offline,
-//! is asked again an hour on). Nothing is sent but the request itself: no
-//! token, no id, a `User-Agent` GitHub asks for, and the last answer's
-//! ETag, so an unchanged answer is a short `304`. Nothing is installed:
-//! Settings says the version is out and opens its page. Off in Settings
-//! ("Check for updates"), nothing is asked. A failure is said nowhere.
+//! About checks GitHub for the latest release on request. Automatic checks run
+//! at startup and daily when enabled, with an hourly retry after a network failure.
+//! Both paths share the outstanding request and the previous response's ETag.
+//! A manual check reports its outcome in About, where a newer release can be opened.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -177,6 +173,14 @@ type Asked = Receiver<Result<Answer, String>>;
 /// the app.
 pub type Asker = Box<dyn FnMut(Ask, Box<dyn Fn() + Send>) -> Option<Asked>>;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ManualCheck {
+    #[default]
+    Idle,
+    Checking,
+    Failed,
+}
+
 /// The asking, now and then, and what it found.
 pub struct Updates {
     ask: Option<Asker>,
@@ -186,6 +190,7 @@ pub struct Updates {
     etag: Option<String>,
     /// The latest release, as last said.
     latest: Option<Release>,
+    pub manual: ManualCheck,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -198,7 +203,7 @@ impl Updates {
 
     /// Asking as `ask` does; never, with none (the tests' apps).
     pub fn with(ask: Option<Asker>) -> Self {
-        Updates { ask, asking: None, next: None, etag: None, latest: None, wake: None }
+        Updates { ask, asking: None, next: None, etag: None, latest: None, manual: ManualCheck::Idle, wake: None }
     }
 
     /// How the app is woken when an answer comes.
@@ -210,16 +215,25 @@ impl Updates {
     /// taken. A release newer than this build, the first time it's said.
     pub fn tick(&mut self, on: bool, now: Instant) -> Option<Release> {
         let mut found = None;
-        if let Some(rx) = &self.asking
-            && let Ok(answer) = rx.try_recv()
-        {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(answer) = self.asking.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(TryRecvError::Disconnected) => Some(Err("Update worker stopped".into())),
+            Err(TryRecvError::Empty) => None,
+        }) {
             self.asking = None;
             let before = self.newer().cloned();
             self.next = Some(now + if answer.is_ok() { EVERY } else { RETRY });
-            if let Ok(Said::Latest(release, etag)) = answer.as_ref().map(read) {
-                self.latest = Some(release);
-                // One without an ETag is asked for whole next time.
-                self.etag = etag;
+            let said = answer.as_ref().map(read).unwrap_or(Said::Nothing);
+            match said {
+                Said::Latest(release, etag) => {
+                    self.latest = Some(release);
+                    self.etag = etag;
+                    self.manual = ManualCheck::Idle;
+                }
+                Said::Same if self.latest.is_some() => self.manual = ManualCheck::Idle,
+                _ if self.manual == ManualCheck::Checking => self.manual = ManualCheck::Failed,
+                _ => {}
             }
             found = self.newer().filter(|n| before.as_ref() != Some(*n)).cloned();
         }
@@ -230,6 +244,13 @@ impl Updates {
             }
         }
         found
+    }
+
+    pub fn check_now(&mut self) {
+        if self.asking.is_none() {
+            self.asking = self.ask_now();
+        }
+        self.manual = if self.asking.is_some() { ManualCheck::Checking } else { ManualCheck::Failed };
     }
 
     fn ask_now(&mut self) -> Option<Asked> {

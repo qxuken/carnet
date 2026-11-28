@@ -63,6 +63,31 @@ fn type_in(app: &mut Carnet, d: &mut Drive, s: &str) {
     d.frame(app);
 }
 
+#[test]
+fn page_menu_can_clear_styles_and_paste_the_words_of_a_rich_copy() {
+    let (mut app, mut d, dir) = body("plain-paste-menu");
+    type_in(&mut app, &mut d, "**bold** and <u>underlined</u>");
+    let slot = app.caret.head.slot;
+    app.caret = page::select_slot(app.doc(), slot);
+    let menu = app.page_menu();
+    assert!(menu.iter().any(|row| row.label == "Paste without styles"));
+    assert!(menu.iter().any(|row| row.label == "Clear styles"));
+    app.page_action("copy");
+    d_frame_twice(&mut app, &mut d);
+    let md = copied(&mut d).expect("Markdown copy");
+    app.page_action("clear-styles");
+    assert_eq!(page::text(app.doc(), slot), "bold and underlined");
+    app.undo_edit();
+    assert_eq!(page::text(app.doc(), slot), "**bold** and <u>underlined</u>");
+    app.page_action("paste-plain");
+    d.input(&mut app, InputEvent::Paste { text: md.clone(), marks: Default::default() });
+    assert_eq!(page::text(app.doc(), slot), "bold and underlined");
+    app.caret = page::select_slot(app.doc(), slot);
+    d.input(&mut app, InputEvent::Paste { text: md, marks: Default::default() });
+    assert_eq!(page::text(app.doc(), slot), "**bold** and <u>underlined</u>", "ordinary paste still keeps the styles");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn blocks(app: &Carnet) -> Vec<Rc<Block>> {
     app.doc().blocks().to_vec()
 }
@@ -11145,6 +11170,20 @@ fn a_newer_version_is_told_once_and_settings_offer_its_download() {
     d_frame_twice(&mut app, &mut d);
     assert!(answers.borrow().is_empty());
     assert!(!drawn(&mut d, &mut app, "Carnet 999.0.0 is out"), "nothing known");
+    let now = d.key_of("update-check-now").expect("manual check in About");
+    d.click_key(&mut app, now);
+    assert_eq!(answers.borrow().len(), 1);
+    assert!(drawn(&mut d, &mut app, "Checking for updates…"));
+    app.on_settings(Msg::CheckUpdateNow);
+    assert_eq!(answers.borrow().len(), 1, "share an outstanding request");
+    answers.borrow()[0].send(Err("Offline".into())).unwrap();
+    d_frame_twice(&mut app, &mut d);
+    assert!(drawn(&mut d, &mut app, "Couldn’t check for updates. Try again."));
+    d.click_key(&mut app, now);
+    answers.borrow()[1].send(answer()).unwrap();
+    d_frame_twice(&mut app, &mut d);
+    assert!(drawn(&mut d, &mut app, "Carnet 999.0.0 is out"));
+    assert!(!app.settings.check_updates);
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir2);
 }

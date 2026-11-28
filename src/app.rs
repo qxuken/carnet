@@ -166,6 +166,7 @@ pub enum Msg {
     SetCheckUpdates { to: u64 },
     /// The newer Carnet's release page, in the browser.
     OpenRelease,
+    CheckUpdateNow,
     /// 0 system, 1 light, 2 dark.
     SetTheme { to: u64 },
     /// `design::Palette::ALL[to]`.
@@ -626,6 +627,16 @@ enum Drag {
     Margin { y0: f32, moved: bool, from: Option<usize> },
 }
 
+struct CopiedMarkdown {
+    source: String,
+    folder: String,
+    /// A selection copied out of fenced code already contains literal words.
+    verbatim: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteMode { Markdown, Plain }
+
 pub struct Carnet {
     pub store: Store,
     download: crate::download::Download,
@@ -729,7 +740,7 @@ pub struct Carnet {
     reveal: bool,
     center_reveal: bool,
     /// A paste asked for and not answered yet.
-    paste_pending: bool,
+    paste_pending: Option<PasteMode>,
     /// Column the last sort used, and whether it was descending.
     last_sort: Option<(u64, bool)>,
 
@@ -760,7 +771,7 @@ pub struct Carnet {
     /// The Markdown Carnet last put on the clipboard, and the folder of the
     /// note it came from: a line of files pasted into a note in another
     /// folder has its links made from there (`pasted_here`).
-    clip_md: Option<(String, String)>,
+    clip_md: Option<CopiedMarkdown>,
     /// A picture to put on the clipboard on the next frame: its size and
     /// straight RGBA.
     picture_out: Option<(u32, u32, Vec<u8>)>,
@@ -1152,7 +1163,7 @@ editor! {
     preedit: Option<String>,
     reveal: bool,
     center_reveal: bool,
-    paste_pending: bool,
+    paste_pending: Option<PasteMode>,
     last_sort: Option<(u64, bool)>,
     block_words: Vec<(std::rc::Weak<Block>, usize)>,
     words: (u64, u64, usize) = (u64::MAX, 0, 0),
@@ -1409,7 +1420,7 @@ impl Carnet {
             preedit: None,
             reveal: false,
             center_reveal: false,
-            paste_pending: false,
+            paste_pending: None,
             last_sort: None,
             last_edit: Instant::now(),
             error: None,
@@ -4276,6 +4287,7 @@ impl Carnet {
             | Msg::ToggleSettingsKeyboard
             | Msg::SetCheckUpdates { .. }
             | Msg::OpenRelease
+            | Msg::CheckUpdateNow
             | Msg::SetTheme { .. }
             | Msg::SetPalette { .. }
             | Msg::SetDensity { .. }
@@ -4384,7 +4396,7 @@ impl Carnet {
             Some(p) => format!("file:///{}", p.display().to_string().replace('\\', "/").trim_start_matches('/')),
             None => src.to_string(),
         });
-        self.clip_md = Some((md.clone(), folder.to_string()));
+        self.clip_md = Some(CopiedMarkdown { source: md.clone(), folder: folder.into(), verbatim: md != html_md });
         self.clip_out = Some((md, Some(html)));
     }
 
@@ -5406,7 +5418,7 @@ impl Carnet {
         }
         // Asked on every frame the answer is outstanding: the core queues
         // one ask at a time.
-        if self.paste_pending {
+        if self.paste_pending.is_some() {
             ui.request_paste();
         }
         self.open_pending_menu(ui);

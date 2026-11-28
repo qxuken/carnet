@@ -12,6 +12,7 @@ use carnet_sync::compat::feature;
 use crate::design;
 use crate::look;
 use crate::settings::{Divider, TableWidth, Wheel};
+use crate::update::ManualCheck;
 
 /// Settings → Sync's field maker: a field by its key, its text, its hint,
 /// and what it holds.
@@ -82,6 +83,10 @@ impl Carnet {
             Msg::SetWheelLimit { to } => s.max_wheel_acceleration = to.min(3) as u8 + 1,
             Msg::SetWheel { to } => s.wheel = Wheel::ALL[(to as usize).min(Wheel::ALL.len() - 1)],
             Msg::SetCheckUpdates { to } => s.check_updates = to == 1,
+            Msg::CheckUpdateNow => {
+                self.updates.check_now();
+                return;
+            }
             Msg::OpenRelease => {
                 if let Some(page) = self.updates.newer().map(crate::update::Release::page) {
                     self.open_url(&page);
@@ -880,6 +885,7 @@ impl Carnet {
         let newer = self.updates.newer().map(|r| r.version.to_string());
         let up_to_date = self.updates.checked() && newer.is_none();
         let check = self.settings.check_updates;
+        let manual = self.updates.manual;
         card(ui, l, "card-about", |ui| {
             ui.with(
                 NodeSpec::row().grow_width().min_height(54.0).pad_xy(18.0, 8.0).gap(12.0).cross_align(Align::Center).wrap(),
@@ -887,6 +893,8 @@ impl Carnet {
                     ui.with(NodeSpec::column().grow_width().min_width(120.0).gap(2.0).selectable(), |ui| {
                         ui.text(&format!("Carnet {}", env!("CARGO_PKG_VERSION")), TextStyle::new(Type::STRONG.size).color(t.fg));
                         let line = match &newer {
+                            _ if manual == ManualCheck::Checking => Some((Icon::Download, t.muted, "Checking for updates…".into())),
+                            _ if manual == ManualCheck::Failed => Some((Icon::Download, t.muted, "Couldn’t check for updates. Try again.".into())),
                             Some(v) => Some((Icon::Download, t.accent, format!("Carnet {v} is out"))),
                             None if up_to_date => Some((Icon::Check, t.muted, "Up to date".to_string())),
                             None => None,
@@ -901,10 +909,11 @@ impl Carnet {
                     if newer.is_some() {
                         pill_button(ui, l, "update-download", "Download", true, true, Msg::OpenRelease);
                     }
+                    pill_button(ui, l, "update-check-now", "Check for updates", false, manual != ManualCheck::Checking, Msg::CheckUpdateNow);
                 },
             );
             rule(ui, l);
-            setting(ui, l, "Check for updates", Some("Once a day, Carnet asks GitHub for its newest version. Nothing else is sent, and nothing is installed."), |ui| {
+            setting(ui, l, "Automatically check for updates", Some("Once a day, Carnet asks GitHub for its newest version. Nothing else is sent, and nothing is installed."), |ui| {
                 segmented(ui, l, "check-updates", &["Off", "On"], usize::from(check), |to| Msg::SetCheckUpdates { to });
             });
         });
