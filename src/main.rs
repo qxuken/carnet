@@ -77,6 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // behind it where there is one, and the library drawn over that.
     let backdrop = if settings.translucent { kui_native::Backdrop::Blur } else { kui_native::Backdrop::Opaque };
     let wheel = settings.wheel.feel();
+    let wheel_limit = f32::from(settings.max_wheel_acceleration);
     // The chosen folder may be on a drive that is not there today: then
     // the default folder opens, and says so, rather than nothing at all.
     let chosen = store::default_dir(settings.dir.as_deref());
@@ -109,6 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // frame; every window's, note windows' too. `KUI_WHEEL` still
         // overrides it for comparing.
         .wheel_feel(wheel)
+        .wheel_acceleration(true)
+        .max_wheel_acceleration(wheel_limit)
         // The title bar's and the taskbar's on Windows, the window
         // manager's on X11; a Mac takes the bundle's `.icns` instead.
         // `assets/icon/render.sh` makes both from the SVG.

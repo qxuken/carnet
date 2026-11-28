@@ -15,6 +15,52 @@ use crate::store::{Remote, Store};
 const ORIGIN: &str = "https://sync.test";
 const ACCOUNT: &[u8] = b"acct";
 
+#[test]
+fn pairing_sends_present_files_and_leaves_missing_notes_in_local_history() {
+    let dir = temp("pair-after-removal");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gone = dir.join("Former.md");
+    std::fs::write(&gone, "# Former\n\nPrivate draft\n").unwrap();
+    std::fs::write(dir.join("Current.md"), "# Current\n\nKeep me\n").unwrap();
+    let mut store = Store::open(dir.clone()).unwrap();
+    let former = store.notes.iter().find(|n| n.title == "Former").unwrap().key.unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    assert!(!store.take_changed().contains(&former), "a pending save must not publish the missing file");
+    drop(store);
+    let mut two = Two::with_folders("pair-after-removal", [Some(dir), None]);
+    assert!(two.note(1, "Current").is_some());
+    assert!(two.note(1, "Former").is_none(), "a file removed before pairing appeared on the new device");
+    assert!(!two.sides[0].session.has_joined(&former.to_string()));
+    std::fs::write(&gone, "# Former\n\nRestored on disk\n").unwrap();
+    two.sides[0].store.rescan();
+    two.pump();
+    let restored = two.note(1, "Former").unwrap();
+    assert_eq!(two.sides[1].store.notes[restored].key, Some(former));
+    assert_eq!(two.file(1, "Former"), "# Former\n\nRestored on disk\n");
+}
+
+#[test]
+fn reconnect_drops_a_pending_upload_for_a_file_removed_offline() {
+    let mut two = Two::new("offline-removal");
+    let conn = two.sides[0].conn;
+    let out = two.hub.disconnect(conn);
+    two.sides[0].session.disconnected();
+    two.deliver(out);
+    let i = two.make(0, "", "Offline", "Removed before reconnecting");
+    two.pump();
+    assert!(two.sides[0].session.waiting() > 0);
+    std::fs::remove_file(two.sides[0].store.notes[i].path.as_ref().unwrap()).unwrap();
+    // Reconnect before the folder watcher gets its turn.
+    two.sides[0].session.connected();
+    let out = two.hub.connect(conn, &mut OsRandom);
+    two.deliver(out);
+    two.pump();
+    assert_eq!(two.sides[0].session.waiting(), 0);
+    assert!(two.note(1, "Offline").is_none());
+    let vault = two.sides[1].store.replica.as_ref().unwrap().vault().layout();
+    assert!(!vault.notes.values().any(|place| place.name == "Offline"));
+}
+
 struct Side {
     store: Store,
     session: Session,
@@ -102,8 +148,7 @@ impl Two {
         for o in outs {
             let Out::Send(conn, bytes) = o else { continue };
             let side = self.sides.iter_mut().find(|s| s.conn == conn).expect("a side");
-            let replica = side.store.replica.as_mut().expect("a replica");
-            side.session.receive(&bytes, replica, &mut OsRandom);
+            side.session.receive(&bytes, &mut side.store.sync_docs().unwrap(), &mut OsRandom);
             for e in side.session.take_events() {
                 if matches!(e, Event::BlobWanted(_) | Event::BlobStored(_) | Event::BlobGot(..) | Event::BlobFailed(_)) {
                     side.files.event(&e, &mut side.store, &mut side.session, &mut OsRandom).unwrap();

@@ -9,6 +9,7 @@
   import Icon from '../lib/Icon.svelte';
   import { pair_link, password_fault, qr_svg } from '../wasm/carnet_web.js';
   import { inviteSteps, joinedSaid, recoveryShown, waysBack } from '../lib/words';
+  import { checkSpelling, onSpellingChange, setCheckSpelling } from '../lib/editor/spelling';
   import { LINK_OPENS, linkOpen, linkOpenWords, setLinkOpen, type LinkOpen } from '../lib/editor/links';
   import {
     DIVIDERS,
@@ -59,6 +60,9 @@
   let pwFault = $state<string | null>(null);
   /// This browser's name, as typed while it's being changed.
   let naming = $state<string | null>(null);
+
+  let spelling = $state(checkSpelling());
+  onMount(() => onSpellingChange(() => { spelling = checkSpelling(); }));
 
   /// How links open while a note is written in (links.ts), kept here.
   let opensWith = $state<LinkOpen>(linkOpen());
@@ -562,6 +566,18 @@
 
     <h2>Writing</h2>
     <section>
+      <div class="row choose">
+        <Icon name="edit" size={20} />
+        <div class="text">
+          <b id="check-spelling">Check spelling</b>
+          <span>Use the browser’s spelling checker in notes and table cells</span>
+        </div>
+        <div class="segmented" role="radiogroup" aria-labelledby="check-spelling">
+          {#each [false, true] as on (on)}
+            <button role="radio" aria-checked={spelling === on} class:on={spelling === on} onclick={() => setCheckSpelling(on)}>{on ? 'On' : 'Off'}</button>
+          {/each}
+        </div>
+      </div>
       <div class="row choose">
         <Icon name="link" size={20} />
         <div class="text">

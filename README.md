@@ -41,7 +41,7 @@ And what it leaves out, on purpose:
 
 - **Plain Markdown on disk.** One file per note in `~/Documents/Carnet` (or a folder you choose); folders in it are folders in the app. Pictures go in `attachments/` as ordinary Markdown images.
 - **A page that reads as one text.** The caret, selection, copy and undo move across paragraphs, lists and table cells as they would through one document. Markdown's marks are never shown: you see the words, styled, and the file keeps the Markdown.
-- **Links within and between notes.** Use the link button, ⌘K / Ctrl+K, or `/link` to search notes by title and choose a section. Carnet writes ordinary Markdown links and updates them when notes move or get renamed. Section links keep the fragment you choose. Anchors appear as compact gray `#name` blocks; type `/anchor` to create one and name it.
+- **Links within and between notes.** Use the link button, ⌘K / Ctrl+K, or `/link` to enter a web address. Choose **Note** to search notes by title and link to a section. Carnet writes ordinary Markdown links and updates them when notes move or get renamed. Section links keep the fragment you choose. Anchors appear as compact gray `#name` blocks; type `/anchor` to create one and name it.
 - **Lists and checklists** that indent and outdent with Tab, continue on Enter and step out on an empty item, with checklist progress ("3 of 7 done") in the line above the title.
 - **Tables** with steady columns, Tab and Enter navigation, rows and columns added, removed and moved, and sorting by a column.
 - **Edits made in other apps are merged.** A note changed in Obsidian, VS Code or a sync client while it has edits here keeps both sets of edits.
@@ -59,7 +59,7 @@ Download the installer for your system from [GitHub Releases](https://github.com
 
 - **macOS 11 or later** on Apple silicon (Intel Macs are not supported): open `Carnet-<version>-macos.dmg` and drag Carnet onto Applications. Starting with 0.1.11, macOS releases are signed with Developer ID and notarized by Apple. If you used sync with an older build, macOS may ask for your login password once to give the signed app access to your existing sync keys. Choose **Always Allow** to remember that decision. The first time Carnet opens `Documents/Carnet`, macOS asks whether it may.
 - **Windows 10 or later** (x64): run `Carnet-<version>-windows-x64-setup.exe`. It installs for you alone, without asking for an administrator, into `%LOCALAPPDATA%\Programs\Carnet`, with a Start menu entry; **Settings → Apps** uninstalls it, and a newer setup upgrades it in place. The installer is not signed yet, so SmartScreen stops it first: click **More info**, then **Run anyway**. `Carnet-<version>-windows-x64.zip` holds the bare `carnet.exe`, for running without installing.
-- **Linux** (x64 or arm64, glibc 2.28 or later: Debian 10, Ubuntu 20.04, Fedora, Arch and their kin): unpack `Carnet-<version>-linux-<arch>.tar.gz` and run `./install.sh`, which puts `carnet` in `~/.local/bin` and Carnet in the applications menu. `./install.sh --uninstall` takes them away again, and `PREFIX=/usr/local` installs for everyone. The binary also runs on its own from the unpacked folder. It needs ALSA (`libasound2`), which every desktop distribution has.
+- **Linux** (x64 or arm64, glibc 2.28 or later: Debian 10, Ubuntu 20.04, Fedora, Arch and their kin): unpack `Carnet-<version>-linux-<arch>.tar.gz` and run `./install.sh`, which puts `carnet` in `~/.local/bin` and Carnet in the applications menu. `./install.sh --uninstall` takes them away again, and `PREFIX=/usr/local` installs for everyone. The binary also runs on its own from the unpacked folder. Install the ALSA and Hunspell runtime libraries (`libasound2` and `libhunspell-1.7-0` on Debian). To use spelling, also install a Hunspell dictionary for your language.
 
 Uninstalling removes the program only: your notes and settings stay where they are.
 
@@ -194,7 +194,8 @@ Ctrl+, or **Settings** at the foot of the library. Every change applies at once 
 - **Notes folder**: change it, show it, copy its path, or go back to `Documents/Carnet`.
 - **Sync**: see below.
 - **About**: this version, and, when GitHub has a newer release, "Carnet 0.1.2 is out" with **Download**, which opens the release's page (nothing is installed; a notice says so once, too). **Check for updates** (on by default) asks GitHub once a day, at start and then every 24 hours while Carnet runs: one request to `api.github.com` for the latest release, with nothing sent but the request itself (no account, no id, nothing about your notes). Off, nothing is asked. A check that fails says nothing, and offline it simply waits.
-- **Advanced → Mouse wheel**: how far a notch scrolls and how it glides there. **Carnet** (60 px, a long soft glide) is the default; **Gentle**, **Standard**, **Brisk** and **Swift** are kui's presets. `KUI_WHEEL` (a preset's name, or `line_px,response,kick`) overrides it while it's set.
+- **Writing → Check spelling** underlines misspelled words in note text and table cells. It starts off. Right-click an underlined word on the desktop to see suggestions or add it to your dictionary. Windows and macOS use system spelling services. Linux uses installed Hunspell dictionaries. In the web and mobile web editors, the browser or keyboard supplies corrections. Select a word and choose **Add word** in the formatting toolbar to remember it in that browser.
+- **Advanced → Mouse wheel** controls how far a notch scrolls and how it glides there. Turn the wheel quickly in one direction to travel farther. On Windows, the system’s mouse-wheel line and character counts scale each notch. Choosing one screen at a time scrolls by the height of the pane under the pointer. **Max wheel acceleration** sets the cap from 1× to 4×. The default is 2×. **Carnet** (60 px, a long soft glide) is the default. **Gentle**, **Standard**, **Brisk** and **Swift** are kui's presets. `KUI_WHEEL` (a preset's name, or `line_px,response,kick`) overrides the preset while it's set.
 - **Add the getting-started note**, last of all, brings back the "Welcome to Carnet" note a new notes folder starts with (on a Mac, **Help → Getting Started Note** too). If one nobody has written in is still there, that one opens; otherwise a fresh one is added at the top of the notes folder, saved and synced like any note.
 
 Carnet sets its pages in fonts it ships, so they look the same on every machine: **Source Serif 4** for titles and headings and **Inter** for the text, both under the SIL Open Font License. Code is set in the system's own monospace, which every machine has.
@@ -220,7 +221,7 @@ The first account on a server is its owner's: the owner's devices can invite oth
 
 ## Building from source
 
-You need a recent stable [Rust](https://rustup.rs) (Carnet uses the 2024 edition, so 1.85 or later). On Linux, also `pkg-config` and ALSA's headers (`libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora).
+You need a recent stable [Rust](https://rustup.rs) (Carnet uses the 2024 edition, so 1.85 or later). On Linux, also install `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu, `alsa-lib-devel` and `hunspell-devel` on Fedora).
 
 ```bash
 git clone https://github.com/qxuken/carnet.git
@@ -228,7 +229,7 @@ cd carnet
 cargo run --release
 ```
 
-Carnet is built on [kui](https://github.com/qxuken/kui), its author's native UI framework, taken from crates.io as [`kui-native`](https://crates.io/crates/kui-native) at the exact version `Cargo.toml` pins. The fonts in `assets/fonts/` are ordinary files in the repository and are built into the binary.
+Carnet is built on [kui](https://github.com/qxuken/kui), its author's native UI framework, using the [`kui-native`](https://crates.io/crates/kui-native) release pinned in `Cargo.toml`. The fonts in `assets/fonts/` are ordinary files in the repository and are built into the binary.
 
 The web app is built with Node and Rust's `wasm32-unknown-unknown` target; [CONTRIBUTING.md](CONTRIBUTING.md) has the steps, along with tests, packaging and releasing.
 

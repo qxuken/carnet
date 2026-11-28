@@ -38,7 +38,7 @@ struct NativePerf {
     mode: String,
     seconds: f64,
     tables: usize,
-    largest: Slot,
+    typing_slot: Slot,
     wall: f64,
     epoch: Instant,
     phase: usize,
@@ -54,9 +54,13 @@ struct NativePerf {
     inputs: usize,
     direction: f32,
     focused_frames: [usize; 4],
+    listening_frames: [usize; 4],
     phase_frames: [usize; 4],
     scale: f32,
     refresh: Option<f32>,
+    assistive: kui_native::Assistive,
+    spelling_revision: u64,
+    typing_start_revision: u64,
     finished: bool,
     error: Option<String>,
     outcome: Rc<RefCell<Option<Result<(), String>>>>,
@@ -97,6 +101,7 @@ impl NativePerf {
                 core.push_window_command(kui_native::WindowCommand::Close(kui_native::WindowId::MAIN));
                 return;
             }
+            if self.phase == 3 { self.typing_start_revision = core.edit.spelling.revision(); }
             core.perf_mark(&format!("native perf: {}", self.phase_name()));
             self.phase_end = now + Duration::from_secs_f64(if self.phase == 2 {
                 if self.idle_check { 5.0 } else { 1.0 }
@@ -117,7 +122,7 @@ impl NativePerf {
                     self.input(core, InputEvent::CursorMoved(Vec2::new(pane.x + 28.0, pane.y + pane.h / 2.0)));
                 }
             } else if self.phase == 2 && !self.idle_check {
-                self.app.caret = Caret::at(Pos { slot: self.largest, byte: 0 });
+                self.app.caret = Caret::at(Pos { slot: self.typing_slot, byte: 0 });
                 self.app.editing = true;
                 self.app.focus_page = true;
                 self.app.reveal = true;
@@ -126,6 +131,9 @@ impl NativePerf {
         self.phase_frames[self.phase] += 1;
         self.focused_frames[self.phase] += usize::from(core.env.focused);
         self.refresh = core.env.refresh_hz;
+        self.assistive = core.env.system.assistive;
+        self.spelling_revision = core.edit.spelling.revision();
+        self.listening_frames[self.phase] += usize::from(self.assistive.is_listening());
         if self.phase_frames.iter().sum::<usize>() == 1 { core.focus_window(kui_native::WindowId::MAIN); }
         match self.phase {
             1 => {
@@ -136,14 +144,24 @@ impl NativePerf {
                 }
             }
             3 => {
-                let before = page::text(self.app.doc(), self.app.caret.head.slot).len();
-                if self.inputs % 48 < 24 { self.input(core, InputEvent::Commit("x".into())); }
-                else {
+                let before = page::text(self.app.doc(), self.typing_slot).len();
+                let position = self.inputs % 48;
+                if position < 24 {
+                    // Vary the prefix between bursts so the native dictionary sees fresh text.
+                    let byte = match position {
+                        0 => b'a' + (self.inputs / 48 % 26) as u8,
+                        1 => b'a' + (self.inputs / (48 * 26) % 26) as u8,
+                        _ => b" sample text for notes"[position - 2],
+                    };
+                    self.input(core, InputEvent::Commit(char::from(byte).to_string()));
+                } else {
                     self.input(core, InputEvent::KeyDown(KeyPress::new(KeyCode::Backspace, KeyMods::NONE)));
                     self.input(core, InputEvent::KeyUp(KeyPress::new(KeyCode::Backspace, KeyMods::NONE)));
                 }
                 self.inputs += 1;
-                if page::text(self.app.doc(), self.app.caret.head.slot).len() != before { self.edits += 1; }
+                let after = page::text(self.app.doc(), self.typing_slot).len();
+                let changed = if position < 24 { before.checked_add(1) } else { before.checked_sub(1) };
+                if self.app.caret.head.slot == self.typing_slot && Some(after) == changed { self.edits += 1; }
                 else { self.error = Some(format!("typing failed at operation {}", self.inputs)); }
             }
             _ => {}
@@ -163,14 +181,20 @@ impl NativePerf {
             "runner": "Launcher::run (production native event loop and display-link pacer)",
             "window_logical": [1100, 740], "scale": self.scale,
             "display_reported_hz": self.refresh, "start_unix_seconds": self.wall,
+            "spellcheck": self.app.settings.spellcheck, "spelling_revision": self.spelling_revision,
+            "typing_spelling_batches": self.spelling_revision.saturating_sub(self.typing_start_revision),
+            "assistive": self.assistive.name(), "laid_out_cells": self.app.cell_rects.len(),
             "duration_per_phase_seconds": self.seconds,
             "idle_check": self.idle_check,
             "idle_steady_frames": idle_frames,
             "idle_steady_seconds": if self.idle_check { Some(3.5) } else { None },
             "input": "core dispatch before the app view, one scroll or validated commit/backspace per admitted frame",
-            "timing_scope": "native CPU build/layout/encode/submit/acquire; input injection included once in input_ms; GPU completion requires external Metal trace",
+            "timing_scope": "CPU input, build, layout, encode, submit and acquire. Adjacent frame starts also include accessibility publication and event-loop scheduling. Physical presentation requires a separate trace.",
             "timestamp_scope": "elapsed_ms samples the previous frame at next entry; frame_started_ms is the labelled frame input-sampling time; physical display events establish presentation",
-            "validated_cell_edits": self.edits, "typing_operations": self.inputs,
+            "typing_target": if self.typing_slot.cell.is_some() { "cell" } else { "prose" },
+            "validated_edits": self.edits, "typing_operations": self.inputs,
+            "validated_cell_edits": if self.typing_slot.cell.is_some() { self.edits } else { 0 },
+            "listening_frames_by_phase": self.listening_frames,
             "focused_frames_by_phase": self.focused_frames, "frames_by_phase": self.phase_frames,
             "launcher_frame_latency": crate::NATIVE_FRAME_LATENCY,
             "frame_latency_override": std::env::var("KUI_FRAME_LATENCY").ok(),
@@ -226,14 +250,16 @@ pub fn run(note: &Path, output: &Path, mode: &str, seconds: f64) -> Result<(), B
     }
     let library = output.join(format!("library-{}", std::process::id()));
     std::fs::create_dir(&library)?;
-    let store = Store::open(library)?;
+    let replica = library.with_extension("replica");
+    let store = Store::open_with(library, Some(replica))?;
     let translucent = match std::env::var("CARNET_PERF_WINDOW").as_deref() {
         Ok("solid") => false,
         Ok("translucent") | Err(_) => true,
         _ => return Err("CARNET_PERF_WINDOW must be solid or translucent".into()),
     };
     let backdrop = if translucent { kui_native::Backdrop::Blur } else { kui_native::Backdrop::Opaque };
-    let settings = Settings { table_width, translucent, check_updates: false, ..Settings::default() };
+    let spellcheck = std::env::var("CARNET_PERF_SPELLCHECK").as_deref() == Ok("1");
+    let settings = Settings { table_width, translucent, spellcheck, check_updates: false, ..Settings::default() };
     let mut app = Carnet::with_settings(store, settings);
     app.updates = crate::update::Updates::with(None);
     let idle_check = std::env::var("CARNET_PERF_IDLE_CHECK").as_deref() == Ok("1");
@@ -247,17 +273,26 @@ pub fn run(note: &Path, output: &Path, mode: &str, seconds: f64) -> Result<(), B
     app.focus_page = true;
     app.focus_req = None;
     let tables = app.doc().blocks().iter().filter(|b| matches!(b.kind, Kind::Table(_))).count();
-    let largest = app.doc().blocks().iter().filter_map(|b| match &b.kind {
-        Kind::Table(t) => Some((t.rows.len(), Slot { block: b.id, cell: Some((t.rows[t.body().min(t.rows.len() - 1)].id, t.cols[0])) })),
-        _ => None,
-    }).max_by_key(|(rows, _)| *rows).map(|(_, slot)| slot).ok_or("note has no tables")?;
+    let blocks = app.doc().blocks();
+    let typing_slot = match std::env::var("CARNET_PERF_TYPING").as_deref() {
+        Ok("cell") | Err(_) => blocks.iter().filter_map(|b| {
+            let Kind::Table(t) = &b.kind else { return None };
+            let row = t.rows.get(t.body()).or_else(|| t.rows.first())?;
+            Some((t.rows.len(), Slot { block: b.id, cell: Some((row.id, *t.cols.first()?)) }))
+        }).max_by_key(|(rows, _)| *rows).map(|(_, slot)| slot).ok_or("note has no table cells")?,
+        Ok("prose") => blocks.iter().filter_map(|b| {
+            let Kind::Text(text) = &b.kind else { return None };
+            Some((text.len(), Slot::block(b.id)))
+        }).max_by_key(|(bytes, _)| *bytes).map(|(_, slot)| slot).ok_or("note has no prose paragraphs")?,
+        _ => return Err("CARNET_PERF_TYPING must be cell or prose".into()),
+    };
     let outcome = Rc::new(RefCell::new(None));
     let epoch = Instant::now();
-    let driver = NativePerf { app, source: note.into(), output: output.into(), mode: mode.into(), seconds, tables, largest,
+    let driver = NativePerf { app, source: note.into(), output: output.into(), mode: mode.into(), seconds, tables, typing_slot,
         wall: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs_f64(), epoch, phase: 0,
         phase_end: epoch + Duration::from_secs(3), idle_check, idle_started_ms: None, waker: None, seen: 0, starts: Vec::new(), previous_phase: PHASES[0], samples: Vec::new(),
-        edits: 0, inputs: 0, direction: -1.0, focused_frames: [0; 4], phase_frames: [0; 4], scale: 1.0, refresh: None,
-        finished: false, error: None, outcome: outcome.clone() };
+        edits: 0, inputs: 0, direction: -1.0, focused_frames: [0; 4], listening_frames: [0; 4], phase_frames: [0; 4], scale: 1.0, refresh: None,
+        assistive: kui_native::Assistive::Unknown, spelling_revision: 0, typing_start_revision: 0, finished: false, error: None, outcome: outcome.clone() };
     kui_native::app("Carnet — native frame measurement")
         .frame_latency(crate::NATIVE_FRAME_LATENCY)
         .chrome(kui_native::Chrome::Custom).titlebar(kui_native::Titlebar::Tall)

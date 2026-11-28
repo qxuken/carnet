@@ -1151,6 +1151,9 @@ impl Session {
                         self.join(&room, docs);
                     }
                 }
+                // An offline save may have left the library before this
+                // login. Only rooms we still offer can be waiting to send.
+                self.waiting.retain(|room| self.joined.contains_key(room));
                 // Files asked for while logging in.
                 let mut ids: Vec<BlobId> = self.fetching.iter().copied().collect();
                 ids.sort_unstable();

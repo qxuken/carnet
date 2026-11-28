@@ -337,6 +337,14 @@ pub struct Block {
 }
 
 impl Block {
+    pub fn word_count(&self) -> usize {
+        let words = |s: &str| s.split_whitespace().count();
+        match &self.kind {
+            Kind::Table(t) => t.rows.iter().flat_map(|r| &r.cells).map(|c| words(c)).sum(),
+            _ => self.text_ref().map_or(0, words),
+        }
+    }
+
     pub fn new(kind: Kind) -> Self {
         Self { id: new_id(), kind, initial: false }
     }
@@ -496,16 +504,8 @@ impl Doc {
         true
     }
 
-
     pub fn word_count(&self) -> usize {
-        let words = |s: &str| s.split_whitespace().count();
-        self.blocks
-            .iter()
-            .map(|b| match &b.kind {
-                Kind::Table(t) => t.rows.iter().flat_map(|r| &r.cells).map(|c| words(c)).sum(),
-                _ => b.text_ref().map_or(0, words),
-            })
-            .sum()
+        self.blocks.iter().map(|b| b.word_count()).sum()
     }
 
     /// Checklist progress: (done, all), `None` without a checklist.

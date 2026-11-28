@@ -3323,6 +3323,7 @@ fn notes_are_picked_by_title_and_section_with_the_keyboard() {
     }
     type_in(&mut app, &mut d, "Read ");
     key_with(&mut app, &mut d, "k", CTRL);
+    app.link_act(3);
     d.frame(&mut app);
     type_in(&mut app, &mut d, "Plan Work");
     assert_eq!(app.link_notes("Plan Work").len(), 1);
@@ -3344,7 +3345,7 @@ fn a_link_is_made_and_edited_in_its_editor() {
     key_with(&mut app, &mut d, "k", CTRL);
     d.frame(&mut app);
     d.frame(&mut app);
-    assert!(app.link_edit.as_ref().is_some_and(|l| !l.existing), "the editor, for the word at the caret");
+    assert!(app.link_edit.as_ref().is_some_and(|l| !l.existing && !l.notes), "new links start in the web address field");
     type_in(&mut app, &mut d, "http://x.test/a b");
     key(&mut app, &mut d, "enter");
     assert_eq!(texts(&app)[0], "see [docs](http://x.test/a%20b)");
@@ -10867,7 +10868,13 @@ fn the_wheel_is_carnets_until_a_preset_is_picked() {
     assert_eq!(app.settings.wheel, crate::settings::Wheel::Brisk);
     assert_eq!(d.core.wheel_feel(), kui_native::WheelFeel::BRISK, "taken at once");
     assert!(app.settings.to_text().contains("\nwheel = brisk\n"));
+    let three = d.key_named("3×").expect("acceleration limit in Advanced");
+    d.click_key(&mut app, three);
+    d_frame_twice(&mut app, &mut d);
+    assert_eq!(d.core.max_wheel_acceleration(), 3.0);
+    assert!(app.settings.to_text().contains("\nmax_wheel_acceleration = 3\n"));
     app.settings.reset_look();
+    assert_eq!(app.settings.max_wheel_acceleration, 3);
     assert_eq!(app.settings.wheel, crate::settings::Wheel::Brisk, "not a look");
     remove_test_dir(dir);
 }
@@ -13296,6 +13303,7 @@ fn link_picker_stays_under_the_selection_between_steps() {
     d.frame(&mut app);
     let at = app.link_edit.as_ref().unwrap().at.unwrap();
     assert!(at.x > 0.0 && at.y > 0.0);
+    app.link_act(3);
     app.link_choose(0);
     assert_eq!(app.link_edit.as_ref().unwrap().at, Some(at));
     d.frame(&mut app);
@@ -13350,6 +13358,7 @@ fn this_note_picker_inserts_only_a_fragment_and_keeps_the_label() {
         d.core.set_inspect(true);
         d.frame(&mut app);
         app.page_action("link");
+        app.link_act(3);
         d.frame(&mut app);
         assert_eq!(app.link_notes("")[0].id, app.store.notes[app.current].id.to_string());
         assert!(d.core.nodes().iter().any(|n| n.text.as_deref().is_some_and(|t| t.starts_with("This note · "))));
@@ -13361,7 +13370,7 @@ fn this_note_picker_inserts_only_a_fragment_and_keeps_the_label() {
         assert_eq!(texts(&app)[0], format!("[Read here]({expected})"));
         app.page_action("link");
         d.frame(&mut app);
-        assert!(app.link_edit.as_ref().is_some_and(|le| le.existing && le.url == expected));
+        assert!(app.link_edit.as_ref().is_some_and(|le| le.existing && le.notes && le.url == expected));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -13392,6 +13401,7 @@ fn picked_heading_keeps_its_fragment_beside_an_explicit_anchor() {
     app.caret = Caret { anchor: first, head: Pos { byte: 9, ..first } };
     d.frame(&mut app);
     app.page_action("link");
+    app.link_act(3);
     d.frame(&mut app);
     app.link_choose(0);
     d.frame(&mut app);
@@ -14022,10 +14032,194 @@ fn native_perf_refuses_to_overwrite_capture_files() {
 }
 
 #[test]
+fn spelling_in_prose_and_table_cells_respects_the_writing_setting() {
+    use kui_native::spelling::{Spellchecker, Spelling};
+    use std::ops::Range;
+    struct Dictionary;
+    impl Spellchecker for Dictionary {
+        fn check(&mut self, text: &str) -> Option<&[Range<usize>]> {
+            assert!(!text.contains("code_only") && !text.contains("https://"), "non-prose reached the checker: {text}");
+            static TYPO: Range<usize> = 0..8;
+            Some(if text == "mispellt" { std::slice::from_ref(&TYPO) } else { &[] })
+        }
+        fn pending(&self) -> bool { false }
+        fn collect(&mut self) -> bool { false }
+    }
+    let (mut app, mut d, dir) = body("spelling-prose-table");
+    app.store.notes[app.current].doc = Doc::new(vec![
+        Block::text("**mispellt** and `code_only` [address](https://example.org)"),
+        Block::new(Kind::Table(Table::from_cells(vec![vec!["mispellt".into()]]))),
+    ]);
+    app.caret = Caret::at(page::first(app.doc()));
+    d.core.edit.spelling = Spelling::with_provider(|| Box::new(Dictionary));
+    let markdown = carnet_core::doc::to_markdown(None, app.doc());
+    for enabled in [false, true, false] {
+        app.on_plain(Msg::SetSpellcheck { to: u64::from(enabled) });
+        d_frame_twice(&mut app, &mut d);
+        let danger = d.core.theme().danger;
+        let mut lines = d.core.output().0.quads.iter()
+            .filter(|q| q.kind == kui_native::QuadKind::Segment && q.color == danger)
+            .map(|q| q.rect.y as i32).collect::<Vec<_>>();
+        lines.sort_unstable();
+        assert_eq!(!lines.is_empty(), enabled);
+        if enabled { assert!(lines.last().unwrap() - lines.first().unwrap() > 15, "both the prose and table show a wave"); }
+        assert_eq!(carnet_core::doc::to_markdown(None, app.doc()), markdown);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn spelling_menu_corrects_the_clicked_utf8_word_and_refreshes_learned_ranges() {
+    use kui_native::spelling::{Spellchecker, Spelling, SpellingChoices};
+    use std::{cell::Cell, ops::Range};
+    struct Dictionary { learned: Rc<Cell<bool>>, ranges: Vec<Range<usize>>, publish: bool }
+    impl Spellchecker for Dictionary {
+        fn check(&mut self, text: &str) -> Option<&[Range<usize>]> {
+            self.ranges.clear();
+            if !self.learned.get() {
+                self.ranges.extend(text.match_indices("ашипка").map(|(i, word)| i..i+word.len()));
+            }
+            Some(&self.ranges)
+        }
+        fn choices(&mut self, word: &str) -> Option<SpellingChoices> {
+            assert_eq!(word, "ашипка");
+            Some(SpellingChoices { suggestions: vec!["ошибка".into()], can_learn: true })
+        }
+        fn learn(&mut self, word: &str) {
+            assert_eq!(word,"ашипка");
+            self.learned.set(true);
+            self.publish = true;
+        }
+        fn dictionary_revision(&self) -> u64 { u64::from(self.learned.get()) }
+        fn collect(&mut self) -> bool { std::mem::take(&mut self.publish) }
+        fn pending(&self) -> bool { false }
+    }
+    let (mut app, mut d, dir) = body("spelling-menu");
+    let learned = Rc::new(Cell::new(false));
+    let dictionary = Dictionary { learned: learned.clone(), ranges: Vec::new(), publish: false };
+    d.core.edit.spelling = Spelling::with_provider(move || Box::new(dictionary));
+    app.on_plain(Msg::SetSpellcheck { to: 1 });
+    type_in(&mut app,&mut d,"ашипка then ашипка");
+    right_click_page(&mut app,&mut d);
+    let menu = d.core.menu().unwrap();
+    assert_eq!(menu.items[0].label, "ошибка");
+    assert_eq!(menu.items[1].label, "Add to dictionary");
+    fn choose_item(app: &mut Carnet, d: &mut Drive, label: &str) {
+        let row = d.core.nodes().into_iter().find(|n| n.text.as_deref() == Some(label)).unwrap().rect.center();
+        d.click(app,row.x,row.y);
+        d_frame_twice(app,d);
+    }
+    choose_item(&mut app,&mut d,"ошибка");
+    assert_eq!(texts(&app), ["ошибка then ашипка"]);
+    key_with(&mut app,&mut d,"z",CTRL);
+    assert_eq!(texts(&app), ["ашипка then ашипка"]);
+    right_click_page(&mut app,&mut d);
+    choose_item(&mut app,&mut d,"Add to dictionary");
+    assert!(learned.get());
+    right_click_page(&mut app,&mut d);
+    assert!(!d.core.menu().unwrap().items.iter().any(|i| i.label == "Add to dictionary"));
+    assert_eq!(texts(&app), ["ашипка then ашипка"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn closing_settings_keeps_the_scrolled_table_in_place() {
+    let (mut app, mut d, dir) = body("settings-table-position");
+    app.settings.table_width = crate::settings::TableWidth::Window;
+    let rows = (0..200).map(|i| (0..6).map(|c| format!("Column {c} in table row {i} has words that wrap across several lines.")).collect()).collect();
+    app.store.notes[app.current].doc = Doc::new(vec![Block::new(Kind::Table(Table::from_cells(rows)))]);
+    app.caret = Caret::at(page::first(app.doc()));
+    d.core.set_inspect(true);
+    d_frame_twice(&mut app, &mut d);
+    let pane = app.page_rect.unwrap().center();
+    d.wheel(&mut app, pane.x, pane.y, 0.0, -1500.0);
+    d_frame_twice(&mut app, &mut d);
+    let page = app.scroll_key.unwrap();
+    let before = d.core.scroll_offset(page).y;
+    assert!(before > 500.0, "{before}");
+    let cell = d.core.nodes().into_iter().filter(|n| n.text.as_deref().is_some_and(|s| s.starts_with("Column ")))
+        .min_by_key(|n| (n.rect.y - pane.y).abs() as u32).expect("table cell");
+    let rect = cell.rect;
+    key_with(&mut app, &mut d, ",", CTRL);
+    d_frame_twice(&mut app, &mut d);
+    let back = d.key_of("t-close-settings").unwrap();
+    d.click_key(&mut app, back);
+    for _ in 0..4 {
+        let r = d.core.nodes().into_iter().find(|n| n.key == cell.key).expect("the same cell on the first frame back").rect;
+        assert!((r.y - rect.y).abs() < 1.0 && (r.x - rect.x).abs() < 1.0 && (r.w - rect.w).abs() < 1.0, "cell jumped from {rect:?} to {r:?}");
+        d.frame(&mut app);
+        let after = d.core.scroll_offset(app.scroll_key.unwrap()).y;
+        assert!((after - before).abs() < 1.0, "table scrolled from {before} to {after}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn offscreen_blocks_keep_the_complete_editor_value_and_exact_scroll_extent() {
+    let (mut app, mut d, dir) = body("page-offscreen");
+    d.core.env.system.assistive = kui_native::Assistive::Listening;
+    let blocks: Vec<_> = (0..96).map(|i| match i % 4 {
+        0 => Block::new(Kind::Heading { level: 2, text: format!("Section {i}") }),
+        2 => Block::new(Kind::Table(Table::from_cells(vec![vec![format!("Cell **{i}**")]]))),
+        _ => Block::text(format!("A paragraph with [link {i}](https://example.org) and text that wraps.")),
+    }).collect();
+    app.store.notes[app.current].doc = Doc::new(blocks);
+    app.caret = Caret::at(page::first(app.doc()));
+    let value = |app: &Carnet, d: &mut Drive| d.core.access_tree().nodes.iter()
+        .find(|n| Some(n.key) == app.page_key).unwrap().value.clone().unwrap();
+    d.frame(&mut app);
+    let original = value(&app, &mut d);
+    for _ in 0..6 { d.frame(&mut app); }
+    assert!(original.contains("Cell 94") && original.contains("link 95"));
+    assert_eq!(value(&app, &mut d), original);
+    let key = app.scroll_key.unwrap();
+    let extent = d.core.scroll_geometry(key).unwrap().max_offset.y;
+    let pos = app.page_rect.unwrap().center();
+    d.wheel(&mut app, pos.x, pos.y, 0.0, -extent);
+    for _ in 0..5 { d.frame(&mut app); }
+    assert_eq!(value(&app, &mut d), original);
+    assert!((extent - d.core.scroll_geometry(key).unwrap().max_offset.y).abs() < 1.0);
+    assert!(app.slot_keys.len() < 48, "only nearby text needs interactive geometry, got {}", app.slot_keys.len());
+
+    // A remote edit can replace text in a group while it has no live rows.
+    let offscreen = (1..96).find(|&i| i % 4 == 1 && !app.slot_keys.contains_key(&Slot::block(app.doc().blocks()[i].id))).unwrap();
+    let note = &mut app.store.notes[app.current];
+    note.doc.block_mut(offscreen).kind = Kind::Text("A received change".into());
+    note.rev += 1;
+    for _ in 0..5 { d.frame(&mut app); }
+    let changed = value(&app, &mut d);
+    assert!(changed.contains("A received change") && !changed.contains(&format!("link {offscreen} and")));
+    assert_eq!(app.words.2, app.doc().word_count());
+
+    d.viewport.w = 420.0;
+    for _ in 0..6 { d.frame(&mut app); }
+    assert_eq!(value(&app, &mut d), changed, "rewrapping preserves the accessible text");
+
+    let slot = Slot::block(app.doc().blocks()[0].id);
+    app.caret = Caret { anchor: Pos { slot, byte: 0 }, head: Pos { slot, byte: 7 } };
+    app.editing = true;
+    app.focus_page = true;
+    for _ in 0..5 { d.frame(&mut app); }
+    let tree = d.core.access_tree();
+    let editor = tree.nodes.iter().find(|n| Some(n.key) == app.page_key).unwrap();
+    let (a, b) = editor.selection.expect("screen reader sees the selection");
+    assert_eq!(&editor.value.as_deref().unwrap()[a..b], "Section");
+    assert!(app.slot_keys.len() < 48, "selecting one word keeps other offscreen groups virtual");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn assistive_reader_gets_every_table_row_when_the_note_scrolls() {
     let (mut app, mut d, dir) = body("accessible-table-scroll");
     d.core.env.system.assistive = kui_native::Assistive::Listening;
-    let table = Table::from_cells((0..40).map(|i| vec![format!("Cell number {i}")]).collect());
+    let table = Table::from_cells((0..40).map(|i| vec![
+        format!("Cell number {i}"),
+        match i % 3 {
+            0 => String::new(),
+            1 => format!("**Запись** -- [link {i}](https://example.com)"),
+            _ => format!("Line {i}\n"),
+        },
+    ]).collect());
     app.store.notes[app.current].doc = Doc::new(vec![Block::text("Before the table"), Block::new(Kind::Table(table)), Block::text("After the table")]);
     app.caret = Caret::at(page::first(app.doc()));
     d_frame_twice(&mut app, &mut d);
@@ -14035,6 +14229,8 @@ fn assistive_reader_gets_every_table_row_when_the_note_scrolls() {
     };
     let before = read_note(&app, &mut d);
     assert!(before.contains("Cell number 1") && before.contains("Cell number 39"), "{before}");
+    assert!(before.contains("Запись — link") && !before.contains("https://"));
+    assert!(app.cell_rects.len() < 80, "offscreen cells keep their text without interactive geometry");
     let pane = app.page_rect.unwrap();
     d.wheel(&mut app, pane.x + pane.w / 2.0, pane.y + pane.h / 2.0, 0.0, -1800.0);
     d_frame_twice(&mut app, &mut d);

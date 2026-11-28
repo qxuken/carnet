@@ -16,7 +16,7 @@
   const uid = $props.id();
   const original = untrack(() => initial ?? '');
   const originalId = untrack(() => original.startsWith('#') ? source : resolve(original));
-  let mode = $state<'note' | 'address'>(!original || is_note_link(original) || original.startsWith('#') ? 'note' : 'address');
+  let mode = $state<'note' | 'address'>(is_note_link(original) || original.startsWith('#') ? 'note' : 'address');
   let target = $state<Note | null>(untrack(() => notes('').find((n) => n.id === originalId) ?? null));
   let fragment = $state<string | null>(original.includes('#') ? original.slice(original.indexOf('#')) : null);
   let query = $state('');
@@ -69,8 +69,8 @@
 <div class="link-dialog" role="dialog" aria-label={initial ? 'Edit link' : 'Make a link'} tabindex="-1" onpointerdown={(e) => e.stopPropagation()}>
   <form onsubmit={(e) => { e.preventDefault(); insert(target ? places[safeActive]?.fragment ?? null : fragment); }}>
     <div class="tabs" role="group" aria-label="Link destination">
-      <button type="button" class:on={mode === 'note'} aria-pressed={mode === 'note'} onclick={() => switchMode('note')}>Note</button>
       <button type="button" class:on={mode === 'address'} aria-pressed={mode === 'address'} onclick={() => switchMode('address')}>Web address</button>
+      <button type="button" class:on={mode === 'note'} aria-pressed={mode === 'note'} onclick={() => switchMode('note')}>Note</button>
     </div>
     {#if mode === 'note'}
       {#if target}

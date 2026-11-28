@@ -259,11 +259,13 @@ pub struct Settings {
     /// The line being written is held near the middle of the window, the
     /// page scrolling under it, as on a typewriter.
     pub typewriter: bool,
+    pub spellcheck: bool,
     /// How a link in a note opens while it's written in: ⌘-click (Ctrl
     /// elsewhere), a click, or a double-click.
     pub link_open: carnet_core::page::LinkOpen,
     /// How a mouse wheel's notch scrolls, in every window.
     pub wheel: Wheel,
+    pub max_wheel_acceleration: u8,
     /// The library shows beside the page; hidden, the page has the
     /// window.
     pub sidebar: bool,
@@ -309,8 +311,10 @@ impl Default for Settings {
             fade_tools: true,
             focus: false,
             typewriter: false,
+            spellcheck: false,
             link_open: carnet_core::page::LinkOpen::ModClick,
             wheel: Wheel::Carnet,
+            max_wheel_acceleration: 2,
             sidebar: true,
             collapsed: BTreeSet::new(),
             check_updates: true,
@@ -399,9 +403,13 @@ impl Settings {
                 "window" => s.translucent = v != "solid",
                 "toolbar" => s.fade_tools = v != "stays",
                 "focus" => s.focus = v == "on",
+                "spellcheck" => s.spellcheck = v == "on",
                 "typewriter" => s.typewriter = v == "on",
                 "links" => s.link_open = carnet_core::page::LinkOpen::from_key(v).unwrap_or_default(),
                 "wheel" => s.wheel = Wheel::from_key(v).unwrap_or(Wheel::Carnet),
+                "max_wheel_acceleration" => {
+                    if let Ok(limit) = v.parse::<u8>() { s.max_wheel_acceleration = limit.clamp(1, 4); }
+                }
                 "sidebar" => s.sidebar = v != "hidden",
                 "collapsed" if !v.is_empty() => {
                     s.collapsed.insert(v.to_string());
@@ -424,10 +432,11 @@ impl Settings {
         // wheel and table width.
         let picture = self.divider_picture.as_deref().map(Path::display).map(|p| p.to_string()).unwrap_or_default();
         format!(
-            "{}divider_text = {}\ndivider_picture = {picture}\nwheel = {}\ntable_width = {}\n",
+            "{}divider_text = {}\ndivider_picture = {picture}\nwheel = {}\nmax_wheel_acceleration = {}\ntable_width = {}\n",
             self.keys_text(),
             self.divider_text,
             self.wheel.key(),
+            self.max_wheel_acceleration,
             self.table_width.key()
         )
     }
@@ -462,7 +471,7 @@ impl Settings {
             .map(|f| if f.is_empty() { "folders = folded\n".to_string() } else { format!("collapsed = {f}\n") })
             .collect();
         format!(
-            "# Carnet settings\ntheme = {theme}\npalette = {}\ndensity = {}\nfont = {}\nheading_font = {}\ncode_font = {}\nsize = {}\nwidth = {width}\nsort = {sort}\ndates = {}\ndivider = {}\ninitial_lines = {}\ninitial_font = {}\ninitial_color = {}\nlibrary_width = {}\nwindow = {}\ntoolbar = {}\nfocus = {}\ntypewriter = {}\nlinks = {}\nsidebar = {}\n{collapsed}check_updates = {}\ntold_update = {}\ndir = {dir}\n",
+            "# Carnet settings\ntheme = {theme}\npalette = {}\ndensity = {}\nfont = {}\nheading_font = {}\ncode_font = {}\nsize = {}\nwidth = {width}\nsort = {sort}\ndates = {}\ndivider = {}\ninitial_lines = {}\ninitial_font = {}\ninitial_color = {}\nlibrary_width = {}\nwindow = {}\ntoolbar = {}\nfocus = {}\ntypewriter = {}\nspellcheck = {}\nlinks = {}\nsidebar = {}\n{collapsed}check_updates = {}\ntold_update = {}\ndir = {dir}\n",
             self.palette.key(),
             self.density.key(),
             self.font,
@@ -479,6 +488,7 @@ impl Settings {
             if self.fade_tools { "fades" } else { "stays" },
             if self.focus { "on" } else { "off" },
             if self.typewriter { "on" } else { "off" },
+            if self.spellcheck { "on" } else { "off" },
             self.link_open.key(),
             if self.sidebar { "shown" } else { "hidden" },
             if self.check_updates { "on" } else { "off" },
@@ -496,6 +506,7 @@ impl Settings {
     pub fn reset_look(&mut self) {
         *self = Settings {
             wheel: self.wheel,
+            max_wheel_acceleration: self.max_wheel_acceleration,
             divider_text: std::mem::take(&mut self.divider_text),
             divider_picture: self.divider_picture.take(),
             sort: self.sort,
@@ -588,8 +599,10 @@ mod tests {
             fade_tools: false,
             focus: true,
             typewriter: true,
+            spellcheck: true,
             link_open: carnet_core::page::LinkOpen::DoubleClick,
             wheel: Wheel::Brisk,
+            max_wheel_acceleration: 4,
             sidebar: false,
             collapsed: [String::new(), "Work".to_string(), "Work/Old, kept = 2".to_string()].into(),
             check_updates: false,
