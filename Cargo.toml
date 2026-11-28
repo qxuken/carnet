@@ -21,7 +21,7 @@ carnet-sync = { path = "crates/carnet-sync", features = ["net"] }
 # Manager, the Secret Service on Linux (over zbus, as kui already is).
 keyring = "4"
 # Pin the native host and editor together across desktop platforms.
-kui-native = "=0.1.0-alpha.86"
+kui-native = "=0.1.0-alpha.87"
 # Pictures in notes: what a paste brings beyond text (kui puts a picture on
 # the clipboard but reads only text back) and the files'. Both are already
 # in kui-native's tree; these name them for Carnet's use.
