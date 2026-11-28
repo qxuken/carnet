@@ -14,6 +14,19 @@ pub fn html(md: &str, image_url: impl Fn(&str, bool) -> String) -> String {
     render(&parse_blocks(md), |src, wiki| Picture::Url(image_url(src, wiki)), false)
 }
 
+/// The text of a Carnet copy when pasted without its Markdown formatting.
+pub fn plain(md: &str) -> String {
+    let blocks = parse_blocks(md);
+    if blocks.is_empty() { return md.to_owned(); }
+    blocks.iter().map(|b| match &b.kind {
+        Kind::Table(t) => t.rows.iter().map(|r| r.cells.iter().map(|s| inline::plain(s)).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"),
+        Kind::Raw(s) => crate::page::code_body(s).map_or_else(|| s.clone(), |(a, b)| s[a..b].to_owned()),
+        Kind::Image { alt, .. } => alt.clone(),
+        Kind::Divider => String::new(),
+        _ => inline::plain(b.text_ref().unwrap_or_default()),
+    }).collect::<Vec<_>>().join("\n")
+}
+
 /// Where the viewer's picture is: a URL the page loads as it is (its
 /// `src`), or one for the page to fetch itself, kept in `data-picture`
 /// with no `src`, so the browser asks for nothing before the page has it.

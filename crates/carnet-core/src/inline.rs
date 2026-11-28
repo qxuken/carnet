@@ -1679,18 +1679,50 @@ pub fn tighten(text: &str, a: usize, b: usize) -> (usize, usize) {
 /// be left holding no words is dropped, so what lies between holds whole
 /// pairs only. Returns the new text and where `a` and `b` are in it.
 pub fn cut(text: &str, a: usize, b: usize) -> (String, usize, usize) {
-    cut_keeping(text, a, b, None)
+    cut_keeping(text, a, b, Cut::All)
 }
 
-/// `cut`, but a pair holding all of `a..b` is left whole unless it is of
-/// `keep`'s kind — the one being changed: italic put on inside a bold run
-/// nests in it, rather than cutting it in three.
-fn cut_keeping(text: &str, a: usize, b: usize, keep: Option<Kind>) -> (String, usize, usize) {
+#[derive(Clone, Copy)]
+enum Cut { All, Change(Kind), ClearStyles }
+
+/// Remove presentation marks only inside the selection. Links, pictures and
+/// hard breaks retain their original source. Code contents become literal text.
+pub fn clear_styles(text: &str, a: usize, b: usize) -> Option<(String, usize, usize)> {
+    let (a, b) = tighten(text, a, b);
+    if a >= b { return None; }
+    let edit = cut_keeping(text, a, b, Cut::ClearStyles);
+    if edit.0 == text { return None; }
+    let words = plain(text);
+    if plain(&edit.0) == words { return Some(edit); }
+    // As in edit_range, an adjacent stray delimiter can form a new pair
+    // when its neighbour loses a mark. Preserve the original visible words.
+    let (escaped, at) = escape_strays(text);
+    let edit = cut_keeping(&escaped, at[a], at[b], Cut::ClearStyles);
+    (plain(&edit.0) == words).then_some(edit)
+}
+
+fn literal_mark(b: u8) -> bool {
+    matches!(b, b'*' | b'_' | b'~' | b'=' | b'`' | b'[' | b']' | b'<' | b'\\')
+}
+
+pub(crate) fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() && literal_mark(ch as u8) { out.push('\\'); }
+        out.push(ch);
+    }
+    out
+}
+
+/// Split pairs at the boundaries. A style change keeps enclosing styles of
+/// other kinds, while clearing removes only the selected pieces of presentation pairs.
+fn cut_keeping(text: &str, a: usize, b: usize, mode: Cut) -> (String, usize, usize) {
     let r = read(text);
     let len = text.len();
     let (a, b) = (a.min(len), b.min(len));
     let words = |s: usize, e: usize| (s..e).any(|i| !r.styles[i].marker);
     let mut drop = vec![false; len];
+    let clear = matches!(mode, Cut::ClearStyles);
     // Marks put in at a place: closing ones before the cut there, opening
     // ones after it; each with its pair's start, for the nesting order.
     let mut closing: Vec<Vec<(usize, String)>> = vec![Vec::new(); len + 1];
@@ -1699,7 +1731,11 @@ fn cut_keeping(text: &str, a: usize, b: usize, keep: Option<Kind>) -> (String, u
         let (o0, o1) = p.open;
         let (c0, c1) = p.close;
         let crosses = |x: usize| o1 <= x && x <= c0;
-        if !crosses(a) && !crosses(b) {
+        if clear {
+            if matches!(p.kind, Kind::Link | Kind::Picture | Kind::File | Kind::Break) || a >= c0 || b <= o1 {
+                continue;
+            }
+        } else if !crosses(a) && !crosses(b) {
             continue;
         }
         // An autolink's words are its address: a cut in them is a cut in
@@ -1716,7 +1752,7 @@ fn cut_keeping(text: &str, a: usize, b: usize, keep: Option<Kind>) -> (String, u
         // Code is never kept whole around a change: its words are literal,
         // so a style goes outside it, not as marks inside; nor a picture,
         // whose one word is never parted from its marks.
-        if keep.is_some_and(|k| k != p.kind) && !matches!(p.kind, Kind::Code | Kind::Picture | Kind::File) && o1 <= a && b <= c0 {
+        if matches!(mode, Cut::Change(k) if k != p.kind) && !matches!(p.kind, Kind::Code | Kind::Picture | Kind::File) && o1 <= a && b <= c0 {
             continue;
         }
         let mut at = vec![o1, c0];
@@ -1739,6 +1775,7 @@ fn cut_keeping(text: &str, a: usize, b: usize, keep: Option<Kind>) -> (String, u
         let opener = |i: usize| r.pairs.iter().any(|q| q.open.0 <= i && i < q.open.1);
         for w in at.windows(2) {
             let (mut s, mut e) = (w[0], w[1]);
+            if clear && a <= s && e <= b { continue; }
             if delimited {
                 while s < e && (space(s) || closer(s)) {
                     s += 1;
@@ -1779,6 +1816,9 @@ fn cut_keeping(text: &str, a: usize, b: usize, keep: Option<Kind>) -> (String, u
             out.extend_from_slice(m.as_bytes());
         }
         if i < len && !drop[i] {
+            if clear && a <= i && i < b && r.styles[i].code && !r.styles[i].marker && literal_mark(src[i]) {
+                out.push(b'\\');
+            }
             out.push(src[i]);
         }
     }
@@ -1970,7 +2010,7 @@ fn escape_strays(text: &str) -> (String, Vec<usize>) {
     for (i, &c) in b.iter().enumerate() {
         at.push(out.len());
         let escaped = i > 0 && b[i - 1] == b'\\' && st[i - 1].marker;
-        if matches!(c, b'*' | b'_' | b'~' | b'=' | b'`' | b'[' | b']' | b'<' | b'\\') && !st[i].marker && !st[i].code && !escaped {
+        if literal_mark(c) && !st[i].marker && !st[i].code && !escaped {
             out.push(b'\\');
         }
         out.push(c);
@@ -1987,7 +2027,7 @@ fn edit_once(text: &str, a: usize, b: usize, kind: Kind, f: &impl Fn(&str) -> St
     }
     let v = Visible::of(text);
     let (da, db) = (v.drawn(a), v.drawn(b));
-    let (t, na, nb) = cut_keeping(text, a, b, Some(kind));
+    let (t, na, nb) = cut_keeping(text, a, b, Cut::Change(kind));
     let mid = f(&t[na..nb]);
     let out = merge(&join(&join(&t[..na], &mid), &t[nb..]));
     let w = Visible::of(&out);
@@ -2397,6 +2437,20 @@ pub fn change_case(text: &str, a: usize, b: usize, case: Case) -> Option<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_styles_preserves_links_literals_and_unselected_words() {
+        let text = "**keep [colour](https://example.com) <u>ред</u>**";
+        let a = text.find('[').unwrap();
+        let (out, a, b) = clear_styles(text, a, text.len()).unwrap();
+        assert_eq!(out, "**keep** [colour](https://example.com) ред");
+        assert_eq!(plain(&slice(&out, a, b)), "colour ред");
+        let code = "`**literal**`";
+        let (out, _, _) = clear_styles(code, 0, code.len()).unwrap();
+        assert_eq!(plain(&out), "**literal**");
+        assert!(styles(&out).iter().all(|s| !s.bold && !s.code));
+        assert!(clear_styles("plain", 1, 3).is_none());
+    }
 
     /// Each case on plain words, marks kept as written and read across,
     /// a link's address untouched, and letters whose other case is longer.

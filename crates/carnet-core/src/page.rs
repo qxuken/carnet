@@ -1163,6 +1163,23 @@ fn keep_writable(doc: &mut Doc, c: &mut Caret) {
 /// goes into a new paragraph beside it. A Markdown prefix typed at the
 /// start of a paragraph's line makes that line a block.
 pub fn insert(doc: &mut Doc, c: &mut Caret, s: &str) -> bool {
+    insert_text(doc, c, s, InsertMode::Typing)
+}
+
+/// Insert the clipboard's literal words, without interpreting Markdown or typing shortcuts.
+pub fn paste_plain(doc: &mut Doc, c: &mut Caret, words: &str) -> bool {
+    if words.is_empty() { return false; }
+    let words = words.replace("\r\n", "\n");
+    let (start, _) = ordered(doc, *c);
+    let raw = matches!(kind_at(doc, start.slot), Some(Kind::Raw(_)));
+    let words = if raw { words } else { inline::literal(&words) };
+    insert_text(doc, c, &words, InsertMode::PlainPaste)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InsertMode { Typing, PlainPaste }
+
+fn insert_text(doc: &mut Doc, c: &mut Caret, s: &str, mode: InsertMode) -> bool {
     if s.is_empty() {
         return delete_selection(doc, c);
     }
@@ -1195,7 +1212,7 @@ pub fn insert(doc: &mut Doc, c: &mut Caret, s: &str) -> bool {
     open_bare_code(doc, p.slot);
     let single = kind_at(doc, p.slot).is_some_and(single_line);
     let s = if single { s.replace('\n', " ") } else { s.to_string() };
-    let old = text(doc, p.slot).to_string();
+    let old = (mode == InsertMode::Typing).then(|| text(doc, p.slot).to_owned());
     // Anchor names stay on one line and cannot break out of their HTML
     // attribute. Spaces in a name are written as URL-friendly dashes.
     let s = if matches!(kind_at(doc, p.slot), Some(Kind::Text(t)) if doc::anchor_range(t).is_some()) {
@@ -1203,7 +1220,7 @@ pub fn insert(doc: &mut Doc, c: &mut Caret, s: &str) -> bool {
     } else { s };
     let marks = styled(doc, p.slot);
     let byte = if marks { settle_pos(doc, p).byte } else { p.byte };
-    let read = (marks && s.starts_with('\n')).then(|| reading(doc, p.slot));
+    let read = (marks && (s.starts_with('\n') || mode == InsertMode::PlainPaste)).then(|| reading(doc, p.slot));
     let Some(t) = text_mut(doc, p.slot) else { return false };
     let mut byte = floor_char(t, byte);
     // A line broken after its last letter: the marks closing the words
@@ -1212,13 +1229,18 @@ pub fn insert(doc: &mut Doc, c: &mut Caret, s: &str) -> bool {
     if marks && s.starts_with('\n') {
         byte = break_at(t, byte);
     }
+    if marks && mode == InsertMode::PlainPaste {
+        let (split, at, _) = inline::cut(t, byte, byte);
+        *t = split;
+        byte = at;
+    }
     drop(read);
     t.insert_str(byte, &s);
     *c = Caret::at(Pos {
         byte: byte + s.len(),
         ..p
     });
-    shortcuts(doc, c, &old);
+    if let Some(old) = old { shortcuts(doc, c, &old); }
     true
 }
 
@@ -2940,6 +2962,10 @@ fn letter_style(doc: &Doc, c: Caret) -> inline::Style {
 /// where they all have it, else on for all of them.
 pub fn style(doc: &mut Doc, c: &mut Caret, kind: inline::Kind) -> bool {
     edit_ranges(doc, c, |t, a, b| inline::emphasis(t, a, b, kind))
+}
+
+pub fn clear_styles(doc: &mut Doc, c: &mut Caret) -> bool {
+    edit_ranges(doc, c, inline::clear_styles)
 }
 
 /// Colour on the selection (`inline::tint`): the words' own when `ink`,
@@ -4762,6 +4788,25 @@ mod tests {
         assert_eq!((c.anchor.byte, c.head.byte), (12, 16), "still selects the word");
         style(&mut d, &mut c, inline::Kind::Bold);
         assert_eq!(text(&d, s), "make this bold");
+    }
+
+    #[test]
+    fn plain_paste_replaces_the_selection_without_parsing_markdown() {
+        let mut d = doc(vec![Block::text("before after")]);
+        let s = Slot::block(d.blocks()[0].id);
+        let mut c = Caret { anchor: Pos { slot: s, byte: 7 }, head: Pos { slot: s, byte: 12 } };
+        assert!(paste_plain(&mut d, &mut c, "**буквы**\r\n# title"));
+        assert_eq!(inline::plain(text(&d, s)), "before **буквы**\n# title");
+        assert!(inline::styles(text(&d, s)).iter().all(|s| !s.bold));
+        assert!(c.is_empty());
+        assert!(!paste_plain(&mut d, &mut c, ""));
+        let mut d = doc(vec![Block::text("**éé**")]);
+        let s = Slot::block(d.blocks()[0].id);
+        let mut c = Caret::at(Pos { slot: s, byte: 4 });
+        assert!(paste_plain(&mut d, &mut c, "hello"));
+        let line = text(&d, s);
+        assert_eq!(inline::plain(line), "éhelloé");
+        assert!(!inline::styles(line)[line.find("hello").unwrap()].bold);
     }
 
     /// Across blocks, a block the selection covers whole is covered whole

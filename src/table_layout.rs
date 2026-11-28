@@ -1,14 +1,38 @@
 //! Table columns share the available room according to visible content.
 
-use carnet_core::{doc::Table, inline};
+use carnet_core::{doc::{Block, Kind, Table}, inline};
 use kui_native::TextStyle;
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
+
+/// An immutable document block shared by the table measurement and page caches.
+/// While a cache holds the block, copy-on-write edits produce a new allocation.
+#[derive(Clone)]
+pub struct TableBlock(Rc<Block>);
+
+impl TableBlock {
+    pub fn new(block: &Rc<Block>) -> Self {
+        debug_assert!(matches!(block.kind, Kind::Table(_)));
+        Self(Rc::clone(block))
+    }
+
+    pub fn same(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
+    pub fn id(&self) -> u64 { self.0.id }
+}
+
+impl std::ops::Deref for TableBlock {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        let Kind::Table(table) = &self.0.kind else { unreachable!("expected a table block") };
+        table
+    }
+}
 
 #[derive(Default)]
 pub struct Cache(HashMap<u64, Measured>);
 
 struct Measured {
-    table: Table,
+    table: TableBlock,
     pad: f32,
     scale: f32,
     styles: [TextStyle; 2],
@@ -26,8 +50,9 @@ impl Cache {
     /// those measurements to the new room. Keep a snapshot so undo, edits
     /// and another note with the same block id cannot reuse stale widths.
     #[allow(clippy::too_many_arguments)]
-    pub fn columns(&mut self, id: u64, table: &Table, available: f32, pad: f32, scale: f32, scroll: bool, styles: [TextStyle; 2], measure: impl FnMut(&str, bool) -> f32) -> Vec<f32> {
-        let fresh = self.0.get(&id).is_some_and(|m| m.table == *table && m.pad == pad && m.scale == scale && m.styles == styles);
+    pub fn columns(&mut self, table: &TableBlock, available: f32, pad: f32, scale: f32, scroll: bool, styles: [TextStyle; 2], measure: impl FnMut(&str, bool) -> f32) -> Vec<f32> {
+        let id = table.id();
+        let fresh = self.0.get(&id).is_some_and(|m| m.table.same(table) && m.pad == pad && m.scale == scale && m.styles == styles);
         if !fresh {
             let previous = self.0.get(&id).filter(|m| m.pad == pad && m.scale == scale && m.styles == styles);
             let natural = measure_columns(table, pad, scale, previous, measure);
@@ -127,22 +152,27 @@ mod tests {
     #[test]
     fn unchanged_tables_and_resizes_reuse_measurements_but_edits_and_fonts_do_not() {
         let mut cache = Cache::default();
-        let mut table = Table::from_cells(vec![vec!["Title".into(), "Author".into()], vec!["Book".into(), "Name".into()]]);
+        let table = Table::from_cells(vec![vec!["Title".into(), "Author".into()], vec!["Book".into(), "Name".into()]]);
         let styles = [TextStyle::new(16.0), TextStyle::new(12.0)];
         let measure = |s: &str, _: bool| s.len() as f32 * 8.0;
-        let original = cache.columns(1, &table, 600.0, 14.0, 1.0, false, styles, measure);
+        let mut block = Rc::new(Block::new(Kind::Table(table)));
+        let original_block = TableBlock::new(&block);
+        let original = cache.columns(&original_block, 600.0, 14.0, 1.0, false, styles, measure);
         let no_measure = |_: &str, _: bool| panic!("unchanged content must not be remeasured");
-        assert_eq!(cache.columns(1, &table, 600.0, 14.0, 1.0, false, styles, no_measure), original);
-        let narrow = cache.columns(1, &table, 80.0, 14.0, 1.0, false, styles, no_measure);
+        assert_eq!(cache.columns(&original_block, 600.0, 14.0, 1.0, false, styles, no_measure), original);
+        let narrow = cache.columns(&original_block, 80.0, 14.0, 1.0, false, styles, no_measure);
         assert!((narrow.iter().sum::<f32>() - 80.0).abs() < 0.01);
-        assert!(cache.columns(1, &table, 80.0, 14.0, 1.0, true, styles, no_measure).iter().sum::<f32>() > 80.0);
+        assert!(cache.columns(&original_block, 80.0, 14.0, 1.0, true, styles, no_measure).iter().sum::<f32>() > 80.0);
+        let Kind::Table(table) = &mut Rc::make_mut(&mut block).kind else { unreachable!() };
         table.rows[1].cells[0] = "A much longer title for this book".into();
+        let source = TableBlock::new(&block);
         let mut edited_calls = 0;
-        let edited = cache.columns(1, &table, 600.0, 14.0, 1.0, false, styles, |s, h| { edited_calls += 1; measure(s, h) });
+        let edited = cache.columns(&source, 600.0, 14.0, 1.0, false, styles, |s, h| { edited_calls += 1; measure(s, h) });
         assert!(edited[0] > original[0]);
         assert_eq!(edited_calls, 2, "typing remeasures only the edited cell's text and word minimum");
+        assert_eq!(cache.columns(&original_block, 600.0, 14.0, 1.0, false, styles, measure), original, "undo restores the previous widths");
         let mut calls = 0;
-        cache.columns(1, &table, 600.0, 14.0, 1.0, false, [TextStyle::new(20.0), styles[1]], |s, h| { calls += 1; measure(s, h) });
+        cache.columns(&original_block, 600.0, 14.0, 1.0, false, [TextStyle::new(20.0), styles[1]], |s, h| { calls += 1; measure(s, h) });
         assert!(calls > 0, "a font change must remeasure");
     }
 }
