@@ -82,6 +82,16 @@ pub enum Job {
     Gone { account: Vec<u8> },
 }
 
+impl Job {
+    pub(crate) fn request(&self) -> Option<(ConnId, &[u8])> {
+        match self {
+            Self::Offer { conn, account, .. } | Self::Usage { conn, account, .. }
+            | Self::Fetch { conn, account, .. } | Self::Drop { conn, account, .. } => Some((*conn, account)),
+            Self::Gone { .. } => None,
+        }
+    }
+}
+
 /// Where files are kept: by account and id, sealed.
 pub trait Blobs: Send {
     /// Its size, if kept.
@@ -254,30 +264,36 @@ impl BlobFiles {
     /// changes under its id). True if it wasn't.
     pub fn keep(&self, account: &[u8], id: &[u8; 32], sealed: &[u8]) -> io::Result<bool> {
         use std::io::Write;
-        let tmp = self.spool.join(format!("{}-{}", hex(account), hex(id)));
-        let mut file = crate::private::create().open(&tmp)?;
+        let (mut file, tmp) = tempfile::NamedTempFile::new_in(&self.spool)?.into_parts();
         file.write_all(sealed)?;
         file.sync_all()?;
-        self.keep_file(account, id, &tmp)
+        drop(file);
+        self.publish(account, id, tmp)
     }
 
     /// The file at `tmp` (in the spool, written and synced) kept as `id`,
     /// and on the disk when this returns: a power cut after can't lose it.
     /// True if it wasn't kept already.
     pub fn keep_file(&self, account: &[u8], id: &[u8; 32], tmp: &Path) -> io::Result<bool> {
+        self.publish(account, id, tempfile::TempPath::try_from_path(tmp)?)
+    }
+
+    pub(crate) fn publish(&self, account: &[u8], id: &[u8; 32], tmp: tempfile::TempPath) -> io::Result<bool> {
         let to = self.path(account, id);
-        if to.exists() {
-            fs::remove_file(tmp)?;
-            return Ok(false);
-        }
         let dir = to.parent().expect("in a folder");
         if !dir.exists() {
             crate::private::dir(dir)?;
             sync_dir(&self.root)?;
         }
-        fs::rename(tmp, &to)?;
+        // Even concurrent commits must keep the first copy. Sync the
+        // directory before acknowledging either writer.
+        let new = match tmp.persist_noclobber(&to) {
+            Ok(()) => true,
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e.error),
+        };
         sync_dir(dir)?;
-        Ok(true)
+        Ok(new)
     }
 }
 
@@ -564,20 +580,17 @@ impl<B: Blobs> Worker<B> {
                     // never two. One offered again has its link counted
                     // once.
                     let size = sizes.get(i).copied().filter(|n| (sealed_len(0)..=MAX).contains(n));
-                    let again = pending.remove(&id);
-                    used = used.saturating_sub(again.map_or(0, |(n, _)| n));
+                    // Every outstanding link for an id must agree on
+                    // its size. A retry can't retire an earlier link.
+                    let reserved = pending.get(&id).map(|&(n, _)| n);
                     let refused = match (room, size) {
                         _ if !writable => Some(READ_ONLY),
                         (_, None) => Some(UNSIZED),
-                        (Some(left), _) if used >= left => Some(FULL),
+                        (_, Some(n)) if reserved.is_some_and(|old| old != n) => Some("This file already has an upload link for a different size."),
+                        (Some(left), _) if used.saturating_sub(reserved.unwrap_or(0)) >= left => Some(FULL),
                         _ => None,
                     };
                     if let Some(why) = refused {
-                        // Its link out still counts until it's past.
-                        if let Some((n, until)) = again {
-                            pending.insert(id, (n, until));
-                            used += n;
-                        }
                         if told.insert(why) {
                             out(send(conn, Carnet::Refused { reason: why.into() }));
                         }
@@ -587,11 +600,12 @@ impl<B: Blobs> Worker<B> {
                     if room.is_some() {
                         // As many as that out already: no answer now, and
                         // the device offers it again later.
-                        if pending.len() >= PENDING {
+                        if reserved.is_none() && pending.len() >= PENDING {
                             continue;
                         }
-                        pending.insert(id, (size, expires + PUT_TAKES));
-                        used += size;
+                        if pending.insert(id, (size, expires + PUT_TAKES)).is_none() {
+                            used += size;
+                        }
                     }
                     let url = self.blobs.link(&account, &id, Some(size), expires);
                     self.counts.links.fetch_add(1, Ordering::Relaxed);
@@ -782,6 +796,10 @@ mod tests {
         let said = at(&mut w, offer(vec![id(3)], 1000, 10_000), t + 2);
         assert_eq!(links(&said), 1);
         assert_eq!(w.pending(&acct), (10, 10_000));
+        // A different length can't replace the outstanding reservation.
+        let changed = at(&mut w, offer(vec![id(3)], 500, 10_000), t + 2);
+        assert_eq!(links(&changed), 0);
+        assert_eq!(w.pending(&acct), (10, 10_000));
         // Put: kept, its link no longer counted, the file is; still full.
         let Some(Carnet::BlobLink { url, .. }) = said.into_iter().next() else { panic!() };
         w.blobs.serve(&Transfer::Put { id: id(3), url, sealed: vec![1; 1000] }).unwrap();
@@ -840,6 +858,26 @@ mod tests {
         assert_eq!(links_at(&mut w, offer((10..20).map(id).collect()), t + LIFETIME + PUT_TAKES), 10);
         // And this server ends a put by then (`server::BLOB_TIMEOUT`).
         assert_eq!(crate::server::BLOB_TIMEOUT.as_secs(), PUT_TAKES);
+    }
+
+    #[test]
+    fn concurrent_commits_keep_one_whole_copy() {
+        let data = tempfile::tempdir().unwrap();
+        let files = BlobFiles::open(data.path()).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let winners = std::thread::scope(|scope| {
+            let writers = [b"first", b"other"].map(|bytes| {
+                let (start, files) = (&start, &files);
+                scope.spawn(move || {
+                    start.wait();
+                    files.keep(b"acct", &[1; 32], bytes).unwrap().then_some(bytes)
+                })
+            });
+            writers.into_iter().filter_map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(winners.len(), 1);
+        assert_eq!(fs::read(files.path(b"acct", &[1; 32])).unwrap(), winners[0]);
+        assert_eq!(fs::read_dir(&files.spool).unwrap().count(), 0);
     }
 
     /// Files: kept once, moved in whole; links signed for this server.

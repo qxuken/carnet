@@ -24,9 +24,10 @@
 //! TLS is the proxy's in front (nginx, Cloudflare, Caddy): this speaks
 //! plain HTTP.
 
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +44,7 @@ use futures_util::{SinkExt, StreamExt};
 use carnet_sync::invite::InviteCode;
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
 use crate::blobs::{BlobFiles, Blobs, Counts, FileBlobs, Job, Worker};
 use crate::links::Signer;
@@ -124,6 +125,9 @@ pub const MAX_QUEUED: usize = 16 * MAX_FRAME;
 /// idle between requests: past it, the connection closes, so one sent
 /// slowly holds nothing for long ([`serve_app`]).
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per listener, before a socket upgrades and passes to the sync gate.
+const HTTP_CONNECTIONS: usize = 1024;
+const TLS_HANDSHAKES: usize = 128;
 /// How long a request may take, its body read and its answer begun: the
 /// API's, the web app's files, a host's routes. Past it, 408.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -180,6 +184,8 @@ enum ToHub {
     Ping { reply: oneshot::Sender<()> },
     /// A frame the file worker made, for a socket: passed on as it is.
     Deliver { conn: ConnId, bytes: Vec<u8> },
+    /// Follows all replies to a file request, even after disconnect.
+    FilesDone { conn: ConnId, account: Vec<u8> },
     /// A socket with more of a room's records to come has written most of
     /// what it was sent: the next part ([`Hub::drained`]).
     Drained { conn: ConnId },
@@ -440,6 +446,51 @@ impl Gate {
     }
 }
 
+/// Charge file requests through delivery, including work already on the
+/// worker's thread. Account removal is mandatory housekeeping and must
+/// still get through when client requests have filled the queue.
+const FILE_REQUESTS: usize = 256;
+const ACCOUNT_FILE_REQUESTS: usize = 32;
+const SOCKET_FILE_REQUESTS: usize = 4;
+
+struct FileQueue {
+    tx: std::sync::mpsc::Sender<Job>,
+    total: usize,
+    accounts: HashMap<Vec<u8>, usize>,
+}
+
+impl FileQueue {
+    fn new(tx: std::sync::mpsc::Sender<Job>) -> Self {
+        Self { tx, total: 0, accounts: HashMap::new() }
+    }
+
+    fn submit(&mut self, job: Job, sockets: &HashMap<ConnId, Line>) -> Result<(), ConnId> {
+        let Some((conn, account)) = job.request() else {
+            let _ = self.tx.send(job);
+            return Ok(());
+        };
+        let Some(line) = sockets.get(&conn) else { return Ok(()) };
+        if self.total >= FILE_REQUESTS || self.accounts.get(account).copied().unwrap_or(0) >= ACCOUNT_FILE_REQUESTS {
+            return Err(conn);
+        }
+        let account = account.to_vec();
+        self.tx.send(job).map_err(|_| conn)?;
+        self.total += 1;
+        *self.accounts.entry(account).or_default() += 1;
+        line.meter.files.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn done(&mut self, account: &[u8]) {
+        let count = self.accounts.get_mut(account).expect("file request admitted");
+        *count -= 1;
+        if *count == 0 {
+            self.accounts.remove(account);
+        }
+        self.total -= 1;
+    }
+}
+
 /// The hub's thread: one thing at a time, from every socket.
 #[allow(clippy::too_many_arguments)]
 fn hub_thread(
@@ -462,7 +513,8 @@ fn hub_thread(
     // (`Meter::more`). So what waits stays under its pace, a part, and a
     // message more (a big one, a fragment) whatever the room holds.
     hub.backfill_part(BACKFILL_PART.min(limits.queue / 8));
-    let mut sockets: std::collections::HashMap<ConnId, Line> = Default::default();
+    let mut sockets = HashMap::new();
+    let mut worker = FileQueue::new(worker);
     let mut rng = OsRandom;
     let mut seen = Snapshot::default();
     while let Some(msg) = rx.blocking_recv() {
@@ -492,6 +544,14 @@ fn hub_thread(
                 Vec::new()
             }
             ToHub::Deliver { conn, bytes } => vec![Out::Send(conn, bytes)],
+            ToHub::FilesDone { conn, account } => {
+                worker.done(&account);
+                if let Some(line) = sockets.get(&conn) {
+                    line.meter.files.fetch_sub(1, Ordering::Release);
+                    line.meter.changed.notify_one();
+                }
+                Vec::new()
+            }
             ToHub::Drained { conn } => hub.drained(conn),
             ToHub::Run(job) => job(&mut hub),
             ToHub::Metrics { asked, reply } => {
@@ -510,7 +570,7 @@ fn hub_thread(
         };
         let mut outs = outs;
         loop {
-            route(&mut hub, &mut sockets, outs, &mut seen, &worker);
+            route(&mut hub, &mut sockets, outs, &mut seen, &mut worker);
             // Sockets with more of a room to come: sent it now if they've
             // written what they had, else once they have (their writer
             // says, `ToHub::Drained`).
@@ -540,7 +600,7 @@ fn hub_thread(
 
 /// What the hub said, done: frames queued for their sockets, sockets
 /// closed, files handed to the worker.
-fn route(hub: &mut Hub<Store>, sockets: &mut std::collections::HashMap<ConnId, Line>, outs: Vec<Out>, seen: &mut Snapshot, worker: &std::sync::mpsc::Sender<Job>) {
+fn route(hub: &mut Hub<Store>, sockets: &mut HashMap<ConnId, Line>, outs: Vec<Out>, seen: &mut Snapshot, worker: &mut FileQueue) {
     for o in outs {
         match o {
             Out::Send(conn, bytes) => {
@@ -560,13 +620,20 @@ fn route(hub: &mut Hub<Store>, sockets: &mut std::collections::HashMap<ConnId, L
                 // what it had coming goes.
                 for o in hub.disconnect(conn) {
                     if let Out::Blob(job) = o {
-                        let _ = worker.send(job);
+                        let _ = worker.submit(job, sockets);
                     }
                 }
             }
             // Files: allowed, and handed on; the worker does them.
             Out::Blob(job) => {
-                let _ = worker.send(job);
+                // Reconnect retries pending transfers, including fetches
+                // that have no retryable refusal in the wire protocol.
+                if let Err(conn) = worker.submit(job, sockets)
+                    && let Some(line) = sockets.get(&conn)
+                {
+                    line.meter.busy.store(true, Ordering::Release);
+                    line.meter.changed.notify_one();
+                }
             }
         }
     }
@@ -731,11 +798,17 @@ pub async fn serve_started(
                 }
             }
             match queued.recv_timeout(Duration::from_secs(3600).saturating_sub(swept.elapsed())) {
-                Ok(job) => worker.run(job, &mut |o| {
-                    if let Out::Send(conn, bytes) = o {
-                        let _ = deliver.send(ToHub::Deliver { conn, bytes });
+                Ok(job) => {
+                    let request = job.request().map(|(conn, account)| (conn, account.to_vec()));
+                    worker.run(job, &mut |o| {
+                        if let Out::Send(conn, bytes) = o {
+                            let _ = deliver.send(ToHub::Deliver { conn, bytes });
+                        }
+                    });
+                    if let Some((conn, account)) = request {
+                        let _ = deliver.send(ToHub::FilesDone { conn, account });
                     }
-                }),
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -868,10 +941,18 @@ pub async fn serve_app(listener: TcpListener, router: Router, stop: impl Future<
 /// anything of it is read.
 pub async fn serve_app_on(listener: TcpListener, router: Router, tls: Option<crate::tls::Tls>, stop: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
     let (closing, closed) = tokio::sync::watch::channel(false);
+    let connections = Arc::new(Semaphore::new(HTTP_CONNECTIONS));
+    let handshakes = Arc::new(Semaphore::new(TLS_HANDSHAKES));
     // Each connection holds one: all dropped, all done.
     let (open, mut done) = mpsc::channel::<()>(1);
     let mut stop = std::pin::pin!(stop);
     loop {
+        // Leave excess connections in the listener backlog. Shutdown
+        // must still wake the listener while all permits are in use.
+        let permit = tokio::select! {
+            permit = connections.clone().acquire_owned() => permit.expect("listener is open"),
+            _ = &mut stop => break,
+        };
         let (io, peer) = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(a) => a,
@@ -884,14 +965,21 @@ pub async fn serve_app_on(listener: TcpListener, router: Router, tls: Option<cra
             },
             _ = &mut stop => break,
         };
+        let handshake = if tls.is_some() {
+            let Ok(slot) = handshakes.clone().try_acquire_owned() else { continue };
+            Some(slot)
+        } else {
+            None
+        };
         let (router, tls) = (router.clone(), tls.clone());
         let (open, closed) = (open.clone(), closed.clone());
         tokio::spawn(async move {
-            let _open = open;
+            let _open = (open, permit);
             match tls {
                 None => connection(io, peer, router, closed).await,
                 Some(tls) => {
                     if let Ok(Ok(io)) = tokio::time::timeout(HEAD_TIMEOUT, tls.acceptor.accept(io)).await {
+                        drop(handshake);
                         connection(io, peer, router, closed).await;
                     }
                 }
@@ -1186,7 +1274,34 @@ struct BlobHttp {
     failures: AtomicU64,
     stored: AtomicU64,
     stored_bytes: AtomicU64,
-    next: AtomicU64,
+    staging: Mutex<HashSet<UploadKey>>,
+}
+
+type UploadKey = (Vec<u8>, [u8; 32]);
+
+/// Each upload stages at most blobs::MAX bytes. Hold its place through
+/// publication, including a blocking commit that outlives its request.
+const STAGED_UPLOADS: usize = 16;
+
+struct Upload {
+    http: Arc<BlobHttp>,
+    key: UploadKey,
+}
+
+impl Upload {
+    fn reserve(http: &Arc<BlobHttp>, key: UploadKey) -> Option<Self> {
+        let mut staging = http.staging.lock().unwrap_or_else(|e| e.into_inner());
+        if staging.len() >= STAGED_UPLOADS || !staging.insert(key.clone()) {
+            return None;
+        }
+        Some(Self { http: http.clone(), key })
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.http.staging.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
 }
 
 /// A link's grant, or why not: refused alike whatever is wrong with it.
@@ -1255,52 +1370,56 @@ async fn blob_put(
     if len != g.max {
         return (StatusCode::BAD_REQUEST, "not the length this link is for").into_response();
     }
+    let Some(upload) = Upload::reserve(&l.http, (g.account.clone(), g.id)) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response();
+    };
     // Its account deleted since the link was given: nothing of it is kept
     // again. (One deleted while the put comes is swept within the hour.)
     if !account_here(&l.hub, g.account.clone()).await {
         return (StatusCode::FORBIDDEN, "this link's account is no more").into_response();
     }
-    let n = l.http.next.fetch_add(1, Ordering::Relaxed);
-    let tmp = l.files.spool.join(format!("put-{n}"));
-    let failed = |l: &Links, tmp: &std::path::Path, status: StatusCode| {
+    let failed = |status: StatusCode| {
         l.http.failures.fetch_add(1, Ordering::Relaxed);
-        let _ = std::fs::remove_file(tmp);
         status.into_response()
     };
-    let Ok(mut file) = tokio::fs::OpenOptions::from(crate::private::create()).open(&tmp).await else {
-        return failed(&l, &tmp, StatusCode::INTERNAL_SERVER_ERROR);
+    // The path owns cleanup even if the request times out during open,
+    // streaming or sync. Only the commit may take ownership of it.
+    let spool = l.files.spool.clone();
+    let Ok(Ok(staged)) = tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(spool)).await else {
+        return failed(StatusCode::INTERNAL_SERVER_ERROR);
     };
+    let (file, tmp) = staged.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
     let mut got = 0u64;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else { return failed(&l, &tmp, StatusCode::BAD_REQUEST) };
+        let Ok(chunk) = chunk else { return failed(StatusCode::BAD_REQUEST) };
         got += chunk.len() as u64;
         if got > len {
-            return failed(&l, &tmp, StatusCode::BAD_REQUEST);
+            return failed(StatusCode::BAD_REQUEST);
         }
         if file.write_all(&chunk).await.is_err() {
-            return failed(&l, &tmp, StatusCode::INTERNAL_SERVER_ERROR);
+            return failed(StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
     if got != len {
-        return failed(&l, &tmp, StatusCode::BAD_REQUEST);
+        return failed(StatusCode::BAD_REQUEST);
     }
     // On the disk before it's said kept: the 204 is the device's word
     // that the file is safe, and it names it in its notes on that.
     if file.flush().await.is_err() || file.sync_all().await.is_err() {
-        return failed(&l, &tmp, StatusCode::INTERNAL_SERVER_ERROR);
+        return failed(StatusCode::INTERNAL_SERVER_ERROR);
     }
     drop(file);
     let files = l.files.clone();
-    let kept = tokio::task::spawn_blocking({
-        let (tmp, account) = (tmp.clone(), g.account.clone());
-        move || files.keep_file(&account, &g.id, &tmp)
-    })
-    .await;
+    let kept = tokio::task::spawn_blocking(move || {
+        let (account, id) = &upload.key;
+        let new = files.publish(account, id, tmp)?;
+        files.unmark(account, id);
+        Ok::<_, std::io::Error>(new)
+    }).await;
     match kept {
         Ok(Ok(new)) => {
-            // Put again: wanted, if it was dropped.
-            l.files.unmark(&g.account, &g.id);
             l.http.puts.fetch_add(1, Ordering::Relaxed);
             if new {
                 l.http.stored.fetch_add(1, Ordering::Relaxed);
@@ -1308,7 +1427,7 @@ async fn blob_put(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => failed(&l, &tmp, StatusCode::INTERNAL_SERVER_ERROR),
+        _ => failed(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
@@ -1421,6 +1540,10 @@ struct Meter {
     queued: AtomicUsize,
     /// What it gave the hub that the hub hasn't done yet.
     given: AtomicUsize,
+    /// Requests still waiting for the file worker's answers.
+    files: AtomicUsize,
+    /// File work was refused. Close with a retryable status.
+    busy: AtomicBool,
     /// Past its budget: nothing more is queued, and it closes.
     over: AtomicBool,
     /// Logged in: no login timeout.
@@ -1449,7 +1572,9 @@ impl Meter {
     /// Whether its device's next frame is read: the hub has done all it
     /// was given, and (nearly) all it sent is written.
     fn caught_up(&self, pace: usize) -> bool {
-        self.given.load(Ordering::Acquire) == 0 && self.queued.load(Ordering::Acquire) < pace
+        self.given.load(Ordering::Acquire) == 0
+            && self.files.load(Ordering::Acquire) < SOCKET_FILE_REQUESTS
+            && self.queued.load(Ordering::Acquire) < pace
     }
 }
 
@@ -1497,6 +1622,7 @@ enum End {
     Gone,
     /// Past its budget: it isn't reading, so nothing more is sent.
     Over,
+    Busy,
     /// Too long to log in, or nothing heard: it's told, briefly.
     Late(&'static str),
 }
@@ -1554,6 +1680,9 @@ async fn socket_task(app: App, socket: WebSocket, client: String, said: compat::
         app.hub.send(ToHub::Frame { conn, bytes }).is_ok()
     };
     let end = loop {
+        if meter.busy.load(Ordering::Acquire) {
+            break End::Busy;
+        }
         if meter.over.load(Ordering::Acquire) {
             break End::Over;
         }
@@ -1600,13 +1729,16 @@ async fn socket_task(app: App, socket: WebSocket, client: String, said: compat::
         End::Over => Some(&app.closes.budget),
         End::Late(LOGIN_LATE) => Some(&app.closes.login),
         End::Late(_) => Some(&app.closes.idle),
-        End::Gone => None,
+        End::Gone | End::Busy => None,
     };
     if let Some(c) = counted {
         c.fetch_add(1, Ordering::Relaxed);
     }
     match end {
         End::Over => writer.abort(),
+        End::Busy => {
+            line.send(Message::Close(Some(CloseFrame { code: close_code::AGAIN, reason: "file service busy, try again".into() })));
+        }
         End::Late(why) => {
             line.send(Message::Close(Some(CloseFrame { code: close_code::POLICY, reason: why.into() })));
         }
@@ -1623,7 +1755,7 @@ async fn socket_task(app: App, socket: WebSocket, client: String, said: compat::
     // sends meanwhile is read and let be until its own Close. Closed under
     // it instead, its next frame is answered by a reset, and a device on
     // Windows loses with it the Close it hadn't read yet, and why.
-    if matches!(end, End::Late(_)) {
+    if matches!(end, End::Late(_) | End::Busy) {
         let _ = tokio::time::timeout_at(until, async {
             while let Some(Ok(m)) = stream.next().await {
                 if matches!(m, Message::Close(_)) {
@@ -1632,5 +1764,67 @@ async fn socket_task(app: App, socket: WebSocket, client: String, said: compat::
             }
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_a_put_releases_its_place_and_spool_file() {
+        let data = tempfile::tempdir().unwrap();
+        let files = BlobFiles::open(data.path()).unwrap();
+        let signer = Arc::new(Signer::new([9; 32]));
+        let account = b"account".to_vec();
+        let grant = crate::links::Grant { account: account.clone(), id: [1; 32], max: 64, expires: now() + 60, put: true };
+        let token = signer.sign(&grant);
+        let (hub, mut requests) = mpsc::unbounded_channel();
+        let http = Arc::new(BlobHttp::default());
+        let links = Links { signer, files: files.clone(), http: http.clone(), hub };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("64"));
+        // Wait until the handler has opened its temporary file.
+        let (reading, started) = oneshot::channel();
+        let body = axum::body::Body::from_stream(futures_util::stream::once(async move {
+            reading.send(()).unwrap();
+            std::future::pending::<std::io::Result<Vec<u8>>>().await
+        }));
+        let put = tokio::spawn(blob_put(State(links), axum::extract::Path(token), headers, body));
+        let mut store: Store = Box::<crate::Memory>::default();
+        store.add_account(&account, true).unwrap();
+        let Some(ToHub::Run(check)) = requests.recv().await else { panic!("account check") };
+        check(&mut Hub::new("https://notes.example", store));
+        started.await.unwrap();
+        assert_eq!(std::fs::read_dir(&files.spool).unwrap().count(), 1);
+        assert!(Upload::reserve(&http, (account.clone(), grant.id)).is_none());
+        put.abort();
+        assert!(put.await.unwrap_err().is_cancelled());
+        assert_eq!(std::fs::read_dir(&files.spool).unwrap().count(), 0);
+        assert!(Upload::reserve(&http, (account, grant.id)).is_some());
+    }
+
+    #[test]
+    fn file_requests_are_charged_until_done() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut queue = FileQueue::new(tx);
+        let (to, _reader) = mpsc::unbounded_channel();
+        let meter = Arc::new(Meter::default());
+        let sockets = HashMap::from([(1, Line { to, meter: meter.clone(), budget: MAX_QUEUED })]);
+        let request = |account| Job::Fetch { conn: 1, account: vec![account], ids: vec![[1; 32]] };
+        for i in 0..FILE_REQUESTS {
+            queue.submit(request((i / ACCOUNT_FILE_REQUESTS) as u8), &sockets).unwrap();
+            if i + 1 == SOCKET_FILE_REQUESTS {
+                assert!(!meter.caught_up(MAX_QUEUED));
+            }
+            if i + 1 == ACCOUNT_FILE_REQUESTS {
+                assert_eq!(queue.submit(request(0), &sockets), Err(1));
+            }
+        }
+        assert_eq!(queue.submit(request(255), &sockets), Err(1));
+        queue.submit(Job::Gone { account: vec![99] }, &sockets).unwrap();
+        assert_eq!(rx.try_iter().count(), FILE_REQUESTS + 1);
+        queue.done(&[0]);
+        assert!(queue.submit(request(0), &sockets).is_ok());
     }
 }

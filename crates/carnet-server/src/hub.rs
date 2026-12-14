@@ -19,7 +19,7 @@ use loro_protocol::ProtocolMessage;
 
 use crate::blobs::Job;
 use crate::limits::{self, Limiter};
-use crate::quota::{Admission, ByInvite, NO_ACCOUNT_EMAIL, NOTES_FULL, PasswordEmails, Quota, ROOM_FULL, Unlimited, password_email_is};
+use crate::quota::{Admission, ByInvite, NO_ACCOUNT_EMAIL, NOTES_FULL, PasswordEmails, Quota, READ_ONLY, ROOM_FULL, Unlimited, password_email_is};
 use crate::storage::{self, Live, Logged, Span, Storage, covers};
 
 pub type ConnId = u64;
@@ -1052,7 +1052,15 @@ impl<S: Storage> Hub<S> {
             }
             Carnet::ListDevices => vec![self.devices_frame(conn, &account, &me)],
             Carnet::Revoke { device, epoch, keys, cards } => self.revoke(conn, &account, &me, device, epoch, keys, cards),
+            // Checking an unverified snapshot is part of reading it.
+            // A device that couldn't open it immediately asks again for
+            // the original records. Manual rollback still needs a write.
             Carnet::Checked { room, vv, ok } => self.checked(&account, &me, &room, &vv, ok),
+            Carnet::RollBack { .. } | Carnet::Repair { .. } | Carnet::RoomRemove { .. } | Carnet::BlobDrop { .. }
+                if !self.quota.limit(&account).writable =>
+            {
+                vec![carnet(conn, Carnet::Refused { reason: READ_ONLY.into() })]
+            }
             Carnet::Inspect => vec![self.inspected(conn, &account)],
             Carnet::RollBack { room } => match self.store.roll_back(&account, &room) {
                 Ok(true) => {
