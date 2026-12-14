@@ -7,6 +7,7 @@
 mod common;
 
 use carnet_server::hub::{KEEP, QUIET};
+use carnet_server::quota::{Limit, Quota};
 use carnet_server::storage::covers;
 use carnet_server::{ConnId, Out, Storage};
 use carnet_sync::crypto::{Random, VaultKey};
@@ -18,6 +19,14 @@ use common::*;
 use loro_protocol::ProtocolMessage;
 
 const NOW: u64 = 1_760_000_000;
+
+struct ReadOnly;
+
+impl Quota for ReadOnly {
+    fn limit(&self, _: &[u8]) -> Limit {
+        Limit { writable: false, ..Limit::default() }
+    }
+}
 
 fn net(seed: u64, store: Box<dyn Storage>) -> (Net, VaultKey) {
     let mut net = Net::new(seed, store);
@@ -76,6 +85,15 @@ fn a_room_past_its_limits_becomes_a_base_a_new_device_starts_from() {
 /// the server puts back what it stood for; that device then gets it all.
 #[test]
 fn a_snapshot_that_lies_is_caught_and_rolled_back() {
+    check_bad_snapshot(false);
+}
+
+#[test]
+fn a_read_only_device_can_read_past_a_bad_snapshot() {
+    check_bad_snapshot(true);
+}
+
+fn check_bad_snapshot(read_only: bool) {
     for store in stores() {
         let (mut net, vault) = net(31, store);
         let a = net.first_device(&vault);
@@ -99,6 +117,9 @@ fn a_snapshot_that_lies_is_caught_and_rolled_back() {
         assert!(net.hub.store().base(ACCOUNT, ROOM).is_some(), "the server can't tell: it reads no snapshot");
         net.meddle = None;
 
+        if read_only {
+            net.hub.set_quota(std::sync::Arc::new(ReadOnly));
+        }
         let b = net.pair(a, b"laptop", 2);
         assert!(net.device(b).events.contains(&Event::BadSnapshot(ROOM.into())));
         assert!(net.hub.store().base(ACCOUNT, ROOM).is_none(), "rolled back");

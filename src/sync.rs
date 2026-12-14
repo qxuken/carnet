@@ -1423,7 +1423,7 @@ impl Sync {
                                 let _ = r.forget(key);
                             }
                         }
-                        Event::BlobsDropped(ids) => {
+                        Event::BlobsDropped(ids) | Event::BlobDropsCancelled(ids) => {
                             if let Some(p) = self.pending.as_mut() {
                                 p.done_files(&ids);
                             }

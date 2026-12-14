@@ -1052,16 +1052,15 @@ impl<S: Storage> Hub<S> {
             }
             Carnet::ListDevices => vec![self.devices_frame(conn, &account, &me)],
             Carnet::Revoke { device, epoch, keys, cards } => self.revoke(conn, &account, &me, device, epoch, keys, cards),
-            // A read-only plan keeps existing content. Devices may still
-            // manage credentials and the account itself. A snapshot check
-            // can roll back the base, so defer that maintenance too.
-            Carnet::Checked { .. } if !self.quota.limit(&account).writable => Vec::new(),
+            // Checking an unverified snapshot is part of reading it.
+            // A device that couldn't open it immediately asks again for
+            // the original records. Manual rollback still needs a write.
+            Carnet::Checked { room, vv, ok } => self.checked(&account, &me, &room, &vv, ok),
             Carnet::RollBack { .. } | Carnet::Repair { .. } | Carnet::RoomRemove { .. } | Carnet::BlobDrop { .. }
                 if !self.quota.limit(&account).writable =>
             {
                 vec![carnet(conn, Carnet::Refused { reason: READ_ONLY.into() })]
             }
-            Carnet::Checked { room, vv, ok } => self.checked(&account, &me, &room, &vv, ok),
             Carnet::Inspect => vec![self.inspected(conn, &account)],
             Carnet::RollBack { room } => match self.store.roll_back(&account, &room) {
                 Ok(true) => {
