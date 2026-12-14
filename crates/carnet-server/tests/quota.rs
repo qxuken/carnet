@@ -153,6 +153,38 @@ fn a_limit_changed_is_told_to_the_devices_online() {
     }
 }
 
+#[test]
+fn pending_deletions_wait_for_write_access() {
+    for store in stores() {
+        let mut net = Net::new(83, store);
+        let plan = Arc::new(Plan(Mutex::new(Limit::default())));
+        net.hub.set_quota(plan.clone());
+        let vault = VaultKey::generate(&mut net.rng);
+        let a = net.first_device(&vault);
+        net.write(a, "saved");
+        let mut away = net.take(a);
+        away.session.remove_room(ROOM);
+        away.notes.docs.remove(ROOM);
+        away.session.drop_blobs(&[[1; 32]]);
+        plan.0.lock().unwrap().writable = false;
+        let a = net.back(away);
+        assert!(!net.hub.store().is_removed(ACCOUNT, ROOM));
+        assert!(!net.hub.store().spans(ACCOUNT, ROOM).is_empty());
+        assert_eq!(net.device(a).session.pending_removals(), (vec![ROOM.into()], vec![[1; 32]]));
+        net.device(a).session.roll_back(ROOM);
+        net.device(a).session.repair(ROOM);
+        net.pump();
+        assert_eq!(events(&mut net, a).iter().filter(|e| **e == Event::Refused(READ_ONLY.into())).count(), 4);
+
+        plan.0.lock().unwrap().writable = true;
+        let outs = net.hub.limit_changed(ACCOUNT);
+        net.route(outs);
+        net.pump();
+        assert!(net.hub.store().is_removed(ACCOUNT, ROOM));
+        assert_eq!(net.device(a).session.pending_removals(), (vec![], vec![]));
+    }
+}
+
 /// What a device says waits to be sent: a change made offline, until the
 /// server keeps it; a save that changes nothing waits for nothing.
 #[test]

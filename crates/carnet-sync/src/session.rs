@@ -600,7 +600,7 @@ impl Session {
         self.coming.remove(room);
         self.waiting.remove(room);
         self.kept.remove(room);
-        if self.removing.insert(room.to_string()) && self.state == State::Ready {
+        if self.removing.insert(room.to_string()) && self.state == State::Ready && !self.limited {
             self.send(Frame::Carnet(Carnet::RoomRemove { room: room.to_string() }));
         }
     }
@@ -616,8 +616,26 @@ impl Session {
     /// ([`Event::BlobsDropped`]).
     pub fn drop_blobs(&mut self, ids: &[BlobId]) {
         let new: Vec<BlobId> = ids.iter().copied().filter(|id| self.dropping.insert(*id)).collect();
-        if self.state == State::Ready {
+        if self.state == State::Ready && !self.limited {
             self.send_drops(&new);
+        }
+    }
+
+    /// Deletions stay pending until acknowledged, including those
+    /// made offline or while the account could only read.
+    fn send_removals(&mut self) {
+        for room in self.removing.clone() {
+            self.send(Frame::Carnet(Carnet::RoomRemove { room }));
+        }
+        let dropping: Vec<BlobId> = self.dropping.iter().copied().collect();
+        self.send_drops(&dropping);
+    }
+
+    fn became_writable(&mut self) {
+        if self.limited && self.read_only.is_empty() {
+            self.limited = false;
+            self.send_removals();
+            self.events.push(Event::Writable);
         }
     }
 
@@ -1141,11 +1159,7 @@ impl Session {
                 let card = self.card(rng);
                 self.send(Frame::Carnet(Carnet::SetCard { card }));
                 // What was deleted while away, told before the rest.
-                for room in self.removing.clone() {
-                    self.send(Frame::Carnet(Carnet::RoomRemove { room }));
-                }
-                let dropping: Vec<BlobId> = self.dropping.iter().copied().collect();
-                self.send_drops(&dropping);
+                self.send_removals();
                 for room in docs.rooms() {
                     if !self.removing.contains(&room) {
                         self.join(&room, docs);
@@ -1288,7 +1302,15 @@ impl Session {
                     self.send(Frame::Carnet(Carnet::SetCard { card }));
                 }
             }
-            Frame::Carnet(Carnet::Refused { reason }) => self.events.push(Event::Refused(reason)),
+            Frame::Carnet(Carnet::Refused { reason }) => {
+                // A pending deletion can be refused before any room
+                // joins, even if it was the last room on this device.
+                if reason == READ_ONLY && self.state == State::Ready && !self.limited {
+                    self.limited = true;
+                    self.events.push(Event::ReadOnly);
+                }
+                self.events.push(Event::Refused(reason));
+            }
             Frame::Carnet(Carnet::Compact { room }) if self.state == State::Ready => {
                 self.send_snapshot(&room, docs, rng);
                 // Compacted, a room the server took no more of takes more
@@ -1337,10 +1359,7 @@ impl Session {
                                 self.join(&room, docs);
                             }
                         }
-                        if self.limited {
-                            self.limited = false;
-                            self.events.push(Event::Writable);
-                        }
+                        self.became_writable();
                     } else {
                         // Every room joined is read only from now on: no
                         // write is sent to be refused.
@@ -1439,7 +1458,7 @@ impl Session {
                     } else {
                         self.waiting.insert(room_id.clone());
                     }
-                    if self.read_only.is_empty() {
+                    if !self.limited {
                         self.limited = true;
                         self.events.push(Event::ReadOnly);
                     }
@@ -1447,10 +1466,7 @@ impl Session {
                     return;
                 }
                 self.read_only.remove(&room_id);
-                if self.limited && self.read_only.is_empty() {
-                    self.limited = false;
-                    self.events.push(Event::Writable);
-                }
+                self.became_writable();
                 self.send_missing(&room_id, docs, rng);
             }
             ProtocolMessage::JoinError { room_id, .. } => {
