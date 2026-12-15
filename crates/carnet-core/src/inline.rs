@@ -84,12 +84,18 @@ impl Drop for CellText {
 /// (under a [`file_text`]): each its place, its words and its address.
 /// Empty for any other line, or read otherwise.
 pub fn tiles(text: &str) -> Vec<FileLink> {
+    if !FILES.get() || !could_be_tiles(text) {
+        return Vec::new();
+    }
     read(text).files
 }
 
 /// The pictures among a cell's words, as the cell's editor reads them: not
 /// in code, nor after a backslash (`\![…](…)`).
 pub fn cell_pictures(text: &str) -> Vec<CellPicture> {
+    if !text.contains("![") {
+        return Vec::new();
+    }
     let _cell = cell_text(true);
     read(text).pictures
 }
@@ -203,7 +209,8 @@ pub struct Tint {
     pub close: (usize, usize),
 }
 
-struct Read {
+#[derive(Default)]
+pub(crate) struct Read {
     styles: Vec<Style>,
     tints: Vec<Tint>,
     pairs: Vec<Pair>,
@@ -219,7 +226,20 @@ struct Read {
 /// The line as runs of one style each: `(start, end, style)`, in order,
 /// covering every byte.
 pub fn runs(text: &str) -> Vec<(usize, usize, Style)> {
+    if unmarked(text) {
+        return plain_run(text);
+    }
     runs_of(&styles(text))
+}
+
+// Conservative rejection only. Include the starts of autolinks (scheme
+// colon, www dot and mail @), escapes, breaks, pictures and drawn dashes.
+fn unmarked(text: &str) -> bool {
+    !text.bytes().any(|b| matches!(b, b'\\' | b'`' | b'[' | b'<' | b'*' | b'_' | b'~' | b'=' | b'@' | b':' | b'.' | b'-' | b'\n'))
+}
+
+fn plain_run(text: &str) -> Vec<(usize, usize, Style)> {
+    if text.is_empty() { Vec::new() } else { vec![(0, text.len(), Style::default())] }
 }
 
 fn runs_of(styles: &[Style]) -> Vec<(usize, usize, Style)> {
@@ -248,7 +268,7 @@ pub fn pairs(text: &str) -> Vec<Pair> {
     read(text).pairs
 }
 
-fn read(text: &str) -> Read {
+pub(crate) fn read(text: &str) -> Read {
     read_counting(text, Count::Whole)
 }
 
@@ -265,10 +285,13 @@ enum Count {
 fn read_counting(text: &str, count: Count) -> Read {
     let b = text.as_bytes();
     let mut st = vec![Style::default(); b.len()];
+    if unmarked(text) {
+        return Read { styles: st, ..Read::default() };
+    }
     if let Some((from, to)) = doc::anchor_range(text) {
         st.fill(Style { marker: true, ..Style::default() });
         st[from..to].fill(Style::default());
-        return Read { styles: st, tints: Vec::new(), pairs: Vec::new(), pictures: Vec::new(), files: Vec::new(), breaks: Vec::new(), dashes: Vec::new() };
+        return Read { styles: st, ..Read::default() };
     }
     let mut pairs: Vec<Pair> = Vec::new();
     // Bytes a later pass leaves alone: code, and a link's address.
@@ -343,7 +366,7 @@ fn read_counting(text: &str, count: Count) -> Read {
 
     // A cell's pictures, outside code: the `!` the word, the rest marks.
     let mut pictures = Vec::new();
-    if IN_CELL.get() {
+    if IN_CELL.get() && text.contains("![") {
         // The pairs so far are code's, in order along the line: those
         // ended before a picture starts are passed for good.
         let code = pairs.len();
@@ -461,63 +484,9 @@ fn read_counting(text: &str, count: Count) -> Read {
     // Colour: `<mark …>…</mark>` and `<span style="…">…</span>`, nested
     // as HTML nests, and underline's `<u>…</u>` (`<ins>…</ins>`) among
     // them; then `==…==`.
-    // A tag is checked against what is quiet in a count kept beside the
-    // line, and against the closing tags already taken, so a long tag
-    // that fails is not walked again for every `<` inside it.
-    let mut found: Vec<Tint> = Vec::new();
-    let mut unders: Vec<Pair> = Vec::new();
-    let tags = Tags::of(text);
-    let mut was_quiet = vec![0usize; b.len() + 1];
-    for k in 0..b.len() {
-        was_quiet[k + 1] = was_quiet[k] + usize::from(quiet[k]);
-    }
-    let any_quiet = |(x, y): (usize, usize)| was_quiet[y] > was_quiet[x];
-    let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
-    let any_taken = |taken: &BTreeMap<usize, usize>, (x, y): (usize, usize)| taken.range(..y).next_back().is_some_and(|(_, &e)| e > x);
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'<' || quiet[i] {
-            i += 1;
-            continue;
-        }
-        let Some((name, open_end, close)) = tags.closed(text, i) else {
-            i += 1;
-            continue;
-        };
-        let open = (i, open_end);
-        if any_quiet(open) || any_quiet(close) || any_taken(&taken, open) || any_taken(&taken, close) {
-            i += 1;
-            continue;
-        }
-        for k in (i..open_end).chain(close.0..close.1) {
-            st[k].marker = true;
-            quiet[k] = true;
-        }
-        taken.insert(close.0, close.1);
-        if matches!(name, "u" | "ins") {
-            unders.push(Pair { kind: Kind::Underline, open, close });
-        } else {
-            let (ink, mark) = tag_colors(&text[i..open_end]);
-            found.push(Tint { ink, mark, open, close });
-        }
-        i = open_end;
-    }
-    // Underlined: the words inside any pair of the tags, however deep, in
-    // one pass along the line.
-    if !unders.is_empty() {
-        let mut depth = vec![0i32; b.len() + 1];
-        for p in &unders {
-            depth[p.open.1] += 1;
-            depth[p.close.0] -= 1;
-        }
-        let mut level = 0;
-        for (k, s) in st.iter_mut().enumerate() {
-            level += depth[k];
-            if level > 0 {
-                s.underline = true;
-            }
-        }
-        pairs.extend(unders);
+    let mut found = Vec::new();
+    if text.contains("</") {
+        read_tags(text, &mut st, &mut quiet, &mut found, &mut pairs);
     }
     let mut open: Option<usize> = None;
     let mut i = 0;
@@ -701,10 +670,77 @@ fn read_counting(text: &str, count: Count) -> Read {
     }
     let dashes = dashes_of(text, &st, &quiet);
     let mut r = Read { styles: st, tints: found, pairs, pictures, files: Vec::new(), breaks, dashes };
-    if FILES.get() && !IN_CELL.get() {
+    if FILES.get() && !IN_CELL.get() && could_be_tiles(text) {
         tile_files(text, &mut r);
     }
     r
+}
+
+fn read_tags(text: &str, st: &mut [Style], quiet: &mut [bool], found: &mut Vec<Tint>, pairs: &mut Vec<Pair>) {
+    // A tag is checked against what is quiet in a count kept beside the
+    // line, and against the closing tags already taken, so a long tag
+    // that fails is not walked again for every `<` inside it.
+    let b = text.as_bytes();
+    let mut unders: Vec<Pair> = Vec::new();
+    let tags = Tags::of(text);
+    let mut was_quiet = vec![0usize; b.len() + 1];
+    for k in 0..b.len() {
+        was_quiet[k + 1] = was_quiet[k] + usize::from(quiet[k]);
+    }
+    let any_quiet = |(x, y): (usize, usize)| was_quiet[y] > was_quiet[x];
+    let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
+    let any_taken = |taken: &BTreeMap<usize, usize>, (x, y): (usize, usize)| taken.range(..y).next_back().is_some_and(|(_, &e)| e > x);
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'<' || quiet[i] {
+            i += 1;
+            continue;
+        }
+        let Some((name, open_end, close)) = tags.closed(text, i) else {
+            i += 1;
+            continue;
+        };
+        let open = (i, open_end);
+        if any_quiet(open) || any_quiet(close) || any_taken(&taken, open) || any_taken(&taken, close) {
+            i += 1;
+            continue;
+        }
+        for k in (i..open_end).chain(close.0..close.1) {
+            st[k].marker = true;
+            quiet[k] = true;
+        }
+        taken.insert(close.0, close.1);
+        if matches!(name, "u" | "ins") {
+            unders.push(Pair { kind: Kind::Underline, open, close });
+        } else {
+            let (ink, mark) = tag_colors(&text[i..open_end]);
+            found.push(Tint { ink, mark, open, close });
+        }
+        i = open_end;
+    }
+    // Underlined: the words inside any pair of the tags, however deep, in
+    // one pass along the line.
+    if !unders.is_empty() {
+        let mut depth = vec![0i32; b.len() + 1];
+        for p in &unders {
+            depth[p.open.1] += 1;
+            depth[p.close.0] -= 1;
+        }
+        let mut level = 0;
+        for (k, s) in st.iter_mut().enumerate() {
+            level += depth[k];
+            if level > 0 {
+                s.underline = true;
+            }
+        }
+        pairs.extend(unders);
+    }
+}
+
+// A preceding hard break may start with a backslash. Leave that uncommon
+// case to the full reader, which checks exactly what the gaps contain.
+fn could_be_tiles(text: &str) -> bool {
+    text.trim_start().starts_with(['[', '\\']) && text.contains("](")
 }
 
 /// The file links of a line that is nothing else ([`doc::file_line`]),
@@ -783,6 +819,9 @@ fn tile_files(text: &str, r: &mut Read) {
 /// The file links of `text` if it is a line of them alone, read as any
 /// other text ([`doc::file_line`]).
 pub(crate) fn file_line(text: &str) -> Option<Vec<FileLink>> {
+    if !could_be_tiles(text) {
+        return None;
+    }
     let _plain = cell_text(false);
     file_links_of(text, &read(text))
 }
@@ -924,6 +963,9 @@ fn line_breaks(text: &str, quiet: &[bool]) -> Vec<(usize, usize)> {
 /// The marks of each line break of `text` ([`Kind::Break`]):
 /// `(start, end)`, in order.
 pub fn breaks(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('\n') {
+        return Vec::new();
+    }
     read(text).breaks
 }
 
@@ -1011,7 +1053,7 @@ fn bare_links(text: &str) -> Vec<(usize, usize)> {
         }
     }
     // Mail: around each `@`, outside the addresses found.
-    let mut taken = out.clone();
+    let mut taken = out;
     for (at, _) in text.match_indices('@') {
         if taken.iter().any(|&(s, e)| s <= at && at < e) {
             continue;
@@ -1147,6 +1189,7 @@ struct Tags {
 
 /// One tag name's opening and closing tags, in order, and for each place
 /// among them the first later one where more have closed than opened.
+#[derive(Default)]
 struct Nesting {
     /// Where each tag starts, and whether it closes.
     at: Vec<(usize, bool)>,
@@ -1156,12 +1199,14 @@ struct Nesting {
 }
 
 impl Nesting {
-    fn of(text: &str, name: &str) -> Nesting {
-        let (opener, closer) = (format!("<{name}"), format!("</{name}>"));
+    fn of(text: &str, opener: &str, closer: &str) -> Nesting {
+        if !text.contains(closer) {
+            return Self::default();
+        }
         // Only the tag itself, its name ended: `<ul>` is no `<u>`.
         let named = |k: usize| text.as_bytes().get(k + opener.len()).is_some_and(|&c| c == b'>' || c.is_ascii_whitespace());
-        let mut at: Vec<(usize, bool)> = text.match_indices(&opener).filter(|&(k, _)| named(k)).map(|(k, _)| (k, false)).collect();
-        at.extend(text.match_indices(&closer).map(|(k, _)| (k, true)));
+        let mut at: Vec<(usize, bool)> = text.match_indices(opener).filter(|&(k, _)| named(k)).map(|(k, _)| (k, false)).collect();
+        at.extend(text.match_indices(closer).map(|(k, _)| (k, true)));
         at.sort_unstable();
         // Closing tags less opening ones before each place, and for each
         // place the next that is higher: a stack walked from the end.
@@ -1185,14 +1230,19 @@ impl Nesting {
     /// there: the first that closes more than have opened since.
     fn close(&self, from: usize) -> Option<usize> {
         let t = self.at.partition_point(|&(k, _)| k < from);
-        self.up[t].map(|u| self.at[u - 1].0)
+        self.up.get(t)?.map(|u| self.at[u - 1].0)
     }
 }
 
 impl Tags {
     fn of(text: &str) -> Tags {
-        let gts = if text.contains('<') { text.match_indices('>').map(|(k, _)| k).collect() } else { Vec::new() };
-        let names = ["mark", "span", "u", "ins"].map(|n| (n, Nesting::of(text, n)));
+        let gts = text.match_indices('>').map(|(k, _)| k).collect();
+        let names = [
+            ("mark", Nesting::of(text, "<mark", "</mark>")),
+            ("span", Nesting::of(text, "<span", "</span>")),
+            ("u", Nesting::of(text, "<u", "</u>")),
+            ("ins", Nesting::of(text, "<ins", "</ins>")),
+        ];
         Tags { gts, names }
     }
 
@@ -1361,11 +1411,15 @@ fn run_len(b: &[u8], i: usize, ch: u8) -> usize {
 
 /// The line as it reads, markers left out: what a preview shows.
 pub fn plain(text: &str) -> String {
-    runs(text)
-        .into_iter()
-        .filter(|r| !r.2.marker)
-        .map(|(a, b, _)| &text[a..b])
-        .collect()
+    if unmarked(text) {
+        return text.to_owned();
+    }
+    let styles = styles(text);
+    let mut out = String::with_capacity(text.len());
+    for (a, b) in visible_ranges(&styles) {
+        out.push_str(&text[a..b]);
+    }
+    out
 }
 
 // ------------------------------------------------------------ the first letter
@@ -1522,6 +1576,74 @@ impl Iterator for Pieces<'_> {
     }
 }
 
+// Marker boundaries are byte offsets in the original UTF-8. Changes
+// between two visible styles need no extra range or temporary run list.
+fn visible_ranges(styles: &[Style]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut at = 0;
+    styles.chunk_by(|a, b| a.marker == b.marker).filter_map(move |chunk| {
+        let start = at;
+        at += chunk.len();
+        (!chunk[0].marker).then_some((start, at))
+    })
+}
+
+impl Read {
+    fn visible(&self, dashes: Vec<(usize, usize)>) -> Visible {
+        let runs = visible_ranges(&self.styles).collect();
+        let atoms = self.pictures.iter().map(|p| p.at).chain(self.files.iter().map(|f| f.at)).collect();
+        Visible { len: self.styles.len(), runs, atoms, dashes }
+    }
+
+    /// A collapsed caret reads the preceding visible byte. A selection
+    /// starts at the next visible byte. Both ignore formatting marks.
+    pub(crate) fn letter_style(&self, byte: usize, collapsed: bool) -> Style {
+        let (before, after) = self.styles.split_at(byte.min(self.styles.len()));
+        let letter = if collapsed {
+            before.iter().rev().find(|s| !s.marker)
+        } else {
+            after.iter().find(|s| !s.marker)
+        };
+        letter.copied().unwrap_or_default()
+    }
+
+    /// End of a link when no visible letters separate the caret from
+    /// its closing mark. As for Visible::of, dashes count as two letters.
+    pub(crate) fn past_link(&self, byte: usize) -> Option<usize> {
+        self.pairs.iter().find(|p| {
+            p.kind == Kind::Link && p.open.1 <= byte && byte <= p.close.0
+                && self.styles[byte..p.close.0].iter().all(|s| s.marker)
+        }).map(|p| p.close.1)
+    }
+}
+
+/// The drawing data for one paragraph or cell, derived in a single pass
+/// through the inline reader. Plain runs need no separate source map.
+#[derive(Default)]
+pub struct Layout {
+    pub runs: Vec<(usize, usize, Style)>,
+    pub hidden: Vec<(usize, usize)>,
+    pub dashes: Vec<(usize, usize)>,
+    pub pictures: Vec<CellPicture>,
+    pub visible: Option<Visible>,
+}
+
+/// Read a paragraph or cell for drawing. A cell reads pictures as atoms.
+/// A paragraph keeps ordinary link styles alongside its picture metadata.
+pub fn layout(text: &str, cell: bool) -> Layout {
+    if unmarked(text) {
+        return Layout { runs: plain_run(text), ..Layout::default() };
+    }
+    let _mode = cell_text(cell);
+    let r = read(text);
+    let runs = runs_of(&r.styles);
+    let hidden: Vec<_> = runs.iter().filter(|r| r.2.marker).map(|r| (r.0, r.1)).collect();
+    let visible = (!hidden.is_empty() || !r.dashes.is_empty()).then(|| r.visible(r.dashes.clone()));
+    // Outside a cell the same syntax is styled as a link, but the page
+    // still asks which pictures it would contain as a cell.
+    let pictures = if cell { r.pictures } else { cell_pictures(text) };
+    Layout { runs, hidden, dashes: r.dashes, pictures, visible }
+}
+
 impl Visible {
     /// The words, marks left out. Each `--` as its two dashes: what an
     /// edit reads the words as ([`Visible::page`] for what is drawn).
@@ -1536,20 +1658,12 @@ impl Visible {
     }
 
     fn read(text: &str, dashed: bool) -> Self {
-        let r = read(text);
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        for (a, b, s) in runs_of(&r.styles) {
-            if s.marker {
-                continue;
-            }
-            match runs.last_mut() {
-                Some(last) if last.1 == a => last.1 = b,
-                _ => runs.push((a, b)),
-            }
+        if unmarked(text) {
+            return Self::all(text);
         }
-        let atoms = r.pictures.iter().map(|p| p.at).chain(r.files.iter().map(|f| f.at)).collect();
-        let dashes = if dashed { r.dashes } else { Vec::new() };
-        Self { len: text.len(), runs, atoms, dashes }
+        let mut r = read(text);
+        let dashes = if dashed { std::mem::take(&mut r.dashes) } else { Vec::new() };
+        r.visible(dashes)
     }
 
     /// Every byte a word: code, kept as written.

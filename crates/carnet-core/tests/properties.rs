@@ -205,6 +205,27 @@ impl Drop for Watch {
 proptest! {
     #![proptest_config(cases(512))]
 
+    /// Drawing a line from one parse must agree with the individual
+    /// queries, including a cell's different reading of picture marks.
+    #[test]
+    fn inline_layout_agrees_with_separate_queries(text in note()) {
+        let _watch = watch(|| format!("text: {text:?}"));
+        let _outer = inline::file_text();
+        for cell in [false, true] {
+            let layout = inline::layout(&text, cell);
+            let _mode = inline::cell_text(cell);
+            let runs = inline::runs(&text);
+            let hidden: Vec<_> = runs.iter().filter(|r| r.2.marker).map(|r| (r.0, r.1)).collect();
+            let dashes = inline::dashes(&text);
+            let visible = (!hidden.is_empty() || !dashes.is_empty()).then(|| Visible::page(&text));
+            prop_assert_eq!(layout.runs, runs);
+            prop_assert_eq!(layout.hidden, hidden);
+            prop_assert_eq!(layout.dashes, dashes);
+            prop_assert_eq!(layout.pictures, inline::cell_pictures(&text));
+            prop_assert_eq!(layout.visible, visible);
+        }
+    }
+
     /// What Carnet writes it reads back the same: written once, a note
     /// written again is byte for byte what it was.
     #[test]

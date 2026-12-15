@@ -72,37 +72,63 @@ pub fn fragment_target(doc: &Doc, url: &str) -> Option<Pos> {
 
 // ------------------------------------------------------------ slots
 
+/// In reading order within a block. An indexed range also lets a cursor
+/// jump to either edge (or a particular cell) without walking the table.
+fn slots_in(b: &Block) -> impl DoubleEndedIterator<Item = Slot> + ExactSizeIterator + '_ {
+    let table = match &b.kind {
+        Kind::Table(t) => Some(t),
+        _ => None,
+    };
+    let count = table.map_or(1, |t| t.rows.len() * t.cols.len());
+    (0..count).map(move |i| Slot {
+        block: b.id,
+        cell: table.map(|t| (t.rows[i / t.cols.len()].id, t.cols[i % t.cols.len()])),
+    })
+}
+
 /// Every slot, in reading order: blocks top to bottom, a table's cells row
 /// by row.
 pub fn slots(doc: &Doc) -> Vec<Slot> {
-    let mut out = Vec::new();
-    for b in doc.blocks() {
-        slots_of(b, &mut out);
-    }
-    out
-}
-
-fn slots_of(b: &Block, out: &mut Vec<Slot>) {
-    match &b.kind {
-        Kind::Table(t) => {
-            for row in &t.rows {
-                for &col in &t.cols {
-                    out.push(Slot {
-                        block: b.id,
-                        cell: Some((row.id, col)),
-                    });
-                }
-            }
-        }
-        _ => out.push(Slot::block(b.id)),
-    }
+    doc.blocks().iter().flat_map(|b| slots_in(b)).collect()
 }
 
 /// The slots of one block.
 pub fn block_slots(b: &Block) -> Vec<Slot> {
-    let mut out = Vec::new();
-    slots_of(b, &mut out);
-    out
+    slots_in(b).collect()
+}
+
+/// The inverse of slots_in. Compare block and cell indices, never ids:
+/// inserting a row above an old one puts a newer id earlier in the note.
+fn location(doc: &Doc, slot: Slot) -> Option<(usize, usize)> {
+    let i = doc.index_of(slot.block)?;
+    let offset = match (&doc.blocks()[i].kind, slot.cell) {
+        (Kind::Table(t), Some((row, col))) => t.row_index(row)? * t.cols.len() + t.col_index(col)?,
+        (Kind::Table(_), None) | (_, Some(_)) => return None,
+        (_, None) => 0,
+    };
+    Some((i, offset))
+}
+
+// A stale endpoint sorts with the first slot until fix can restore it.
+fn rank(doc: &Doc, slot: Slot) -> (usize, usize) {
+    location(doc, slot).unwrap_or_else(|| {
+        let first = doc.blocks().iter().position(|b| slots_in(b).len() > 0).unwrap_or(0);
+        (first, 0)
+    })
+}
+
+fn previous_slot(doc: &Doc, slot: Slot) -> Option<Slot> {
+    let (i, k) = location(doc, slot)?;
+    if k > 0 {
+        return slots_in(&doc.blocks()[i]).nth(k - 1);
+    }
+    doc.blocks()[..i].iter().rev().find_map(|b| slots_in(b).next_back())
+}
+
+fn next_slot(doc: &Doc, slot: Slot) -> Option<Slot> {
+    let (i, k) = rank(doc, slot);
+    let b = doc.blocks().get(i)?;
+    slots_in(b).nth(k + 1).or_else(|| doc.blocks()[i + 1..].iter().find_map(|b| slots_in(b).next()))
 }
 
 fn block_of(doc: &Doc, slot: Slot) -> Option<&Block> {
@@ -162,30 +188,23 @@ pub fn end(doc: &Doc, slot: Slot) -> Pos {
     }
 }
 
-fn index(slots: &[Slot], s: Slot) -> usize {
-    slots.iter().position(|x| *x == s).unwrap_or(0)
-}
-
 /// The caret's two ends, earlier first.
 pub fn ordered(doc: &Doc, c: Caret) -> (Pos, Pos) {
-    let slots = slots(doc);
-    let key = |p: Pos| (index(&slots, p.slot), p.byte);
-    if key(c.anchor) <= key(c.head) {
-        (c.anchor, c.head)
-    } else {
+    if before(doc, c.head, c.anchor) {
         (c.head, c.anchor)
+    } else {
+        (c.anchor, c.head)
     }
 }
 
 /// A caret put back where it can be after the document changed under it
 /// (an undo, a reload): onto a slot that exists, on a character boundary.
 pub fn fix(doc: &Doc, c: Caret) -> Caret {
-    let first = slots(doc).first().copied().unwrap_or(Slot::block(0));
     let fix_pos = |p: Pos| {
-        let slot = if block_of(doc, p.slot).is_some() && slots(doc).contains(&p.slot) {
+        let slot = if location(doc, p.slot).is_some() {
             p.slot
         } else {
-            first
+            first(doc).slot
         };
         let t = text(doc, slot);
         let mut byte = p.byte.min(len(doc, slot));
@@ -218,10 +237,9 @@ pub fn follow(before: &[std::rc::Rc<Block>], after: &Doc, c: Caret) -> Caret {
     }
     let mut was = Doc::default();
     was.restore(before.to_vec());
-    let (then, now) = (slots(&was), slots(after));
     // An end in a slot that is still there.
     let along = |p: Pos| -> Pos {
-        if is_atomic(after, p.slot) || !then.contains(&p.slot) {
+        if is_atomic(after, p.slot) || location(&was, p.slot).is_none() {
             return p;
         }
         let (old, new) = (text(&was, p.slot).as_bytes(), text(after, p.slot).as_bytes());
@@ -238,11 +256,13 @@ pub fn follow(before: &[std::rc::Rc<Block>], after: &Doc, c: Caret) -> Caret {
         Pos { slot: p.slot, byte }
     };
     let carry = |p: Pos| -> Pos {
-        if now.contains(&p.slot) {
+        if location(after, p.slot).is_some() {
             return along(p);
         }
-        let at = then.iter().position(|s| *s == p.slot).unwrap_or(0);
-        let Some(&s) = then[..at].iter().rev().find(|s| now.contains(s)) else { return first(after) };
+        let Some((i, k)) = location(&was, p.slot) else { return first(after) };
+        let mut earlier = slots_in(&was.blocks()[i]).take(k).rev()
+            .chain(was.blocks()[..i].iter().rev().flat_map(|b| slots_in(b).rev()));
+        let Some(s) = earlier.find(|&s| location(after, s).is_some()) else { return first(after) };
         let base = along(Pos { slot: s, byte: len(&was, s) });
         let gone = text(&was, p.slot);
         let joined = !gone.is_empty() && text(after, s).get(base.byte..).is_some_and(|rest| rest.starts_with(gone));
@@ -253,7 +273,13 @@ pub fn follow(before: &[std::rc::Rc<Block>], after: &Doc, c: Caret) -> Caret {
 
 /// The first place in the note to put a caret.
 pub fn first(doc: &Doc) -> Pos {
-    start(slots(doc).first().copied().unwrap_or(Slot::block(0)))
+    start(doc.blocks().iter().find_map(|b| slots_in(b).next()).unwrap_or(Slot::block(0)))
+}
+
+/// The last place in the note to put a caret.
+pub fn last(doc: &Doc) -> Pos {
+    let slot = doc.blocks().iter().rev().find_map(|b| slots_in(b).next_back());
+    end(doc, slot.unwrap_or(Slot::block(0)))
 }
 
 /// Where ↓ or → from the title's end comes into the note: `at`, on its
@@ -280,10 +306,10 @@ pub fn touched(doc: &Doc, c: Caret) -> RangeInclusive<usize> {
         return r;
     }
     let (a, b) = ordered(doc, c);
-    if b == start(block_slots(&doc.blocks()[j])[0]) {
+    if b == start(slots_in(&doc.blocks()[j]).next().unwrap()) {
         j -= 1;
     }
-    let last = *block_slots(&doc.blocks()[i]).last().unwrap_or(&a.slot);
+    let last = slots_in(&doc.blocks()[i]).next_back().unwrap_or(a.slot);
     if i < j && a.byte > 0 && a == end(doc, last) {
         i += 1;
     }
@@ -314,26 +340,29 @@ pub fn coverage(doc: &Doc, c: Caret) -> Coverage {
         return out;
     }
     let (a, b) = ordered(doc, c);
-    let all = slots(doc);
-    let (ia, ib) = (index(&all, a.slot), index(&all, b.slot));
-    for (i, &s) in all.iter().enumerate().take(ib + 1).skip(ia) {
-        let from = if i == ia { a.byte } else { 0 };
-        let to = if i == ib { b.byte } else { len(doc, s) };
-        out.parts.insert(s, (from, to));
-    }
-    // A block is covered whole when every slot of it is, end to end (code,
-    // its lines between the fences) — and the selection is more than one
-    // slot, or the block is a divider.
-    if ia != ib || is_atomic(doc, a.slot) {
-        for blk in doc.blocks() {
-            let ss = block_slots(blk);
-            let whole = ss.iter().all(|s| {
-                let (lo, hi) = writable(doc, *s);
-                out.parts.get(s).is_some_and(|&(f, t)| f <= lo && t >= hi)
-            });
+    let (ia, ka) = rank(doc, a.slot);
+    let (ib, kb) = rank(doc, b.slot);
+    // Only visit the selected cells, even for a range in one large table.
+    for i in ia..=ib {
+        let Some(blk) = doc.blocks().get(i) else { break };
+        let slots = slots_in(blk);
+        let lo = if i == ia { ka } else { 0 };
+        let hi = if i == ib { kb + 1 } else { slots.len() };
+        // Whole means every cell, end to end (code only between the
+        // fences), and more than one slot unless this is a divider.
+        let mut whole = lo == 0 && hi == slots.len()
+            && (ia != ib || ka != kb || blk.kind.is_atomic());
+        for (k, s) in slots.enumerate().take(hi).skip(lo) {
+            let from = if (i, k) == (ia, ka) { a.byte } else { 0 };
+            let to = if (i, k) == (ib, kb) { b.byte } else { len(doc, s) };
+            out.parts.insert(s, (from, to));
             if whole {
-                out.whole.insert(blk.id);
+                let (start, end) = writable(doc, s);
+                whole = from <= start && to >= end;
             }
+        }
+        if whole {
+            out.whole.insert(blk.id);
         }
     }
     out
@@ -748,8 +777,7 @@ pub fn left(doc: &Doc, c: Caret, word: bool, extend: bool) -> Caret {
     // the end of what is before it (it's one thing to the eye, not a
     // place before it and one after).
     if !extend && let Some(slot) = chosen_atom(doc, c) {
-        let all = slots(doc);
-        return Caret::at(index(&all, slot).checked_sub(1).map_or(start(slot), |i| end(doc, all[i])));
+        return Caret::at(previous_slot(doc, slot).map_or(start(slot), |s| end(doc, s)));
     }
     if !extend && !c.is_empty() {
         return Caret::at(ordered(doc, c).0);
@@ -776,11 +804,10 @@ pub fn left(doc: &Doc, c: Caret, word: bool, extend: bool) -> Caret {
         let nd = if word { prev_word(&w, d) } else { prev_char(&w, d) }.max(lo);
         Pos { byte: v.at(nd), ..p }
     } else {
-        let all = slots(doc);
-        match index(&all, p.slot).checked_sub(1) {
+        match previous_slot(doc, p.slot) {
             // Onto a divider or a picture: chosen whole.
-            Some(i) if !extend && is_atomic(doc, all[i]) => return whole(all[i], false),
-            Some(i) => end(doc, all[i]),
+            Some(s) if !extend && is_atomic(doc, s) => return whole(s, false),
+            Some(s) => end(doc, s),
             None => p,
         }
     };
@@ -794,8 +821,7 @@ pub fn left(doc: &Doc, c: Caret, word: bool, extend: bool) -> Caret {
 /// then the caret after it.
 pub fn right(doc: &Doc, c: Caret, word: bool, extend: bool) -> Caret {
     if !extend && let Some(slot) = chosen_atom(doc, c) {
-        let all = slots(doc);
-        return Caret::at(all.get(index(&all, slot) + 1).map_or(end(doc, slot), |&s| start(s)));
+        return Caret::at(next_slot(doc, slot).map_or(end(doc, slot), start));
     }
     if !extend && !c.is_empty() {
         return Caret::at(ordered(doc, c).1);
@@ -819,11 +845,10 @@ pub fn right(doc: &Doc, c: Caret, word: bool, extend: bool) -> Caret {
         let nd = if word { next_word(&w, d) } else { next_char(&w, d) }.min(hi);
         Pos { byte: v.at(nd), ..p }
     } else {
-        let all = slots(doc);
-        match all.get(index(&all, p.slot) + 1) {
+        match next_slot(doc, p.slot) {
             // Onto a divider or a picture: chosen whole.
-            Some(&s) if !extend && is_atomic(doc, s) => return whole(s, true),
-            Some(&s) => start(s),
+            Some(s) if !extend && is_atomic(doc, s) => return whole(s, true),
+            Some(s) => start(s),
             None => p,
         }
     };
@@ -856,8 +881,10 @@ pub fn word_at(doc: &Doc, p: Pos) -> Caret {
 
 /// Whether `a` comes before `b` in the document.
 pub fn before(doc: &Doc, a: Pos, b: Pos) -> bool {
-    let slots = slots(doc);
-    (index(&slots, a.slot), a.byte) < (index(&slots, b.slot), b.byte)
+    if a.slot == b.slot {
+        return a.byte < b.byte;
+    }
+    (rank(doc, a.slot), a.byte) < (rank(doc, b.slot), b.byte)
 }
 
 /// A drag that began with a double or triple click, now at `to`: it grows
@@ -890,8 +917,8 @@ pub fn select_slot(doc: &Doc, slot: Slot) -> Caret {
 /// Whole blocks `i..=j`.
 pub fn select_blocks(doc: &Doc, i: usize, j: usize) -> Caret {
     let (i, j) = (i.min(j), i.max(j).min(doc.len().saturating_sub(1)));
-    let first = block_slots(&doc.blocks()[i])[0];
-    let last = *block_slots(&doc.blocks()[j]).last().unwrap_or(&first);
+    let first = slots_in(&doc.blocks()[i]).next().unwrap();
+    let last = slots_in(&doc.blocks()[j]).next_back().unwrap_or(first);
     Caret {
         anchor: start(first),
         head: end(doc, last),
@@ -994,11 +1021,9 @@ fn remove_selection(doc: &mut Doc, c: &mut Caret, keep_first: bool) -> bool {
         return false;
     }
     let (a, b) = ordered(doc, *c);
-    let all = slots(doc);
-    let (ia, ib) = (index(&all, a.slot), index(&all, b.slot));
     let read_a = reading(doc, a.slot);
     // Within one slot: its text.
-    if ia == ib {
+    if a.slot == b.slot || rank(doc, a.slot) == rank(doc, b.slot) {
         if is_atomic(doc, a.slot) {
             let i = doc.index_of(a.slot.block).unwrap_or(0);
             // Typed over, a divider or a picture is replaced where it is,
@@ -1143,10 +1168,10 @@ fn after_removal(doc: &mut Doc, i: usize) -> Pos {
         doc.push(Block::text(""));
     }
     if let Some(b) = doc.blocks().get(i) {
-        return start(block_slots(b)[0]);
+        return start(slots_in(b).next().unwrap());
     }
     let b = &doc.blocks()[doc.len() - 1];
-    let last = *block_slots(b).last().unwrap();
+    let last = slots_in(b).next_back().unwrap();
     end(doc, last)
 }
 
@@ -1584,9 +1609,9 @@ fn after_removal_up(doc: &mut Doc, i: usize) -> Pos {
     let j = i.saturating_sub(1).min(doc.len() - 1);
     let b = &doc.blocks()[j];
     if i == 0 {
-        return start(block_slots(b)[0]);
+        return start(slots_in(b).next().unwrap());
     }
-    let last = *block_slots(b).last().unwrap();
+    let last = slots_in(b).next_back().unwrap();
     end(doc, last)
 }
 
@@ -1894,15 +1919,14 @@ pub fn tab(doc: &mut Doc, c: &mut Caret, back: bool) -> (bool, bool) {
     match &doc.blocks()[i].kind {
         Kind::Item { .. } if !spans_lines(doc, *c) => (true, indent(doc, *c, if back { -1 } else { 1 })),
         Kind::Table(t) => {
-            let all = block_slots(&doc.blocks()[i]);
-            let k = index(&all, p.slot);
+            let k = location(doc, p.slot).map_or(0, |(_, k)| k);
             if back {
                 if k > 0 {
-                    *c = select_slot(doc, all[k - 1]);
+                    *c = select_slot(doc, slots_in(&doc.blocks()[i]).nth(k - 1).unwrap());
                 }
                 return (true, false);
             }
-            if let Some(&s) = all.get(k + 1) {
+            if let Some(s) = slots_in(&doc.blocks()[i]).nth(k + 1) {
                 *c = select_slot(doc, s);
                 return (true, false);
             }
@@ -1952,12 +1976,14 @@ fn tab_lines(doc: &mut Doc, c: &mut Caret, back: bool) -> bool {
     let (a, b) = ordered(doc, *c);
     let forward = c.anchor == a;
     let mut changed = indent(doc, *c, if back { -1 } else { 1 });
-    let all = slots(doc);
     let (mut na, mut nb) = (a, b);
-    for &s in &all[index(&all, a.slot)..=index(&all, b.slot)] {
+    // Only non-table blocks can take a leading tab. Their ids and
+    // positions stay put while we edit the text.
+    for i in rank(doc, a.slot).0..=rank(doc, b.slot).0 {
+        let s = Slot::block(doc.blocks()[i].id);
         let kind = kind_at(doc, s);
         // A block the selection only reaches the start of is not in it.
-        if s.cell.is_some() || !tabbed(kind) || (s == b.slot && s != a.slot && b.byte == 0) {
+        if !tabbed(kind) || (s == b.slot && s != a.slot && b.byte == 0) {
             continue;
         }
         let raw = matches!(kind, Some(Kind::Raw(_)));
@@ -2261,7 +2287,7 @@ pub fn toggle_turn(doc: &mut Doc, c: &mut Caret, to: u64) -> bool {
 pub fn turned_to(doc: &Doc, c: Caret, to: u64) -> bool {
     let mut kinds = touched(doc, c)
         .map(|i| &doc.blocks()[i].kind)
-        .filter(|k| !matches!(k, Kind::Table(_) | Kind::Raw(_) | Kind::Image { .. }))
+        .filter(|k| can_turn(k))
         .peekable();
     kinds.peek().is_some() && kinds.all(|k| is_turned(k, to))
 }
@@ -2306,36 +2332,43 @@ pub fn turned_lines(kind: &Kind, to: u64) -> Option<Vec<Kind>> {
     }
 }
 
-/// What `to` makes of a block of `kind`; `None` for a table or code.
-pub fn turned(kind: &Kind, to: u64) -> Option<Kind> {
-    let (text, indent, done) = match kind {
+/// Whether a block can be converted by the toolbar.
+pub fn can_turn(kind: &Kind) -> bool {
+    turn_source(kind).is_some()
+}
+
+fn turn_source(kind: &Kind) -> Option<(&str, u8, bool)> {
+    Some(match kind {
         Kind::Table(_) | Kind::Raw(_) | Kind::Image { .. } => return None,
-        Kind::Divider => (String::new(), 0, false),
-        Kind::Text(t) | Kind::Quote(t) | Kind::Heading { text: t, .. } => (t.clone(), 0, false),
+        Kind::Divider => ("", 0, false),
+        Kind::Text(t) | Kind::Quote(t) | Kind::Heading { text: t, .. } => (t, 0, false),
         Kind::Item {
             text, indent, done, ..
-        } => (text.clone(), *indent, *done),
-    };
-    let line = one_line(&text);
-    // Only a to-do keeps a tick: Markdown has nowhere to write one on a
-    // bullet.
+        } => (text, *indent, *done),
+    })
+}
+
+/// What `to` makes of a block of `kind`. Tables, code and images stay as they are.
+pub fn turned(kind: &Kind, to: u64) -> Option<Kind> {
+    let (text, indent, done) = turn_source(kind)?;
+    // Only a to-do keeps a tick. Markdown has nowhere to write one on a bullet.
     let item = |style| Kind::Item {
         style,
         indent,
         done: done && style == ListStyle::Todo,
         num: 0,
-        text: line.clone(),
+        text: one_line(text),
     };
     Some(match to {
-        TURN_TEXT => Kind::Text(text),
+        TURN_TEXT => Kind::Text(text.to_owned()),
         TURN_H1 | TURN_H2 | TURN_H3 => Kind::Heading {
             level: to as u8,
-            text: line,
+            text: one_line(text),
         },
         TURN_BULLET => item(ListStyle::Bullet),
         TURN_NUMBER => item(ListStyle::Number),
         TURN_TODO => item(ListStyle::Todo),
-        TURN_QUOTE => Kind::Quote(text),
+        TURN_QUOTE => Kind::Quote(text.to_owned()),
         _ => return None,
     })
 }
@@ -2689,7 +2722,7 @@ pub fn insert_block(doc: &mut Doc, c: &mut Caret, kind: Kind) -> bool {
     let empty_text = matches!(&doc.blocks()[i].kind, Kind::Text(t) if t.is_empty());
     let b = Block::new(kind);
     let made = b.clone();
-    let at_start = c.is_empty() && !is_atomic(doc, c.head.slot) && c.head == start(block_slots(&doc.blocks()[i])[0]);
+    let at_start = c.is_empty() && !is_atomic(doc, c.head.slot) && c.head == start(slots_in(&doc.blocks()[i]).next().unwrap());
     if empty_text {
         doc.set(i, b);
     } else if made.kind.is_atomic() && at_start {
@@ -2905,8 +2938,7 @@ pub fn style_at(doc: &Doc, c: Caret) -> inline::Style {
 fn selection_style(doc: &Doc, c: Caret) -> Option<inline::Style> {
     let cov = coverage(doc, c);
     let mut all: Option<inline::Style> = None;
-    for s in slots(doc) {
-        let Some(&(f, t)) = cov.parts.get(&s) else { continue };
+    for (&s, &(f, t)) in &cov.parts {
         if !styled(doc, s) || is_atomic(doc, s) {
             continue;
         }
@@ -2949,13 +2981,7 @@ fn letter_style(doc: &Doc, c: Caret) -> inline::Style {
     }
     let _r = reading(doc, a.slot);
     let t = text(doc, a.slot);
-    let v = Visible::of(t);
-    let d = v.drawn(a.byte);
-    let at = if c.is_empty() { d.checked_sub(1) } else { Some(d) };
-    match at.filter(|&d| d < v.drawn_len()) {
-        Some(d) => inline::styles(t)[v.source(d)],
-        None => inline::Style::default(),
-    }
+    inline::read(t).letter_style(a.byte, c.is_empty())
 }
 
 /// Bold, italic, struck, underlined or code on the selection's words: off
@@ -3404,12 +3430,7 @@ fn past_link(doc: &Doc, c: Caret) -> Option<Pos> {
     }
     let _r = reading(doc, p.slot);
     let t = text(doc, p.slot);
-    let v = Visible::of(t);
-    let d = v.drawn(p.byte);
-    inline::pairs(t)
-        .into_iter()
-        .find(|q| q.kind == inline::Kind::Link && q.open.1 <= p.byte && p.byte <= q.close.0 && d == v.drawn(q.close.0))
-        .map(|q| Pos { byte: q.close.1, ..p })
+    inline::read(t).past_link(p.byte).map(|byte| Pos { byte, ..p })
 }
 
 /// The style a letter typed at `p` would have.
@@ -3496,9 +3517,18 @@ impl Typing {
     /// run's marks are the run's, still. At a link's end, the style of
     /// what is typed past it: no link.
     pub fn style_at(&self, doc: &Doc, c: Caret) -> inline::Style {
-        match past_link(doc, c).filter(|_| self.carry_at(doc, c).is_none()) {
-            Some(p) => typed_style(doc, p),
-            None => style_at(doc, self.styled_at(doc, c)),
+        if let Some(k) = self.carry_at(doc, c) {
+            return style_at(doc, Caret::at(Pos { slot: k.slot, byte: k.close.0 }));
+        }
+        let p = c.head;
+        if !c.is_empty() || !styled(doc, p.slot) {
+            return style_at(doc, c);
+        }
+        let _r = reading(doc, p.slot);
+        let line = inline::read(text(doc, p.slot));
+        match line.past_link(p.byte) {
+            Some(byte) => typed_style(doc, Pos { byte, ..p }),
+            None => line.letter_style(p.byte, true),
         }
     }
 
@@ -3778,9 +3808,7 @@ pub fn contains(doc: &Doc, c: Caret, p: Pos) -> bool {
         return false;
     }
     let (a, b) = ordered(doc, c);
-    let all = slots(doc);
-    let key = |q: Pos| (index(&all, q.slot), q.byte);
-    key(a) <= key(p) && key(p) <= key(b)
+    !before(doc, p, a) && !before(doc, b, p)
 }
 
 // ------------------------------------------------------------ clipboard
@@ -3956,7 +3984,7 @@ pub fn paste(doc: &mut Doc, c: &mut Caret, s: &str) -> bool {
     *c = Caret::at(match &last.kind {
         Kind::Table(_) | Kind::Divider | Kind::Image { .. } => {
             let b = &doc.blocks()[last_i];
-            end(doc, *block_slots(b).last().unwrap())
+            end(doc, slots_in(b).next_back().unwrap())
         }
         _ => Pos {
             slot: Slot::block(last.id),
