@@ -31,6 +31,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # events (FSEvents, inotify, ReadDirectoryChangesW), so an idle folder
 # costs nothing (src/watch.rs).
 notify = "8.2"
+# Line drawing uses short inline buffers, spilling for longer rich text.
+smallvec = "1"
 # A divider's picture, and a note's, may be an SVG: drawn into pixels as
 # it's picked or shown. kui's own version (it draws SVGs too), so one
 # resvg, tiny-skia and fontdb are built, not two of each; text in it in
@@ -59,6 +61,7 @@ opt-level = 2
 # The store's property test: random edits, saves, other apps' edits,
 # renames and restarts (src/store.rs).
 [dev-dependencies]
+tempfile = "3"
 proptest = { version = "1.11", default-features = false, features = ["std", "bit-set"] }
 # src/sync_tests.rs: two notes folders syncing through the hub, in memory;
 # app_tests: two whole apps through the server binary's own code.
