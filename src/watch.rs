@@ -95,22 +95,10 @@ impl Watch {
         let name = std::thread::Builder::new().name("carnet-watch".into());
         let _ = if watcher.is_some() {
             name.spawn(move || {
-                let root = fs::canonicalize(&at).unwrap_or_else(|_| at.clone());
-                // Ends when the watcher goes, and with it the sender.
-                while let Ok(first) = rx.recv() {
-                    let mut said = vec![first];
-                    while let Ok(more) = rx.recv_timeout(SETTLE) {
-                        said.push(more);
-                    }
-                    let news = said.iter().any(|s| match s {
-                        Said::Anything => true,
-                        Said::Paths(paths) => paths.iter().any(|p| news(&at, &root, p)),
-                    });
-                    if news {
-                        seen.store(true, Ordering::Release);
-                        wake();
-                    }
-                }
+                watch_events(&at, rx, || {
+                    seen.store(true, Ordering::Release);
+                    wake();
+                });
             })
         } else {
             name.spawn(move || {
@@ -155,6 +143,24 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn watch_events(dir: &Path, rx: mpsc::Receiver<Said>, mut wake: impl FnMut()) {
+    let root = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // Ends when the watcher goes, and with it the sender.
+    while let Ok(first) = rx.recv() {
+        let mut said = vec![first];
+        while let Ok(more) = rx.recv_timeout(SETTLE) {
+            said.push(more);
+        }
+        let news = said.iter().any(|s| match s {
+            Said::Anything => true,
+            Said::Paths(paths) => paths.iter().any(|p| news(dir, &root, p)),
+        });
+        if news {
+            wake();
+        }
     }
 }
 
@@ -204,7 +210,6 @@ fn look(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("carnet-watch-{name}-{}", std::process::id()));
@@ -225,21 +230,37 @@ mod tests {
         false
     }
 
+    #[test]
+    fn a_burst_of_queued_changes_wakes_once() {
+        let dir = temp("burst");
+        let (tx, rx) = mpsc::channel();
+        // Queue the whole burst before the worker starts. Real writes can
+        // arrive more than SETTLE apart, even in a tight loop on Windows.
+        for i in 0..10 {
+            tx.send(Said::Paths(vec![dir.join(format!("Burst {i}.md"))])).unwrap();
+        }
+        drop(tx);
+        let mut wakes = 0;
+        watch_events(&dir, rx, || wakes += 1);
+        assert_eq!(wakes, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// What another app does is said, once it has settled: a note
     /// written, changed, renamed, deleted, a folder made. A hidden file,
     /// the app's temporary ones and a file the app wrote itself are not.
     #[test]
     fn the_system_says_what_another_app_does_and_not_what_the_app_did() {
         let dir = temp("events");
-        let woke = Arc::new(AtomicUsize::new(0));
-        let w = woke.clone();
+        let (wake, woke) = mpsc::channel();
         let watch = Watch::start(dir.clone(), move || {
-            w.fetch_add(1, Ordering::Relaxed);
+            let _ = wake.send(());
         });
         assert!(watch.by_events(), "the system watches the folder");
         assert!(watch.take(), "the start counts");
         // The system may still be telling of the folder's making.
         std::thread::sleep(Duration::from_millis(500));
+        while woke.try_recv().is_ok() {}
         watch.take();
         let long = Duration::from_secs(5);
         let quiet = Duration::from_secs(1);
@@ -252,17 +273,11 @@ mod tests {
             ("a folder renamed", &|| fs::rename(dir.join("Home"), dir.join("House")).unwrap()),
         ];
         for (what, change) in changes {
-            let before = woke.load(Ordering::Relaxed);
             change();
-            assert!(says(&watch, long), "{what}");
-            assert!(woke.load(Ordering::Relaxed) > before, "{what}: woken");
+            // The flag is set just before the callback runs.
+            assert!(woke.recv_timeout(long).is_ok(), "{what}: woken");
+            assert!(watch.take(), "{what}");
         }
-        // Ten writes at once: one change said.
-        for i in 0..10 {
-            fs::write(dir.join(format!("Burst {i}.md")), "# Burst\n").unwrap();
-        }
-        assert!(says(&watch, long));
-        assert!(!says(&watch, quiet), "a burst is said once");
 
         fs::write(dir.join(".pinned"), "x").unwrap();
         fs::write(dir.join("Work/Draft.md.tmp"), "x").unwrap();
@@ -283,6 +298,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&moved, "# Mine\n\nedited elsewhere\n").unwrap();
         assert!(says(&watch, long), "the app's file, changed elsewhere");
+
+        // The system may deliver these writes in more than one batch.
+        for i in 0..10 {
+            fs::write(dir.join(format!("Burst {i}.md")), "# Burst\n").unwrap();
+        }
+        assert!(says(&watch, long), "multiple files written");
         drop(watch);
         let _ = fs::remove_dir_all(&dir);
     }
