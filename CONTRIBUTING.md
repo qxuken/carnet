@@ -94,6 +94,27 @@ Frame cost on a note with 2,000 lines:
 cargo test --release big_note -- --nocapture
 ```
 
+Run the native editing sequence without a window or GPU. The regular
+`headless_editor_round_trip` test scrolls a generated note, types in a
+table and in prose, and checks the caret and restored text. It also caps
+median requests and bytes by phase on a 20-table note. Recheck the budgets
+when updating Kui. For six cycles and per-frame measurements run
+
+```bash
+cargo test --release -p carnet --bin carnet headless_editor_perf -- --ignored --nocapture
+env CARNET_PERF_TYPING=prose CARNET_PERF_CSV=prose.csv cargo test --release -p carnet --bin carnet headless_editor_perf -- --ignored --nocapture
+```
+
+`CARNET_PERF_TYPING` selects the first body cell of the largest table
+(`cell`, the default) or the longest paragraph (`prose`). To read another
+note, set `CARNET_PERF_NOTE` to its path. The test edits a temporary copy
+at 1100 × 740 logical pixels and 2× scale, with window-width tables.
+It measures scrolling when possible, warms up with 24 insertions and
+24 backspaces, then checks six complete edit cycles. The optional CSV must
+be a new file. It records elapsed nanoseconds, UI-thread allocation requests
+and requested bytes including reallocations for each input and frame.
+The timings include counting overhead and exclude presentation.
+
 Replay a real table-heavy note headlessly (the file is only read):
 
 ```bash

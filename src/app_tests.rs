@@ -4495,13 +4495,13 @@ fn focus_steps_the_other_blocks_back_while_typing() {
     key(&mut app, &mut d, "enter");
     type_in(&mut app, &mut d, "Second");
     let ids: Vec<u64> = blocks(&app).iter().map(|b| b.id).collect();
-    // Each block's row, found by where it was laid out.
+    // Identify the block by its row key even when several nodes share a rect.
     let opacity = |d: &Drive, app: &Carnet, id: u64| {
-        let r = app.row_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).unwrap();
+        let row = app.row_seen[&id].0;
         d.core
             .nodes()
             .iter()
-            .find(|n| n.rect == r && n.events.iter().any(|(k, _)| *k == "layout"))
+            .find(|n| n.key == row)
             .map(|n| n.opacity)
             .unwrap()
     };
@@ -4538,8 +4538,8 @@ fn letters_typed_from_the_keyboard_are_writing_too() {
     settle(&mut app, &mut d);
     assert_eq!(tool_opacity(&d, "t-bold"), 0.0, "the toolbar fades");
     let first = blocks(&app)[0].id;
-    let r = app.row_rects.iter().find(|(i, _)| *i == first).map(|(_, r)| *r).unwrap();
-    let dim = d.core.nodes().iter().find(|n| n.rect == r && n.events.iter().any(|(k, _)| *k == "layout")).map(|n| n.opacity).unwrap();
+    let row = app.row_seen[&first].0;
+    let dim = d.core.nodes().iter().find(|n| n.key == row).map(|n| n.opacity).unwrap();
     assert!(dim < 0.5, "the block written before steps back: {dim}");
     let _ = std::fs::remove_dir_all(dir);
 }

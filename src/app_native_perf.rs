@@ -9,6 +9,71 @@ use std::fmt::Write;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+#[path = "app_headless_perf.rs"]
+mod headless;
+
+fn dispatch(app: &mut Carnet, core: &mut Core, event: InputEvent) {
+    for event in core.handle_input(event) { app.on_event_with(event, core); }
+    app.after_input(core);
+}
+
+fn typing_slot(app: &Carnet, target: &str) -> Result<Slot, &'static str> {
+    let blocks = app.doc().blocks();
+    match target {
+        "cell" => blocks.iter().filter_map(|b| {
+            let Kind::Table(t) = &b.kind else { return None };
+            let row = t.rows.get(t.body()).or_else(|| t.rows.first())?;
+            Some((t.rows.len(), Slot { block: b.id, cell: Some((row.id, *t.cols.first()?)) }))
+        }).max_by_key(|(rows, _)| *rows).map(|(_, slot)| slot).ok_or("note has no table cells"),
+        "prose" => blocks.iter().filter_map(|b| {
+            let Kind::Text(text) = &b.kind else { return None };
+            Some((text.len(), Slot::block(b.id)))
+        }).max_by_key(|(bytes, _)| *bytes).map(|(_, slot)| slot).ok_or("note has no prose paragraphs"),
+        _ => Err("CARNET_PERF_TYPING must be cell or prose"),
+    }
+}
+
+fn load_note(app: &mut Carnet, source: &str) {
+    app.new_note();
+    let (title, doc) = carnet_core::doc::from_markdown(source);
+    app.note().doc = doc;
+    if let Some(title) = title { app.note().title = title; }
+    app.edited();
+    app.caret = Caret::at(page::first(app.doc()));
+    app.focus_page = true;
+    app.focus_req = None;
+}
+
+fn start_typing(app: &mut Carnet, slot: Slot) {
+    app.caret = Caret::at(Pos { slot, byte: 0 });
+    app.editing = true;
+    app.focus_page = true;
+    app.reveal = true;
+}
+
+const SUFFIX: &[u8] = b" sample text for notes";
+const INSERTS: usize = 2 + SUFFIX.len();
+const CYCLE: usize = INSERTS * 2;
+
+/// One native or headless edit. A complete cycle restores the original text.
+fn typing_step(index: usize, mut send: impl FnMut(InputEvent)) -> bool {
+    let position = index % CYCLE;
+    if position < INSERTS {
+        // Vary the prefix between bursts so the native dictionary sees fresh text.
+        let byte = match position {
+            0 => b'a' + (index / CYCLE % 26) as u8,
+            1 => b'a' + (index / (CYCLE * 26) % 26) as u8,
+            _ => SUFFIX[position - 2],
+        };
+        send(InputEvent::Commit(char::from(byte).to_string()));
+    } else {
+        send(InputEvent::KeyDown(KeyPress::new(KeyCode::Backspace, KeyMods::NONE)));
+        send(InputEvent::KeyUp(KeyPress::new(KeyCode::Backspace, KeyMods::NONE)));
+    }
+    position < INSERTS
+}
+
 struct Sample {
     phase: &'static str,
     frame: u64,
@@ -72,9 +137,7 @@ impl NativePerf {
     }
 
     fn input(&mut self, core: &mut Core, event: InputEvent) {
-        // The runner times this hook once as input work.
-        for event in core.handle_input(event) { self.app.on_event_with(event, core); }
-        self.app.after_input(core);
+        dispatch(&mut self.app, core, event);
     }
 
     fn drive(&mut self, core: &mut Core) {
@@ -122,10 +185,7 @@ impl NativePerf {
                     self.input(core, InputEvent::CursorMoved(Vec2::new(pane.x + 28.0, pane.y + pane.h / 2.0)));
                 }
             } else if self.phase == 2 && !self.idle_check {
-                self.app.caret = Caret::at(Pos { slot: self.typing_slot, byte: 0 });
-                self.app.editing = true;
-                self.app.focus_page = true;
-                self.app.reveal = true;
+                start_typing(&mut self.app, self.typing_slot);
             } else if let Some(key) = self.app.page_key { core.set_focus(Some(key)); }
         }
         self.phase_frames[self.phase] += 1;
@@ -145,22 +205,10 @@ impl NativePerf {
             }
             3 => {
                 let before = page::text(self.app.doc(), self.typing_slot).len();
-                let position = self.inputs % 48;
-                if position < 24 {
-                    // Vary the prefix between bursts so the native dictionary sees fresh text.
-                    let byte = match position {
-                        0 => b'a' + (self.inputs / 48 % 26) as u8,
-                        1 => b'a' + (self.inputs / (48 * 26) % 26) as u8,
-                        _ => b" sample text for notes"[position - 2],
-                    };
-                    self.input(core, InputEvent::Commit(char::from(byte).to_string()));
-                } else {
-                    self.input(core, InputEvent::KeyDown(KeyPress::new(KeyCode::Backspace, KeyMods::NONE)));
-                    self.input(core, InputEvent::KeyUp(KeyPress::new(KeyCode::Backspace, KeyMods::NONE)));
-                }
+                let inserting = typing_step(self.inputs, |event| self.input(core, event));
                 self.inputs += 1;
                 let after = page::text(self.app.doc(), self.typing_slot).len();
-                let changed = if position < 24 { before.checked_add(1) } else { before.checked_sub(1) };
+                let changed = if inserting { before.checked_add(1) } else { before.checked_sub(1) };
                 if self.app.caret.head.slot == self.typing_slot && Some(after) == changed { self.edits += 1; }
                 else { self.error = Some(format!("typing failed at operation {}", self.inputs)); }
             }
@@ -264,28 +312,10 @@ pub fn run(note: &Path, output: &Path, mode: &str, seconds: f64) -> Result<(), B
     app.updates = crate::update::Updates::with(None);
     let idle_check = std::env::var("CARNET_PERF_IDLE_CHECK").as_deref() == Ok("1");
     app.hud = idle_check;
-    app.new_note();
-    let (title, doc) = carnet_core::doc::from_markdown(&source);
-    app.note().doc = doc;
-    if let Some(title) = title { app.note().title = title; }
-    app.edited();
-    app.caret = Caret::at(page::first(app.doc()));
-    app.focus_page = true;
-    app.focus_req = None;
+    load_note(&mut app, &source);
     let tables = app.doc().blocks().iter().filter(|b| matches!(b.kind, Kind::Table(_))).count();
-    let blocks = app.doc().blocks();
-    let typing_slot = match std::env::var("CARNET_PERF_TYPING").as_deref() {
-        Ok("cell") | Err(_) => blocks.iter().filter_map(|b| {
-            let Kind::Table(t) = &b.kind else { return None };
-            let row = t.rows.get(t.body()).or_else(|| t.rows.first())?;
-            Some((t.rows.len(), Slot { block: b.id, cell: Some((row.id, *t.cols.first()?)) }))
-        }).max_by_key(|(rows, _)| *rows).map(|(_, slot)| slot).ok_or("note has no table cells")?,
-        Ok("prose") => blocks.iter().filter_map(|b| {
-            let Kind::Text(text) = &b.kind else { return None };
-            Some((text.len(), Slot::block(b.id)))
-        }).max_by_key(|(bytes, _)| *bytes).map(|(_, slot)| slot).ok_or("note has no prose paragraphs")?,
-        _ => return Err("CARNET_PERF_TYPING must be cell or prose".into()),
-    };
+    let target = std::env::var("CARNET_PERF_TYPING").unwrap_or_else(|_| "cell".into());
+    let typing_slot = typing_slot(&app, &target)?;
     let outcome = Rc::new(RefCell::new(None));
     let epoch = Instant::now();
     let driver = NativePerf { app, source: note.into(), output: output.into(), mode: mode.into(), seconds, tables, typing_slot,
