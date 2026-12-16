@@ -102,10 +102,9 @@ jobs:
     needs: check
     if: ${{ !inputs.mac_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 5
     permissions:
       actions: write
-      checks: read
       contents: read
     outputs:
       run_id: ${{ steps.build.outputs.run_id }}
@@ -114,10 +113,10 @@ jobs:
         with:
           persist-credentials: false
       - id: build
-        name: Build the signed Mac package and retry a missed runner once
+        name: Start the signed Mac build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release-mac.sh
+        run: bash scripts/release-mac.sh start
 
   macos:
     if: inputs.mac_only
@@ -190,10 +189,23 @@ jobs:
     if: github.event_name == 'push' || inputs.all_platforms
     needs: [packages, mac-build]
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       contents: write
-      actions: read
+      actions: write
+      checks: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-mac.sh
+          sparse-checkout-cone-mode: false
+      - id: signed
+        name: Check the Mac build and retry a missed runner once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.mac-build.outputs.run_id }}
+        run: bash scripts/release-mac.sh join "$RUN_ID"
       - uses: actions/download-artifact@v8
         with:
           pattern: packages-*
@@ -204,7 +216,7 @@ jobs:
           name: mac
           path: dist
           github-token: ${{ github.token }}
-          run-id: ${{ needs.mac-build.outputs.run_id }}
+          run-id: ${{ steps.signed.outputs.run_id }}
       - name: Verify the five packages
         working-directory: dist
         run: |
