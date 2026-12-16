@@ -9,10 +9,12 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use kui_native::{KeyPress, Span};
+use smallvec::{SmallVec, smallvec};
 
 use super::*;
 use crate::icons::{self, Glyph};
@@ -163,7 +165,7 @@ struct PageGroup {
 
 #[derive(Default)]
 pub(super) struct TableView {
-    source: Option<(TableBlock, Look, Vec<f32>)>,
+    source: Option<(TableBlock, Look, Rc<[f32]>)>,
     revision: i64,
     paint_revision: i64,
     spelling_revision: Option<u64>,
@@ -187,6 +189,11 @@ struct CellNode {
     text: Key,
     layout: Rc<InlineLayout>,
 }
+
+// The same small buffers serve measurement and drawing. Keep ordinary
+// cells on the stack without imposing a limit on markup or selection.
+type Cuts = SmallVec<[usize; 16]>;
+type Spans<'a> = SmallVec<[Span<'a>; 4]>;
 
 impl InlineLayout {
     /// The editor exposes one line per cell. Offscreen cells need their
@@ -236,12 +243,7 @@ impl InlineLayout {
     }
 
     fn new(text: &str, cell: bool) -> Self {
-        let _cell = inline::cell_text(cell);
-        let runs = inline::runs(text);
-        let hidden: Vec<_> = runs.iter().filter(|r| r.2.marker).map(|r| (r.0, r.1)).collect();
-        let dashes = inline::dashes(text);
-        let pictures = if text.contains("![") { inline::cell_pictures(text) } else { Vec::new() };
-        let visible = (!hidden.is_empty() || !dashes.is_empty()).then(|| inline::Visible::page(text));
+        let inline::Layout { runs, hidden, dashes, pictures, visible } = inline::layout(text, cell);
         let drawn = hash(&format!("{hidden:?}{text}"));
         Self { source: text.into(), runs, hidden, dashes, pictures, visible, drawn, spelling: Default::default() }
     }
@@ -249,12 +251,12 @@ impl InlineLayout {
     /// Shape the same visible runs as `line_part`. Paint-only selection,
     /// link and highlight colors do not affect a row's measured height.
     fn height(&self, ui: &mut Ui<'_>, l: &Look, style: TextStyle, width: f32) -> f32 {
-        let mut cuts = vec![0, self.source.len()];
+        let mut cuts: Cuts = smallvec![0, self.source.len()];
         cuts.extend(self.runs.iter().map(|r| r.0));
         cuts.extend(self.dashes.iter().flat_map(|&(a, b)| [a, b]));
         cuts.sort_unstable();
         cuts.dedup();
-        let mut spans = Vec::new();
+        let mut spans = Spans::new();
         let mut broken = false;
         for pair in cuts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
@@ -1856,10 +1858,19 @@ impl Carnet {
                 self.table_revision += 1;
                 view.paint_revision = self.table_revision;
             }
-            view.layouts = table.rows.iter().enumerate().map(|(r, row)| row.cells.iter().enumerate().map(|(c, text)| {
-                view.layouts.get(r).and_then(|row| row.get(c)).filter(|layout| layout.source == *text)
-                    .cloned().unwrap_or_else(|| Rc::new(InlineLayout::new(text, true)))
-            }).collect()).collect();
+            // Keep the grid's storage across edits. A layout depends on
+            // the cell text alone, even when a row or column moved.
+            view.layouts.resize_with(table.rows.len(), Vec::new);
+            for (layouts, row) in view.layouts.iter_mut().zip(&table.rows) {
+                layouts.truncate(row.cells.len());
+                for (c, text) in row.cells.iter().enumerate() {
+                    match layouts.get_mut(c) {
+                        Some(old) if old.source == *text => {}
+                        Some(old) => *old = Rc::new(InlineLayout::new(text, true)),
+                        None => layouts.push(Rc::new(InlineLayout::new(text, true))),
+                    }
+                }
+            }
             view.pictures = view.layouts.iter().flatten().any(|cell| !cell.pictures.is_empty());
             if (table.rows.len() > 16 || table.rows.len() * table.width() > 64) && !view.pictures {
                 view.heights = table.rows.iter().enumerate().map(|(r, row)| {
@@ -1915,20 +1926,24 @@ impl Carnet {
             ).collect();
         }
         let mut y = row.map(|r| r.y + l.air(14.0) + 2.0);
-        let visible: Vec<bool> = table.rows.iter().enumerate().map(|(r, row)| {
-            let Some(&height) = view.heights.get(r) else { return true };
-            let show = match (y, self.table_window) {
-                (Some(at), Some((top, bottom))) => at + height >= top && at <= bottom,
-                _ => true,
-            } || (self.caret.head.slot.block == id && self.caret.head.slot.cell.is_some_and(|(r, _)| r == row.id));
-            y = y.map(|at| at + height);
-            show
-        }).collect();
-        let needs_geometry = changed || view.culled
-            || visible.iter().enumerate().any(|(r, &show)| show && !view.visible.get(r).copied().unwrap_or(false));
-        if view.visible != visible || view.assistive != assistive {
+        let mut visibility_changed = view.visible.len() != table.rows.len();
+        view.visible.resize(table.rows.len(), false);
+        let mut needs_geometry = changed || view.culled;
+        for (r, row) in table.rows.iter().enumerate() {
+            let show = if let Some(&height) = view.heights.get(r) {
+                let in_window = match (y, self.table_window) {
+                    (Some(at), Some((top, bottom))) => at + height >= top && at <= bottom,
+                    _ => true,
+                };
+                y = y.map(|at| at + height);
+                in_window || (self.caret.head.slot.block == id && self.caret.head.slot.cell.is_some_and(|(r, _)| r == row.id))
+            } else { true };
+            needs_geometry |= show && !view.visible[r];
+            visibility_changed |= show != view.visible[r];
+            view.visible[r] = show;
+        }
+        if visibility_changed || view.assistive != assistive {
             view.assistive = assistive;
-            view.visible = visible;
             self.table_revision += 1;
             view.revision = self.table_revision;
         }
@@ -1967,11 +1982,12 @@ impl Carnet {
         view.culled = false;
         ui.with_keyed("table-scroll", frame, |ui| {
             ui.memo("cells", &Value::Int(view.revision), |ui| {
-                let names: Vec<String> = match table.header {
-                    true => table.rows[0].cells.iter().map(|c| c.trim().to_string()).collect(),
-                    false => Vec::new(),
-                };
+                // Each node owns its label and each memo snapshots its
+                // inputs. Reuse the construction buffers across cells.
+                let mut name = String::new();
+                let mut stamp = Value::List(Vec::with_capacity(4));
                 let old_cells = std::mem::take(&mut view.cells);
+                view.cells.reserve(old_cells.len());
                 view.pictures = false;
                 ui.with(
                     // One warm hairline for the frame and the rules, and the
@@ -2040,11 +2056,13 @@ impl Carnet {
                                     self.inline_layouts.insert(slot, Rc::clone(&view.layouts[r][c]));
                                     // A cell is named for its column, so a reader
                                     // hears "Price, row 3", not coordinates.
-                                    let name = match names.get(c) {
-                                        _ if is_head => format!("Column {} header", c + 1),
-                                        Some(h) if !h.is_empty() => format!("{h}, row {n}"),
-                                        _ => format!("Column {}, row {n}", c + 1),
-                                    };
+                                    name.clear();
+                                    let header = if table.header { table.rows[0].cells.get(c).map_or("", |s| s.trim()) } else { "" };
+                                    match (is_head, header) {
+                                        (true, _) => write!(name, "Column {} header", c + 1),
+                                        (false, "") => write!(name, "Column {}, row {n}", c + 1),
+                                        (false, h) => write!(name, "{h}, row {n}"),
+                                    }.unwrap();
                                     // Where the cell was laid out: what a click
                                     // is matched against, by x as well as y.
                                     let ck = ui.child_key_indexed(col);
@@ -2056,7 +2074,7 @@ impl Carnet {
                                             .pad_xy(cell_pad, l.px(if is_head { 9.0 } else { 8.0 }))
                                             .clip()
                                             .on_layout(Value::Null)
-                                            .label(name),
+                                            .label(name.as_str()),
                                         |ui| {
                                             let style = if is_head { head } else { body };
                                             // Editing a cell keeps that cell live; its unchanged
@@ -2068,7 +2086,9 @@ impl Carnet {
                                             let spelling = if self.settings.spellcheck {
                                                 view.layouts[r][c].spelling(&mut ui.core().edit.spelling).0
                                             } else { 0 };
-                                            let stamp = Value::List(vec![Value::Int(view.paint_revision), Value::Int(spelling),
+                                            let Value::List(deps) = &mut stamp else { unreachable!() };
+                                            deps.clear();
+                                            deps.extend([Value::Int(view.paint_revision), Value::Int(spelling),
                                                 Value::Int(view.layouts[r][c].drawn as i64),
                                                 Value::Int(if live { view.revision } else { 0 })]);
                                             ui.memo("content", &stamp, |ui| {
@@ -2578,7 +2598,7 @@ impl Carnet {
         let row_key = ui.with(row, |ui| {
             let key = ui.child_key_indexed(0);
             text_key = Some(key);
-            let mut spans: Vec<Span<'_>> = Vec::new();
+            let mut spans = Spans::new();
             // The span holding the first letter, if it may drop, and
             // whether the letter has a colour of its own.
             let mut letter: Option<usize> = None;
@@ -2590,7 +2610,7 @@ impl Carnet {
             } else {
                 // Cut points: the styles' runs, the selection's ends and
                 // the composition.
-                let mut cuts = vec![lo, hi];
+                let mut cuts: Cuts = smallvec![lo, hi];
                 cuts.extend(runs.iter().map(|r| r.0));
                 cuts.extend(misspelled.iter().flat_map(|&(a, b)| [a, b]));
                 cuts.extend(find_ranges.iter().flat_map(|&(a, b, _)| [a, b]));
@@ -2606,7 +2626,7 @@ impl Carnet {
                     cuts.extend([f, to]);
                 }
                 // A dash is one letter: never cut between its dashes.
-                cuts.retain(|&c| lo <= c && c <= hi && !dashes.iter().any(|&(f, to)| f < c && c < to));
+                cuts.retain(|&mut c| lo <= c && c <= hi && !dashes.iter().any(|&(f, to)| f < c && c < to));
                 cuts.sort_unstable();
                 cuts.dedup();
                 // Whether the words drawn end in a line break.
@@ -3615,11 +3635,10 @@ impl Carnet {
             }
             // The note's top or bottom; with Shift, selected to there.
             KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End if chord => {
-                let all = page::slots(doc);
                 let p = if matches!(code, KeyCode::Up | KeyCode::Home) {
-                    page::start(all[0])
+                    page::first(doc)
                 } else {
-                    page::end(doc, *all.last().unwrap_or(&all[0]))
+                    page::last(doc)
                 };
                 let anchor = if shift { self.caret.anchor } else { p };
                 self.goal_x = None;

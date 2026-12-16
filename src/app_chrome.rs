@@ -1007,8 +1007,8 @@ impl Carnet {
             return ToolSet::Table;
         }
         let doc = self.doc();
-        let kinds: Vec<&Kind> = page::touched(doc, self.caret).map(|i| &doc.blocks()[i].kind).collect();
-        let all = |f: fn(&Kind) -> bool| kinds.iter().all(|k| f(k));
+        let touched = page::touched(doc, self.caret);
+        let all = |f: fn(&Kind) -> bool| touched.clone().all(|i| f(&doc.blocks()[i].kind));
         if all(|k| matches!(k, Kind::Text(_) | Kind::Heading { .. } | Kind::Quote(_))) {
             ToolSet::Words
         } else if all(|k| matches!(k, Kind::Item { .. })) {
@@ -1048,27 +1048,24 @@ impl Carnet {
         let doc = self.doc();
         // A version in the history is read, not written: no tools for it.
         let editing = self.editing && !self.reading();
-        let kinds: Vec<Kind> = if editing {
-            page::touched(doc, self.caret)
-                .map(|i| doc.blocks()[i].kind.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Inspect the selected blocks by reference. Cloning a table here
+        // would copy every row and cell on each keystroke.
+        let touched = page::touched(doc, self.caret);
+        let kinds = || touched.clone().map(|i| &doc.blocks()[i].kind);
         let in_table = set == ToolSet::Table;
-        let convertible = kinds.iter().any(|k| page::turned(k, TURN_TEXT).is_some());
-        let is_item = kinds.iter().any(|k| matches!(k, Kind::Item { .. }));
+        let convertible = editing && kinds().any(page::can_turn);
+        let is_item = editing && kinds().any(|k| matches!(k, Kind::Item { .. }));
         // Words to style: not code's, a picture's or a divider's.
-        let styled = kinds.iter().any(|k| !matches!(k, Kind::Raw(_) | Kind::Image { .. } | Kind::Divider));
+        let styled = editing && kinds().any(|k| !matches!(k, Kind::Raw(_) | Kind::Image { .. } | Kind::Divider));
         let pinned = self.store.notes[self.current].pinned;
         // On when every block the caret touches is that already: a click
         // then takes them all back to paragraphs.
         let on = |to: u64| -> bool {
-            if kinds.is_empty() {
+            if !editing || touched.is_empty() {
                 return false;
             }
             if to == TURN_TEXT {
-                return kinds.iter().all(|k| matches!(k, Kind::Text(_)));
+                return kinds().all(|k| matches!(k, Kind::Text(_)));
             }
             page::turned_to(doc, self.caret, to)
         };
@@ -1083,7 +1080,7 @@ impl Carnet {
         // becomes, its words' styles, what to put in, the block's own
         // moves, and those of a list, a table or a picture. Which of them
         // the strip shows is the set's.
-        let def = |key: &'static str, icon: Icon, name: &'static str, hint: String, msg: Msg| ToolDef {
+        let def = |key: &'static str, icon: Icon, name: &'static str, hint: Rc<str>, msg: Msg| ToolDef {
             key,
             icon,
             name,
@@ -1094,42 +1091,42 @@ impl Carnet {
             toggle: None,
             group: 0,
         };
-        let mut turn = Vec::new();
-        for (key, icon, name, typed, spec, to) in [
-            ("t-text", Icon::Text, "Text", "", keys::TEXT, TURN_TEXT),
-            ("t-h1", Icon::H1, "Heading 1", "# ", keys::H1, TURN_H1),
-            ("t-h2", Icon::H2, "Heading 2", "## ", keys::H2, TURN_H2),
-            ("t-h3", Icon::H3, "Heading 3", "### ", keys::H3, TURN_H3),
-            ("t-bullet", Icon::Bullets, "Bulleted list", "- ", keys::BULLETS, TURN_BULLET),
-            ("t-number", Icon::Numbers, "Numbered list", "1. ", keys::NUMBERS, TURN_NUMBER),
-            ("t-todo", Icon::Todo, "Checklist", "[] ", keys::TODO, TURN_TODO),
-            ("t-quote", Icon::Quote, "Quote", "> ", keys::QUOTE, TURN_QUOTE),
-        ] {
-            let mut hint = keys::hint(name, spec);
-            if !typed.is_empty() {
-                hint.push_str(&format!("  \u{b7}  {typed}"));
+        let turn = || {
+            let mut turn = Vec::with_capacity(9);
+            for (key, icon, name, suffix, spec, to) in [
+                ("t-text", Icon::Text, "Text", "", keys::TEXT, TURN_TEXT),
+                ("t-h1", Icon::H1, "Heading 1", "  \u{b7}  # ", keys::H1, TURN_H1),
+                ("t-h2", Icon::H2, "Heading 2", "  \u{b7}  ## ", keys::H2, TURN_H2),
+                ("t-h3", Icon::H3, "Heading 3", "  \u{b7}  ### ", keys::H3, TURN_H3),
+                ("t-bullet", Icon::Bullets, "Bulleted list", "  \u{b7}  - ", keys::BULLETS, TURN_BULLET),
+                ("t-number", Icon::Numbers, "Numbered list", "  \u{b7}  1. ", keys::NUMBERS, TURN_NUMBER),
+                ("t-todo", Icon::Todo, "Checklist", "  \u{b7}  [] ", keys::TODO, TURN_TODO),
+                ("t-quote", Icon::Quote, "Quote", "  \u{b7}  > ", keys::QUOTE, TURN_QUOTE),
+            ] {
+                let hint = keys::shortcut_hint(name, spec, suffix);
+                let mut d = def(key, icon, name, hint, Msg::Turn { to });
+                d.spec = Some(spec);
+                d.enabled = convertible;
+                d.toggle = Some(on(to));
+                turn.push(d);
             }
-            let mut d = def(key, icon, name, hint, Msg::Turn { to });
-            d.spec = Some(spec);
-            d.enabled = convertible;
-            d.toggle = Some(on(to));
+            // A paragraph's first letter dropped, a few lines tall: greyed on
+            // a heading or a quote, which share the paragraph's tools.
+            let initial = page::initial_at(self.doc(), self.caret);
+            let mut d = def(
+                "t-initial",
+                Icon::Initial,
+                "Drop the first letter",
+                keys::hint("Drop the first letter", keys::INITIAL),
+                Msg::ToggleInitial,
+            );
+            d.spec = Some(keys::INITIAL);
+            d.enabled = editing && initial.is_some();
+            d.toggle = Some(initial == Some(true));
             turn.push(d);
-        }
-        // A paragraph's first letter dropped, a few lines tall: greyed on
-        // a heading or a quote, which share the paragraph's tools.
-        let initial = page::initial_at(self.doc(), self.caret);
-        let mut d = def(
-            "t-initial",
-            Icon::Initial,
-            "Drop the first letter",
-            keys::hint("Drop the first letter", keys::INITIAL),
-            Msg::ToggleInitial,
-        );
-        d.spec = Some(keys::INITIAL);
-        d.enabled = editing && initial.is_some();
-        d.toggle = Some(initial == Some(true));
-        turn.push(d);
-        let mut styles = Vec::new();
+            turn
+        };
+        let mut styles = Vec::with_capacity(7);
         let caret_style = self.writing.style_at(self.doc(), self.caret);
         for (key, icon, name, spec, which) in [
             ("t-bold", Icon::Bold, "Bold", keys::BOLD, 0),
@@ -1153,7 +1150,7 @@ impl Carnet {
             });
             styles.push(d);
         }
-        let mut d = def("t-mark", Icon::Highlight, "Highlight", format!("Highlight  \u{b7}  {} for yellow", keys::label(keys::HIGHLIGHT)), Msg::TintMenu { ink: 0 });
+        let mut d = def("t-mark", Icon::Highlight, "Highlight", keys::shortcut_hint("Highlight", keys::HIGHLIGHT, " for yellow"), Msg::TintMenu { ink: 0 });
         d.spec = Some(keys::HIGHLIGHT);
         d.toggle = Some(self.tint_open.is_some_and(|(ink, _)| !ink));
         styles.push(d);
@@ -1162,7 +1159,7 @@ impl Carnet {
         styles.push(d);
         let mut insert = vec![
             def("t-table", Icon::Table, "Table", keys::hint("Table", keys::TABLE), Msg::InsertTable),
-            def("t-rule", Icon::Divider, "Divider", keys::hint("Divider", keys::DIVIDER) + "  \u{b7}  ---", Msg::InsertDivider),
+            def("t-rule", Icon::Divider, "Divider", keys::shortcut_hint("Divider", keys::DIVIDER, "  \u{b7}  ---"), Msg::InsertDivider),
             def("t-attach", Icon::Attach, "Add pictures or files", "Add pictures or files  \u{b7}  or drop them on the page".into(), Msg::AddFiles),
         ];
         insert[0].spec = Some(keys::TABLE);
@@ -1188,6 +1185,7 @@ impl Carnet {
         indent.push(d);
         let mut table = Vec::new();
         if in_table {
+            table.reserve(11);
             table.push(def("t-addrow", Icon::AddRow, "Add row", "Add a row below  \u{b7}  Enter at the bottom".into(), Msg::AddRow));
             table.push(def("t-addcol", Icon::AddCol, "Add column", "Add a column to the right".into(), Msg::AddCol));
             table.push(def("t-delrow", Icon::DelRow, "Remove row", "Remove this row".into(), Msg::DelRow));
@@ -1231,7 +1229,7 @@ impl Carnet {
                 ("t-left", Icon::FloatLeft, "Left of the text", Some(keys::FLOAT_LEFT), carnet_core::doc::Float::Left),
                 ("t-right", Icon::FloatRight, "Right of the text", Some(keys::FLOAT_RIGHT), carnet_core::doc::Float::Right),
             ] {
-                let hint = spec.map_or_else(|| name.to_string(), |s| keys::hint(name, s));
+                let hint = spec.map_or_else(|| name.into(), |s| keys::hint(name, s));
                 let mut d = def(key, icon, name, hint, Msg::Float { to: to as u64 });
                 d.spec = spec;
                 d.toggle = Some(float == to);
@@ -1246,11 +1244,11 @@ impl Carnet {
         if set == ToolSet::File {
             let here = self.tile_file().is_some();
             for (key, icon, name, hint, what, can) in [
-                ("t-fopen", Icon::External, "Open the file", "Open the file in its own app".to_string(), FILE_OPEN, here),
-                ("t-freveal", Icon::Folder, super::reveal_label(), super::reveal_label().to_string(), FILE_REVEAL, here),
+                ("t-fopen", Icon::External, "Open the file", "Open the file in its own app".into(), FILE_OPEN, here),
+                ("t-freveal", Icon::Folder, super::reveal_label(), super::reveal_label().into(), FILE_REVEAL, here),
                 ("t-fcopy", Icon::Copy, "Copy", keys::hint("Copy, to paste as a file of its own", "mod+c"), FILE_COPY, true),
-                ("t-fclip", Icon::CopyFile, "Copy file", "Copy the file itself, to paste in a folder or a mail".to_string(), FILE_CLIP, here),
-                ("t-fpath", Icon::CopyPath, "Copy path", "Copy the file's full path".to_string(), FILE_PATH, true),
+                ("t-fclip", Icon::CopyFile, "Copy file", "Copy the file itself, to paste in a folder or a mail".into(), FILE_CLIP, here),
+                ("t-fpath", Icon::CopyPath, "Copy path", "Copy the file's full path".into(), FILE_PATH, true),
                 ("t-fremove", Icon::Trash, "Remove", keys::hint("Remove the file from the note", "backspace"), FILE_REMOVE, true),
             ] {
                 let mut d = def(key, icon, name, hint, Msg::FileTool { what });
@@ -1270,10 +1268,11 @@ impl Carnet {
         let mut groups: Vec<Vec<ToolDef>> = match set {
             ToolSet::Reading => Vec::new(),
             ToolSet::Away => vec![insert],
-            ToolSet::Words => vec![turn, styles, insert, moves],
+            ToolSet::Words => vec![turn(), styles, insert, moves],
             ToolSet::List => {
                 // Its kinds, and back to a paragraph: a heading or a quote
                 // is a paragraph's turn, there once it is one.
+                let mut turn = turn();
                 turn.retain(|d| matches!(d.msg, Msg::Turn { to: TURN_TEXT | TURN_BULLET | TURN_NUMBER | TURN_TODO }));
                 let head = doc.index_of(self.caret.head.slot.block).map(|i| &doc.blocks()[i]);
                 if let Some(b) = head
@@ -1289,7 +1288,7 @@ impl Carnet {
             ToolSet::Blocks => {
                 let mut g = Vec::new();
                 if convertible {
-                    g.push(turn);
+                    g.push(turn());
                 }
                 if is_item {
                     g.push(indent);
@@ -1350,7 +1349,7 @@ impl Carnet {
                     } else {
                         ("All notes", "Back to the list of notes")
                     };
-                    Tool::new("t-back", Icon::Back, name, hint.to_string(), Msg::ShowList).draw(ui, &t);
+                    Tool::new("t-back", Icon::Back, name, hint, Msg::ShowList).draw(ui, &t);
                 } else if own {
                     gap(ui, 8.0_f32.max(lights));
                 } else {
@@ -1445,7 +1444,7 @@ impl Carnet {
                             }
                             let k = ui.child_key("t-more");
                             more = ui.layout_of(k).map(|r| (k, Vec2::new(r.x, r.y + r.h + 4.0)));
-                            Tool::new("t-more", Icon::More, "More tools", "More tools".to_string(), Msg::ToolsMenu)
+                            Tool::new("t-more", Icon::More, "More tools", "More tools", Msg::ToolsMenu)
                                 .calm(calm)
                                 .moving(moving)
                                 .draw(ui, &t);
@@ -1692,7 +1691,7 @@ pub(super) struct ToolDef {
     key: &'static str,
     icon: Icon,
     name: &'static str,
-    hint: String,
+    hint: Rc<str>,
     /// Its shortcut, for the menu.
     spec: Option<&'static str>,
     pub(super) msg: Msg,
@@ -1781,7 +1780,7 @@ pub(super) struct Tool<'a> {
     key: &'a str,
     icon: Icon,
     name: &'a str,
-    hint: String,
+    hint: Rc<str>,
     msg: Msg,
     enabled: bool,
     toggle: Option<bool>,
@@ -1794,7 +1793,7 @@ pub(super) struct Tool<'a> {
 }
 
 impl<'a> Tool<'a> {
-    pub(super) fn new(key: &'a str, icon: Icon, name: &'a str, hint: impl Into<String>, msg: Msg) -> Self {
+    pub(super) fn new(key: &'a str, icon: Icon, name: &'a str, hint: impl Into<Rc<str>>, msg: Msg) -> Self {
         Self {
             key,
             icon,
@@ -1885,7 +1884,7 @@ impl<'a> Tool<'a> {
         if ui.core().menu().is_none() && !self.calm {
             spec = spec.tooltip(&self.hint);
         } else {
-            spec = spec.description(self.hint.as_str());
+            spec = spec.description(&*self.hint);
         }
         let (icon, filled) = (self.icon, self.filled);
         let ink = if filled { t.accent } else { ink };

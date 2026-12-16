@@ -2,6 +2,10 @@
 //! on a Mac and Ctrl elsewhere) — and shown as the platform writes them
 //! (`⌥⌘1`, `Ctrl+Alt+1`), so a tooltip never says Ctrl on a Mac.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use kui_native::{Accel, KeyCode, KeyPress};
 
 // The block under the caret becomes…
@@ -171,8 +175,22 @@ pub fn label(spec: &str) -> String {
 }
 
 /// "Bold  ·  ⌘B": a tooltip naming a thing and its shortcut.
-pub fn hint(what: &str, spec: &str) -> String {
-    format!("{what}  \u{b7}  {}", label(spec))
+pub fn hint(what: &'static str, spec: &'static str) -> Rc<str> {
+    shortcut_hint(what, spec, "")
+}
+
+/// Only compiled-in labels and shortcuts enter this cache. User text,
+/// the current note and the set of visible tools never live here.
+pub fn shortcut_hint(what: &'static str, spec: &'static str, suffix: &'static str) -> Rc<str> {
+    type Hint = (&'static str, &'static str, &'static str);
+    thread_local! {
+        static HINTS: RefCell<HashMap<Hint, Rc<str>>> = RefCell::default();
+    }
+    HINTS.with_borrow_mut(|hints| {
+        Rc::clone(hints.entry((what, spec, suffix)).or_insert_with(|| {
+            format!("{what}  \u{b7}  {}{suffix}", label(spec)).into()
+        }))
+    })
 }
 
 /// The key a chord means: its character when that is a Latin one, else

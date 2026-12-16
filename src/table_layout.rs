@@ -37,6 +37,11 @@ struct Measured {
     scale: f32,
     styles: [TextStyle; 2],
     natural: Natural,
+    // One fit per table. Resizing keeps natural measurements but
+    // replaces this snapshot, shared with the page's previous layout.
+    available: f32,
+    scroll: bool,
+    widths: Rc<[f32]>,
 }
 
 struct Natural {
@@ -50,16 +55,26 @@ impl Cache {
     /// those measurements to the new room. Keep a snapshot so undo, edits
     /// and another note with the same block id cannot reuse stale widths.
     #[allow(clippy::too_many_arguments)]
-    pub fn columns(&mut self, table: &TableBlock, available: f32, pad: f32, scale: f32, scroll: bool, styles: [TextStyle; 2], measure: impl FnMut(&str, bool) -> f32) -> Vec<f32> {
+    pub fn columns(&mut self, table: &TableBlock, available: f32, pad: f32, scale: f32, scroll: bool, styles: [TextStyle; 2], measure: impl FnMut(&str, bool) -> f32) -> Rc<[f32]> {
         let id = table.id();
-        let fresh = self.0.get(&id).is_some_and(|m| m.table.same(table) && m.pad == pad && m.scale == scale && m.styles == styles);
-        if !fresh {
-            let previous = self.0.get(&id).filter(|m| m.pad == pad && m.scale == scale && m.styles == styles);
-            let natural = measure_columns(table, pad, scale, previous, measure);
-            self.0.insert(id, Measured { table: table.clone(), pad, scale, styles, natural });
+        let fitted = |n: &Natural| -> Rc<[f32]> {
+            fit(n.widths.clone(), &n.minimums, available, scroll).into()
+        };
+        let mut previous = self.0.get_mut(&id).filter(|m| m.pad == pad && m.scale == scale && m.styles == styles);
+        if let Some(m) = previous.as_deref_mut().filter(|m| m.table.same(table)) {
+            if m.available != available || m.scroll != scroll {
+                m.widths = fitted(&m.natural);
+                m.available = available;
+                m.scroll = scroll;
+            }
+            return Rc::clone(&m.widths);
         }
-        let m = &self.0[&id];
-        fit(m.natural.widths.clone(), &m.natural.minimums, available, scroll)
+        let natural = measure_columns(table, pad, scale, previous.as_deref(), measure);
+        let widths = fitted(&natural);
+        self.0.insert(id, Measured {
+            table: table.clone(), pad, scale, styles, natural, available, scroll, widths: Rc::clone(&widths),
+        });
+        widths
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
@@ -159,7 +174,9 @@ mod tests {
         let original_block = TableBlock::new(&block);
         let original = cache.columns(&original_block, 600.0, 14.0, 1.0, false, styles, measure);
         let no_measure = |_: &str, _: bool| panic!("unchanged content must not be remeasured");
-        assert_eq!(cache.columns(&original_block, 600.0, 14.0, 1.0, false, styles, no_measure), original);
+        let same = cache.columns(&original_block, 600.0, 14.0, 1.0, false, styles, no_measure);
+        assert_eq!(same, original);
+        assert_eq!(same.as_ptr(), original.as_ptr(), "unchanged geometry reuses its fitted widths");
         let narrow = cache.columns(&original_block, 80.0, 14.0, 1.0, false, styles, no_measure);
         assert!((narrow.iter().sum::<f32>() - 80.0).abs() < 0.01);
         assert!(cache.columns(&original_block, 80.0, 14.0, 1.0, true, styles, no_measure).iter().sum::<f32>() > 80.0);
