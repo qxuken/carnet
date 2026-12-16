@@ -14,9 +14,8 @@
 #            checked, its tests, and the page built as carnet-server
 #            serves it
 #
-# A branch pushed here is checked by its pull request, not by its push,
-# so a change is checked once. No secrets: a pull request from a fork
-# gets none, and needs none.
+# A main merge can reuse a green PR run with the same tree and parents.
+# A dependency change still runs on main to prime the branch caches.
 #
 # Workspace tests run on Ubuntu and Windows. Ubuntu also needs ALSA's
 # headers (kui's sound links libasound). Swatinem/rust-cache keeps the registry and the target dir
@@ -25,11 +24,14 @@
 # tree (wgpu, naga, winit, all at opt-level 2) fills more disk than the
 # tests need, and a failure's backtrace still names the test.
 name: ci
+# Record the SHA actually checked out, including GitHub's synthetic PR merge.
+run-name: "${{ github.event_name == 'pull_request' && format('PR #{0} @ {1}', github.event.number, github.sha) || '' }}"
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -45,7 +47,27 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  previous:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tested: ${{ steps.compare.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-tested-tree.sh ci.yml Cargo.lock web/package-lock.json .github/workflows/ci.yml
+
   test:
+    needs: previous
+    if: ${{ !cancelled() && needs.previous.outputs.tested != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,6 +95,8 @@ jobs:
   # The job runs on the runner itself, so the services are on localhost,
   # at the ports they're given; the test bucket is made by the tests.
   server:
+    needs: previous
+    if: ${{ !cancelled() && needs.previous.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -120,6 +144,8 @@ jobs:
         run: cargo clippy --locked -p carnet-server --all-features --all-targets -- -D warnings
 
   web:
+    needs: previous
+    if: ${{ !cancelled() && needs.previous.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

@@ -351,14 +351,14 @@ The subject line says, in plain words, what is different afterwards, from the po
 
 ## Continuous integration
 
-Every workflow is GitHub Actions', in `.github/workflows/`, on GitHub's Ubuntu runners but for the `.dmg`, which is built on macOS.
+GitHub Actions runs the workflows in `.github/workflows/`. Main can reuse a passing CI result from the last 24 hours for a same-repository pull request when the tested merge has the same Git tree and parents. Changes to the lockfiles or CI workflow still run on main to refresh dependency caches. A manual CI run always runs all checks.
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | every push to main and every pull request | the tests and clippy; `carnet-core` and `carnet-sync` for wasm; `carnet-server` with Postgres and S3 built in, against a real Postgres and bucket (service containers); the web app's wasm, type check, tests and build |
+| `ci.yml` | main, pull requests and manual runs | the tests and clippy; `carnet-core` and `carnet-sync` for wasm; `carnet-server` with Postgres and S3 built in, against a real Postgres and bucket (service containers); the web app's wasm, type check, tests and build |
 | `edge.yml` | every push to main | the server's image as main stands, for amd64, pushed to `ghcr.io/qxuken/carnet-server:main` (and `:<commit>`) |
 | `fuzz.yml` | nightly, and by hand | every fuzz target for a few minutes each |
-| `release.yml` | a `v*` tag push or a manual Mac signing check | the installers on a draft release for a tag push, or a Mac artifact in Actions for a manual run |
+| `release.yml` | a `v*` tag push or a manual run | a draft release on tag pushes, a signing check or full rehearsal on manual runs |
 | `image.yml` | a `v*` tag | the server's image for amd64 and arm64, on ghcr.io and Docker Hub |
 
 ## Packaging
@@ -399,6 +399,8 @@ Releases are made on GitHub, on runners for each system. Tag the version `Cargo.
 ```bash
 git push --atomic origin main v0.1.0
 ```
+
+Windows and Linux build in parallel after the tests. The Mac job runs independently at the same commit. The coordinator links to its run and exits. When Linux and Windows finish, assembly checks the Mac result and retries once only if GitHub reports that no runner took the job. A changed ref or a signing failure stops assembly. Use `gh workflow run release.yml -f all_platforms=true` to verify all five packages without publishing.
 
 The tag runs two workflows:
 

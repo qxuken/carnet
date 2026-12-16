@@ -76,7 +76,8 @@ jobs:
             org.opencontainers.image.licenses=MIT OR Apache-2.0
           outputs: type=image,"name=${{ steps.where.outputs.names }}",push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,scope=${{ matrix.platform }},mode=max
+          # A tag cannot seed future tags. Only write when warming main.
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope={0},mode=max', matrix.platform) || '' }}
       - name: Keep the digest
         run: |
           mkdir -p "$RUNNER_TEMP/digests"
