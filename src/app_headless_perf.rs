@@ -194,7 +194,7 @@ fn headless_editor_round_trip() {
     for target in ["cell", "prose"] {
         let samples = exercise(&source, target, 1);
         assert_eq!(samples.len(), 2 * CYCLE);
-        // On macOS with Kui alpha.91, warm edit medians stayed below 1,150
+        // On macOS with Kui alpha.91, release edit medians stayed below 1,150
         // requests in cells and 425 in prose, both under 125 KB. Allow for
         // differences in fonts and visible rows, especially during scroll.
         for (
