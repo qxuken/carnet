@@ -194,8 +194,9 @@ fn headless_editor_round_trip() {
     for target in ["cell", "prose"] {
         let samples = exercise(&source, target, 1);
         assert_eq!(samples.len(), 2 * CYCLE);
-        // Budgets include the pinned Kui release. Allow for differences in
-        // fonts and visible rows. Timing is reported only on request.
+        // On macOS with Kui alpha.91, warm edit medians stayed below 1,150
+        // requests in cells and 425 in prose, both under 125 KB. Allow for
+        // differences in fonts and visible rows, especially during scroll.
         for (
             Sample {
                 phase,
@@ -208,9 +209,9 @@ fn headless_editor_round_trip() {
         {
             assert_eq!(count, if phase == "scroll" { CYCLE } else { INSERTS });
             let (max_requests, max_bytes) = match (target, phase) {
-                (_, "scroll") => (5500, 600_000),
-                ("cell", _) => (4700, 750_000),
-                ("prose", _) => (3300, 540_000),
+                (_, "scroll") => (3200, 350_000),
+                ("cell", _) => (1800, 210_000),
+                ("prose", _) => (750, 210_000),
                 _ => unreachable!(),
             };
             assert!(
