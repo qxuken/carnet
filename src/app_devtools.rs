@@ -7,9 +7,9 @@ use super::*;
 
 impl Carnet {
     pub(super) fn devtools_tab(&mut self, ui: &mut Ui<'_>, l: &Look) {
-        let rows = self.devtools_rows(ui);
-        let t = l.t;
         ui.devtools_tab_with("carnet", "Carnet", |ui| {
+            let rows = self.devtools_rows(ui);
+            let t = l.t;
             ui.with(
                 NodeSpec::column()
                     .fill()

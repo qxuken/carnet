@@ -2944,9 +2944,9 @@ dependencies = [
 
 [[package]]
 name = "kui-access"
-version = "0.1.0-alpha.90"
+version = "0.1.0-alpha.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0026edc9c86c8c50943bbcf4388980795d5e3ae51ad95c44d17f22b998dcdf7a"
+checksum = "fdd9265f560d7e7222af40106f01b4777a285a9bc71d1aa0cff688ecb30c2a8c"
 dependencies = [
  "accesskit",
  "kui-core",
@@ -2955,9 +2955,9 @@ dependencies = [
 
 [[package]]
 name = "kui-channel"
-version = "0.1.0-alpha.90"
+version = "0.1.0-alpha.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31f1891f8d1db5eb1c0979295e07533a8d35f53caef8fc87297bb1825dd29c8e"
+checksum = "69b5ff1686e948fb07eca2ff07220ea7c55ecd94dbde4beb8718ebf9b8f3bf91"
 dependencies = [
  "kui-value",
  "rustc-hash 2.1.3",
@@ -2965,9 +2965,9 @@ dependencies = [
 
 [[package]]
 name = "kui-core"
-version = "0.1.0-alpha.90"
+version = "0.1.0-alpha.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e05bc7f707663bf44395a84a1949ed1e2e610cf4aa7e3558a807664b28ff16e"
+checksum = "dbf494672562a97bf64a305d99ac1e0946bb12119eecd2a097e8f3065fb6e92e"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2998,9 +2998,9 @@ dependencies = [
 
 [[package]]
 name = "kui-derive"
-version = "0.1.0-alpha.90"
+version = "0.1.0-alpha.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e6c272cc19586298357e7c72e48b613e9625503892e7a3e7ecd4b3b3f227ad7"
+checksum = "ff378bdb4905542214de4d8931109b131ade90c32e56bc0c4f4ab730fd5417a3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3009,9 +3009,9 @@ dependencies = [
 
 [[package]]
 name = "kui-native"
-version = "0.1.0-alpha.90"
+version = "0.1.0-alpha.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7d44bdfb911ab3958443b648836e9f06b24fc84426fb6edb50bd16144b602fa"
+checksum = "47d41706e6ff2fbaa2149fc75e8c5a4cc190804bcf9f9825c04072614b3e5345"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -3020,6 +3020,7 @@ dependencies = [
  "fontdb",
  "gif",
  "image",
+ "image-webp",
  "kira",
  "kui-access",
  "kui-core",
@@ -3049,21 +3050,21 @@ dependencies = [
 
 [[package]]
 name = "kui-trace"
-version = "0.1.0-alpha.90"
+version = "0.1.0-alpha.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbde1bec354c86dd3d8ab4de1b869b01cd4d4815f83cdc3fc47418330028fb5b"
+checksum = "132753db809933cf2705cf37f94a524f87453b10e274826d91e92399e01192aa"
 
 [[package]]
 name = "kui-value"
-version = "0.1.0-alpha.90"
+version = "0.1.0-alpha.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad61314652cd578f79432b4b2d6505525bd08ce26839199c967b79d3fd4af777"
+checksum = "8aaf8a40ad897cf407e525ec78ad600bef7831b70b38e05ea87bcb926150b81c"
 
 [[package]]
 name = "kui-wgpu"
-version = "0.1.0-alpha.90"
+version = "0.1.0-alpha.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a62c68539e04be806659e79039c52f42504bbe4b7696782cc6132b0e6b44be14"
+checksum = "8b066e435053b96fb80f5743b60cb2f266c953424606cbbd85b87866a59a2337"
 dependencies = [
  "bytemuck",
  "kui-core",
