@@ -1,21 +1,9 @@
-# GitHub Actions: the public release. Pushing a `v*` tag runs
-#
-#   check ──┬── linux-windows (Linux x64 + arm64 tarballs, the Windows setup.exe and .zip)
-#           ├── mac (Carnet-<v>-macos.dmg, Apple silicon)                                 ──┬── publish
-#           └───────────────────────────────────────────────────────────────────────────────┘
-#
-# and `publish` puts every file, with SHA256SUMS, on a draft GitHub
-# Release for the tag, to read over and publish by hand. Running it again
-# over the same tag replaces the files rather than adding copies. The
-# server's image is image.yml's, from the same tag.
-#
-# Everything is scripts/package.nu, as on a Mac by hand. Linux and Windows
-# are built in packaging/build-env.sh's environment (node:24-bookworm, as
-# the local build image), Windows through cargo-xwin and NSIS; the .dmg on
-# GitHub's macOS runner, which carries Xcode.
-#
-# The tag is pushed here with main (CONTRIBUTING.md's Releasing), and
-# starts this and image.yml at once.
+# A v* tag tests the workspace, then builds Windows, Linux and the
+# notarized Mac image in parallel. The Mac leg has a separate run so
+# runner shortages can be retried while the other packages build.
+# A manual run checks Mac signing, or rehearses the full release with
+# all_platforms. Only a tag push can create or change a draft.
+# The server image is published separately by image.yml.
 #
 # Signing: releases require every secret below. The .app is signed with a
 # Developer ID and the .dmg notarized; missing credentials fail the job:
@@ -30,6 +18,15 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      mac_only:
+        description: Build just the signed Mac artifact for a release coordinator
+        type: boolean
+        default: false
+      all_platforms:
+        description: Also build and verify Linux and Windows packages without publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,6 +38,7 @@ env:
 
 jobs:
   check:
+    if: ${{ !inputs.mac_only }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -55,13 +53,20 @@ jobs:
           fi
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: 'false'
       - name: Tests
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: cargo test --locked
 
-  linux-windows:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+  packages:
+    if: github.event_name == 'push' || inputs.all_platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows, linux]
     needs: check
     runs-on: ubuntu-24.04
     container:
@@ -79,22 +84,42 @@ jobs:
           sh packaging/build-env.sh
           echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
       # cargo-xwin's copy of Microsoft's CRT and SDK: minutes to fetch.
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        if: matrix.platform == 'windows'
         with:
           path: /github/home/.cache/cargo-xwin
           key: cargo-xwin-0.23.1
-      - name: Windows
-        run: nu scripts/package.nu windows
-      - name: Linux
-        run: nu scripts/package.nu linux
+      - name: Build installers
+        run: nu scripts/package.nu ${{ matrix.platform }}
       - uses: actions/upload-artifact@v7
         with:
-          name: linux-windows
+          name: packages-${{ matrix.platform }}
           path: dist/Carnet-*
           if-no-files-found: error
 
-  mac:
+  mac-build:
     needs: check
+    if: ${{ !inputs.mac_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    outputs:
+      run_id: ${{ steps.build.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: build
+        name: Build the signed Mac package and retry a missed runner once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-mac.sh
+
+  macos:
+    if: inputs.mac_only
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -106,6 +131,8 @@ jobs:
           echo "/tmp/${d}" >> "$GITHUB_PATH"
       - run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Import the release signing identity
         env:
           P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -159,25 +186,41 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [linux-windows, mac]
+    if: github.event_name == 'push' || inputs.all_platforms
+    needs: [packages, mac-build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: packages-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: mac
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.mac-build.outputs.run_id }}
+      - name: Verify the five packages
+        working-directory: dist
+        run: |
+          set -eu
+          dmg=(Carnet-*-macos.dmg)
+          base=${dmg[0]%-macos.dmg}
+          test "$(find . -type f | wc -l)" -eq 5
+          sha256sum "$base"-{macos.dmg,linux-{arm64,x64}.tar.gz,windows-x64-setup.exe,windows-x64.zip} > SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: A draft release, with every file
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
           cd dist
-          sha256sum Carnet-* > SHA256SUMS
-          cat SHA256SUMS
           v=${GITHUB_REF_NAME#v}
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             pre=""
