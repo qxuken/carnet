@@ -1,0 +1,21 @@
+name: Release tests
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/release-tests.yml
+      - scripts/release-mac.sh
+      - scripts/test-release-mac.sh
+
+permissions:
+  contents: read
+
+jobs:
+  mac-retries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash scripts/test-release-mac.sh
