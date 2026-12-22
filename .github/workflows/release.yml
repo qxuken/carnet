@@ -1,6 +1,6 @@
 # A v* tag tests the workspace, then builds Windows, Linux and the
 # notarized Mac image in parallel. The Mac leg has a separate run so
-# runner shortages can be retried while the other packages build.
+# assembly can retry runner shortages without rebuilding the other packages.
 # A manual run checks Mac signing, or rehearses the full release with
 # all_platforms. Only a tag push can create or change a draft.
 # The server image is published separately by image.yml.
@@ -102,9 +102,11 @@ jobs:
     needs: check
     if: ${{ !inputs.mac_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # Only a manual Mac rehearsal waits here instead of in publish.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && !inputs.all_platforms && 150 || 5 }}
     permissions:
       actions: write
+      checks: read
       contents: read
     outputs:
       run_id: ${{ steps.build.outputs.run_id }}
@@ -117,6 +119,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/release-mac.sh start
+      - name: Check the Mac rehearsal and retry unassigned jobs
+        if: github.event_name == 'workflow_dispatch' && !inputs.all_platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.build.outputs.run_id }}
+        run: bash scripts/release-mac.sh join "$RUN_ID"
 
   macos:
     if: inputs.mac_only
@@ -189,7 +197,8 @@ jobs:
     if: github.event_name == 'push' || inputs.all_platforms
     needs: [packages, mac-build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # Allow six 15-minute queues plus the signed build and assembly.
+    timeout-minutes: 150
     permissions:
       contents: write
       actions: write
@@ -201,7 +210,7 @@ jobs:
           sparse-checkout: scripts/release-mac.sh
           sparse-checkout-cone-mode: false
       - id: signed
-        name: Check the Mac build and retry a missed runner once
+        name: Check the Mac build and retry unassigned jobs
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ needs.mac-build.outputs.run_id }}

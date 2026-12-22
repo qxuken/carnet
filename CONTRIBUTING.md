@@ -400,7 +400,7 @@ Releases are made on GitHub, on runners for each system. Tag the version `Cargo.
 git push --atomic origin main v0.1.0
 ```
 
-Windows and Linux build in parallel after the tests. The Mac job runs independently at the same commit. The coordinator links to its run and exits. When Linux and Windows finish, assembly checks the Mac result and retries once only if GitHub reports that no runner took the job. A changed ref or a signing failure stops assembly. Use `gh workflow run release.yml -f all_platforms=true` to verify all five packages without publishing.
+Windows and Linux build in parallel after the tests. The Mac job runs independently at the same commit. The coordinator links to its run and exits. When Linux and Windows finish, assembly checks the Mac result and retries up to five times if GitHub confirms that no runner took the job and no steps ran. A manual Mac rehearsal waits in the coordinator and uses the same retry limit. A changed ref or a signing failure stops assembly. Use `gh workflow run release.yml -f all_platforms=true` to verify all five packages without publishing.
 
 The tag runs two workflows:
 
