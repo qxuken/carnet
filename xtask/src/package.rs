@@ -616,11 +616,25 @@ mod tests {
     }
 
     #[test]
-    fn archive_bytes_ignore_input_location_timestamps_and_permissions() -> Result<()> {
+    fn archive_bytes_ignore_checkout_metadata_and_line_endings() -> Result<()> {
         use std::time::{Duration, UNIX_EPOCH};
-        let package = |dir: &Path, seconds: u64, mode: u32| -> Result<_> {
+        let package = |dir: &Path, seconds: u64, mode: u32, newline: &str| -> Result<_> {
+            fs::create_dir_all(dir.join("packaging/linux"))?;
+            fs::create_dir_all(dir.join("assets/icon"))?;
+            for path in [
+                "packaging/linux/install.sh",
+                "packaging/linux/carnet.desktop",
+                "assets/icon/carnet.svg",
+            ] {
+                let text = fs::read_to_string(crate::root().join(path))?;
+                fs::write(
+                    dir.join(path),
+                    text.replace("\r\n", "\n").replace('\n', newline),
+                )?;
+            }
+            fs::write(dir.join("assets/icon/carnet-256.png"), b"binary\r\n")?;
             let build = Build {
-                root: crate::root(),
+                root: dir.into(),
                 target: dir.into(),
                 dist: dir.into(),
                 version: "1.2.3".into(),
@@ -645,8 +659,8 @@ mod tests {
         };
         let a = tempfile::tempdir()?;
         let b = tempfile::tempdir()?;
-        let first = package(a.path(), 1_500_000_000, 0o644)?;
-        let second = package(b.path(), 1_700_000_000, 0o755)?;
+        let first = package(a.path(), 1_500_000_000, 0o644, "\n")?;
+        let second = package(b.path(), 1_700_000_000, 0o755, "\r\n")?;
         assert!(first.0 == second.0, "tarball changed");
         assert!(first.1 == second.1, "ZIP changed");
         Ok(())
