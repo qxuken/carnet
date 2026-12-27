@@ -51,6 +51,10 @@ pub(super) fn install() -> Result<()> {
             "libasound2-dev:arm64",
             "libhunspell-dev:amd64",
             "libhunspell-dev:arm64",
+            "libfontconfig-dev:amd64",
+            "libfontconfig-dev:arm64",
+            "libfreetype-dev:amd64",
+            "libfreetype-dev:arm64",
         ])
         .run()?;
     // LLVM selects Windows-compatible modes from argv[0]. Debian does

@@ -12,7 +12,7 @@ Security problems should not go in a public issue: see [SECURITY.md](SECURITY.md
 
 ## Building
 
-Install [rustup](https://rustup.rs). The checkout selects Rust 1.100.1 through [rust-toolchain.toml](rust-toolchain.toml), matching CI and the build containers. On Linux, also `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu). Native sound uses ALSA and native spelling uses Hunspell.
+Install [rustup](https://rustup.rs). The checkout selects Rust 1.100.1 through [rust-toolchain.toml](rust-toolchain.toml), matching CI and the build containers. On Linux, also install `pkg-config` and the ALSA, Hunspell, Fontconfig and FreeType headers (`libasound2-dev`, `libhunspell-dev`, `libfontconfig-dev` and `libfreetype-dev` on Debian and Ubuntu). Native sound uses ALSA, native spelling uses Hunspell and Wayland window titles use Fontconfig and FreeType.
 
 ```bash
 cargo run --release

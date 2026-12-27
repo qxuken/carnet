@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "carnet"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "apple-native-keyring-store",
  "arboard",
@@ -739,14 +739,14 @@ dependencies = [
 
 [[package]]
 name = "carnet-core"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "carnet-server"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "axum",
  "carnet-sync",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "carnet-sync"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -999,6 +999,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-text"
+version = "20.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9d2790b5c08465d49f8dc05c8bcae9fea467855947db39b0f8145c091aaced5"
+dependencies = [
+ "core-foundation 0.9.4",
+ "core-graphics",
+ "foreign-types",
+ "libc",
+]
+
+[[package]]
 name = "coreaudio-rs"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1086,6 +1098,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crossfont"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a650099c323679b4d6fb6858c2c512660ff5118f6b0ffb1bfc6cadcd54002b14"
+dependencies = [
+ "core-foundation 0.9.4",
+ "core-foundation-sys",
+ "core-graphics",
+ "core-text",
+ "dwrote",
+ "foreign-types",
+ "freetype-rs",
+ "libc",
+ "log",
+ "objc2 0.5.3",
+ "objc2-foundation 0.2.2",
+ "once_cell",
+ "pkg-config",
+ "winapi",
+ "yeslogic-fontconfig-sys",
+]
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1124,6 +1159,16 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "cstr"
+version = "0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68523903c8ae5aacfa32a0d9ae60cadeb764e1da14ee0d26b1f3089f13a54636"
+dependencies = [
+ "proc-macro2",
+ "quote",
 ]
 
 [[package]]
@@ -1418,6 +1463,20 @@ name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+
+[[package]]
+name = "dwrote"
+version = "0.11.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1b35532432acc8b19ceed096e35dfa088d3ea037fe4f3c085f1f97f33b4d02"
+dependencies = [
+ "lazy_static",
+ "libc",
+ "serde",
+ "serde_derive",
+ "winapi",
+ "wio",
+]
 
 [[package]]
 name = "ed25519"
@@ -1775,13 +1834,6 @@ dependencies = [
 
 [[package]]
 name = "fontdb"
-version = "0.23.0"
-dependencies = [
- "fontdb 0.24.0",
-]
-
-[[package]]
-name = "fontdb"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
@@ -1827,6 +1879,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "freetype-rs"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5442dee36ca09604133580dc0553780e867936bb3cbef3275859e889026d2b17"
+dependencies = [
+ "bitflags 2.13.2",
+ "freetype-sys",
+ "libc",
+]
+
+[[package]]
+name = "freetype-sys"
+version = "0.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e7edc5b9669349acfda99533e9e0bcf26a51862ab43b08ee7745c55d28eb134"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
 ]
 
 [[package]]
@@ -2793,9 +2867,9 @@ dependencies = [
 
 [[package]]
 name = "kui-access"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f3c7379901e9721978efed9ee4c5ed83c1c22d5c9fcf247dfd51d0abc914d7b"
+checksum = "1acbf0dc4b84dc6fbdbdd122b3201c7aae0d85c395e9a46b4b544ae4c32d0742"
 dependencies = [
  "accesskit",
  "kui-core",
@@ -2804,9 +2878,9 @@ dependencies = [
 
 [[package]]
 name = "kui-channel"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5115941004aac9e472a2c2ebfced468324982427f8bb703fac38d1266d30a71"
+checksum = "55da7e4dfdb1ec1bfcfc51fd95da20fea8c346376005d53eeb4463627c04114c"
 dependencies = [
  "kui-value",
  "rustc-hash 2.1.3",
@@ -2814,13 +2888,13 @@ dependencies = [
 
 [[package]]
 name = "kui-core"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "609353f3f28c119c6d9d3ae75ea6e8c8fffbd70d23d6b8c9f2b0d9fc65271361"
+checksum = "2aff894e54f453c81d2318e9d5a550f8acd44fb8c806569005a331a2c94c735e"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "fontdb 0.23.0",
+ "fontdb",
  "harfrust 0.12.0",
  "kui-channel",
  "kui-derive",
@@ -2847,9 +2921,9 @@ dependencies = [
 
 [[package]]
 name = "kui-derive"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5473e4b4fa48bf11d3723a74e7f1c50187e47171fa2f9a64a5eac77b3930b337"
+checksum = "47dd1aade51f6499ecb7cc5361ff10b2bfe8a1b6063d25053de5aeb9b0cb00b4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2858,9 +2932,9 @@ dependencies = [
 
 [[package]]
 name = "kui-dx11"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8c14d5f32f795e6cacca86575cd205ad1a2cdabc8aca28e5d42222690120413"
+checksum = "c7cd242301c0a58d77dd0882f0f9da1c6c43464048d2c40a511c75e02a886646"
 dependencies = [
  "bytemuck",
  "kui-core",
@@ -2870,9 +2944,9 @@ dependencies = [
 
 [[package]]
 name = "kui-metal"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c6e246bc46ed1a773e6f842f89dbd0d6a477b8fd473261a80e101c24ca93e71"
+checksum = "d7c6ad8f871a3996fe3cb5b27f093eaec55d17350afaec3ecd8626afbb311f09"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -2885,15 +2959,15 @@ dependencies = [
 
 [[package]]
 name = "kui-native"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf61f02311bb6368bb5e8bb6c02753fa92dc9359ec8398d0900835ccd9aedd2e"
+checksum = "10adf44d83f95c44ce8df1c901e73826082b02ed342b463c54372991a92742e8"
 dependencies = [
  "accesskit_winit",
  "arboard",
  "block2 0.6.2",
  "cc",
- "fontdb 0.23.0",
+ "fontdb",
  "gif",
  "image",
  "image-webp",
@@ -2928,21 +3002,21 @@ dependencies = [
 
 [[package]]
 name = "kui-trace"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31d90d8f37b46d863d6b40c946f95200164013895ca6053772e5b66796899a7e"
+checksum = "83f47dce38d9148982876829ed24948774df566d2f75b9017d236d5c17740f3b"
 
 [[package]]
 name = "kui-value"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fdb7337bf5de11fadafa54eb2762214ab1e28b4161b4319e79b30eabbf608ff"
+checksum = "a8405c8b3cd633c79bc51ef509fcc470f674a459db0a7cd00a641d7a48bb2c02"
 
 [[package]]
 name = "kui-wgpu"
-version = "0.1.0-alpha.93"
+version = "0.1.0-alpha.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efb224a2df54a96db711107d439d609c027b3aa3f0f280db20d537ea881c4f93"
+checksum = "dcbf22d043466c4c73ba68121b48a2fc013c2dc682a352cb766b617e4358ddbb"
 dependencies = [
  "bytemuck",
  "kui-core",
@@ -5039,10 +5113,11 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "sctk-adwaita"
 version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6277f0217056f77f1d8f49f2950ac6c278c0d607c45f5ee99328d792ede24ec"
 dependencies = [
+ "crossfont",
  "log",
- "memmap2",
- "skrifa 0.44.0",
  "smithay-client-toolkit",
  "tiny-skia 0.11.4",
 ]
@@ -6451,7 +6526,7 @@ dependencies = [
  "data-url",
  "filtra_types",
  "flate2",
- "fontdb 0.24.0",
+ "fontdb",
  "harfrust 0.16.2",
  "imagesize 0.15.0",
  "kurbo",
@@ -6999,6 +7074,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "winapi"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
+dependencies = [
+ "winapi-i686-pc-windows-gnu",
+ "winapi-x86_64-pc-windows-gnu",
+]
+
+[[package]]
+name = "winapi-i686-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+
+[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7006,6 +7097,12 @@ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "winapi-x86_64-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows"
@@ -7382,6 +7479,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wio"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d129932f4644ac2396cb456385cbf9e63b5b30c6e8dc4820bdca4eb082037a5"
+dependencies = [
+ "winapi",
+]
+
+[[package]]
 name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7519,6 +7625,18 @@ name = "yazi"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e01738255b5a16e78bbb83e7fbba0a1e7dd506905cfc53f4622d89015a03fbb5"
+
+[[package]]
+name = "yeslogic-fontconfig-sys"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffb6b23999a8b1a997bf47c7bb4d19ad4029c3327bb3386ebe0a5ff584b33c7a"
+dependencies = [
+ "cstr",
+ "dlib",
+ "once_cell",
+ "pkg-config",
+]
 
 [[package]]
 name = "yoke"
