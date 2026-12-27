@@ -36,6 +36,10 @@ export function footer(f: Footer): { ok: boolean; text: string; icon: string; wh
 function footerLine(f: Footer): { ok: boolean; text: string } {
   const parts = f.waitShown ? [count(f.changes, 'change'), count(f.files, 'file')].filter((p) => p !== null) : [];
   const ok = f.status === 'Up to date';
+  // A note can arrive before its attachment. Never signal completion
+  // during the short delay before we show the detailed waiting count.
+  if (ok && !f.readOnly && f.files > 0 && !f.waitShown && !f.held) return { ok: false, text: 'Sending…' };
+  if (ok && f.files > 0 && !f.waitShown) return { ok: false, text: f.readOnly ? 'Read only for now' : 'Waiting to send' };
   if (!parts.length && ok && f.allSent && !f.readOnly) return { ok: true, text: 'All sent' };
   if (!parts.length) return ok && f.readOnly ? { ok: false, text: 'Read only for now' } : { ok, text: f.status };
   const changes = parts.join(' and ');

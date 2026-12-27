@@ -114,6 +114,29 @@ pub struct Moved {
     pub left: bool,
 }
 
+/// Repeating Copy and Undo can leave an identical copy at the recovery
+/// path. Only reuse a regular file that matches through the last byte.
+fn identical_attachments(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let (left, right) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);
+    if !left.is_file() || !right.is_file() || left.len() != right.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut x, mut y) = ([0u8; 32768], [0u8; 32768]);
+    let mut remaining = left.len();
+    while remaining > 0 {
+        let n = remaining.min(x.len() as u64) as usize;
+        a.read_exact(&mut x[..n])?;
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok(a.read(&mut x[..1])? == 0 && b.read(&mut y[..1])? == 0)
+}
+
 impl Store {
     /// Whether the file at `path` is Carnet's: in the attachments folder.
     pub fn owns(&self, path: &Path) -> bool {
@@ -261,9 +284,11 @@ impl Store {
             if let Some(dir) = m.from.parent() {
                 fs::create_dir_all(dir)?;
             }
-            if fs::hard_link(&m.to, &m.from).is_err() {
-                fs::copy(&m.to, &m.from)?;
-            }
+            // The attachment may outlive the move in another note
+            // or its history. Editing the original must not change it.
+            write_staged(&m.from, spare_stage(&m.from), publish_attachment, |_, tmp| {
+                fs::copy(&m.to, tmp).map(|_| ())
+            })?;
         }
         for (id, srcs) in &m.notes {
             let Some(i) = self.notes.iter().position(|n| n.id == *id) else { continue };
@@ -282,8 +307,10 @@ impl Store {
                 self.record_trashed(path, before);
             }
         }
-        fs::remove_file(&m.to)?;
-        self.unname_picture(&m.to);
+        // Keep the copy if another note uses it, otherwise leave it
+        // recoverable for a historical version. If cleanup fails, the
+        // undo itself succeeded and the next sweep can retry.
+        let _ = self.take_back_copy(&m.to);
         self.index_files();
         Ok(())
     }
@@ -455,7 +482,10 @@ impl Store {
             if let Some(dir) = here.parent() {
                 let _ = fs::create_dir_all(dir);
             }
-            let _ = fs::rename(&swept, &here);
+            // A new file may have arrived since the existence check.
+            if fs::hard_link(&swept, &here).is_ok() {
+                let _ = fs::remove_file(&swept);
+            }
         }
     }
 
@@ -468,7 +498,7 @@ impl Store {
     /// vault. Returns their paths. Without a replica nothing goes: there
     /// is no history to ask.
     pub fn sweep_files(&mut self, busy: &BTreeSet<String>, now: SystemTime) -> io::Result<Vec<String>> {
-        if !self.unavailable.is_empty() {
+        if !self.unavailable.is_empty() || !self.incomplete.is_empty() || !self.skipped.is_empty() {
             return Ok(Vec::new());
         }
         let Some(record) = self.replica_dir().map(|d| d.join(UNSHOWN)) else { return Ok(Vec::new()) };
@@ -481,43 +511,22 @@ impl Store {
             })
             .collect();
         let low = |p: &str| p.to_lowercase();
-        let mut used: HashSet<String> = self.files_in_use().iter().chain(busy).map(|p| low(p)).collect();
-        // The swept ones keep their place in the trash, and aren't here.
-        // What syncs: every file there, a picture a note shows or any
-        // other it links to in `used`.
-        let mut unshown: Vec<(String, PathBuf)> = self
-            .attachments()
-            .into_iter()
+        let used: HashSet<String> = self.files_in_use().iter().chain(busy).map(|p| low(p)).collect();
+        let unshown: Vec<_> = self.attachments().into_iter()
             .filter(|(rel, _)| crate::files::syncs(rel) && !used.contains(&low(rel)))
             .collect();
-        if !unshown.is_empty() {
-            // A note in the trash this device's history doesn't know (put
-            // there by hand, or before): any text there that names it.
-            let mut texts = String::new();
-            for f in files_under(&self.dir.join(TRASH), 0) {
-                if f.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
-                    match fs::read_to_string(&f) {
-                        Ok(t) => texts.push_str(&decode_src(&t).to_lowercase()),
-                        // Without its contents we cannot prove any file
-                        // is unused, including a note unknown to history.
-                        Err(_) => return Ok(Vec::new()),
-                    }
-                }
-            }
-            unshown.retain(|(rel, _)| !texts.contains(&low(rel.rsplit('/').next().unwrap_or(rel))));
-        }
-        if !unshown.is_empty() {
-            let paths: BTreeSet<String> = unshown.iter().map(|(p, _)| p.clone()).collect();
-            used.extend(self.shown_in_history(&paths).iter().map(|p| low(p)));
-            unshown.retain(|(rel, _)| !used.contains(&low(rel)));
-        }
         let now = millis(now);
         let grace = SWEEP_GRACE.as_millis() as u64;
+        // Only read histories when a file could actually go today.
+        let due = unshown.iter().filter(|(rel, _)| seen.get(rel).is_some_and(|t| now.saturating_sub(*t) >= grace))
+            .map(|(p, _)| p.clone()).collect();
+        let Some(unused) = self.unused_attachments(&due) else { return Ok(Vec::new()) };
         let mut next: Vec<(String, u64)> = Vec::new();
         let mut swept = Vec::new();
         for (rel, path) in unshown {
             let first = seen.get(&rel).copied().unwrap_or(now);
-            if now.saturating_sub(first) >= grace && self.sweep_one(&rel, &path).is_ok() {
+            if due.contains(&rel) && !unused.contains(&rel) { continue; }
+            if unused.contains(&rel) && self.sweep_one(&rel, &path).is_ok() {
                 swept.push(rel);
             } else {
                 next.push((rel, first));
@@ -556,18 +565,18 @@ impl Store {
         Ok(true)
     }
 
-    /// One file swept: to `.trash/` under its path from the notes
-    /// folder (or the first name free there), and dropped in the vault.
+    /// Recovery looks up the original relative path. A numbered
+    /// substitute could silently restore different bytes. Leave both
+    /// files in place on a collision with different contents.
     fn sweep_one(&mut self, rel: &str, path: &Path) -> io::Result<()> {
-        let mut to = self.dir.join(TRASH).join(rel);
-        if let Some(dir) = to.parent() {
-            fs::create_dir_all(dir)?;
-            if to.exists() {
-                let ext = to.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-                to = free_file(dir, &stem_of(&to), &ext);
-            }
+        let to = self.inside(self.dir.join(TRASH).join(rel))?;
+        if let Some(dir) = to.parent() { fs::create_dir_all(dir)?; }
+        if let Err(e) = fs::hard_link(path, &to)
+            && (e.kind() != io::ErrorKind::AlreadyExists || !identical_attachments(path, &to)?)
+        {
+            return Err(e);
         }
-        fs::rename(path, &to)?;
+        fs::remove_file(path)?;
         self.unname(rel);
         Ok(())
     }
@@ -624,6 +633,111 @@ mod tests {
     }
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    #[test]
+    fn attachment_recovery_never_substitutes_an_older_photo_with_the_same_name() {
+        let dir = temp_dir("sweep-name-reused");
+        let mut s = Store::open(dir.clone()).unwrap();
+        let now = SystemTime::now();
+        let idle = BTreeSet::new();
+        let rel = "attachments/DSC0001.jpg";
+        let photo = dir.join(rel);
+        fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        fs::write(&photo, b"January").unwrap();
+        s.sweep_files(&idle, now).unwrap();
+        s.sweep_files(&idle, now + 8 * DAY).unwrap();
+        assert!(!photo.exists());
+        fs::write(&photo, b"JanuarY").unwrap();
+        s.sweep_files(&idle, now + 9 * DAY).unwrap();
+        s.sweep_files(&idle, now + 18 * DAY).unwrap();
+        let i = note(&mut s, "", "Album", "Waiting");
+        edit(&mut s, i, "![](attachments/DSC0001.jpg)");
+        assert_eq!(fs::read(photo).unwrap(), b"JanuarY");
+        assert_eq!(fs::read(dir.join(TRASH).join(rel)).unwrap(), b"January");
+    }
+
+    #[test]
+    fn attachment_recovery_undo_move_keeps_a_later_notes_photo() {
+        let dir = temp_dir("undo-shared");
+        let mut s = Store::open(dir.clone()).unwrap();
+        let original = dir.join("bird.jpg");
+        fs::write(&original, b"bird").unwrap();
+        note(&mut s, "", "Field", "![](bird.jpg)");
+        let moved = s.move_picture(&original).unwrap();
+        let album = note(&mut s, "", "Album", "![](attachments/bird.jpg)");
+        s.trash(album).unwrap();
+        s.unmove_picture(&moved).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"bird");
+        assert_eq!(fs::read(&moved.to).unwrap(), b"bird");
+    }
+
+    #[test]
+    fn attachment_recovery_preserves_escaped_names_needed_by_history() {
+        let dir = temp_dir("history-encoded");
+        let mut s = Store::open(dir.clone()).unwrap();
+        fs::create_dir_all(dir.join(ATTACHMENTS)).unwrap();
+        let photo = dir.join("attachments/Barred owl.jpg");
+        fs::write(&photo, b"owl").unwrap();
+        let md = "![](attachments/Barred%20owl.jpg)";
+        let keeper = note(&mut s, "", "Keeper", md);
+        let before = s.history(keeper)[0].version.clone();
+        edit(&mut s, keeper, "Removed the photo");
+        let other = note(&mut s, "", "Discard", md);
+        s.trash(other).unwrap();
+        let t = s.trashed().into_iter().find(|t| t.title == "Discard").unwrap();
+        s.delete_forever(&t).unwrap();
+        s.restore_version(keeper, &before).unwrap();
+        assert_eq!(fs::read(photo).unwrap(), b"owl");
+    }
+
+    #[test]
+    fn attachment_recovery_pauses_for_an_incomplete_folder_listing() {
+        let dir = temp_dir("sweep-incomplete");
+        let mut s = Store::open(dir.clone()).unwrap();
+        fs::create_dir_all(dir.join(ATTACHMENTS)).unwrap();
+        let photo = dir.join("attachments/heron.jpg");
+        fs::write(&photo, b"heron").unwrap();
+        let now = SystemTime::now();
+        let idle = BTreeSet::new();
+        s.sweep_files(&idle, now).unwrap();
+        s.incomplete.push(dir.join("Albums"));
+        assert!(s.sweep_files(&idle, now + 8 * DAY).unwrap().is_empty());
+        assert_eq!(fs::read(photo).unwrap(), b"heron");
+    }
+
+    #[test]
+    fn attachment_recovery_remembers_paths_from_before_a_folder_move() {
+        let dir = temp_dir("history-moved");
+        let mut s = Store::open(dir.clone()).unwrap();
+        fs::create_dir_all(dir.join(ATTACHMENTS)).unwrap();
+        let photo = dir.join("attachments/owl.jpg");
+        fs::write(&photo, b"owl").unwrap();
+        let i = note(&mut s, "Woods", "Birds", "![](../attachments/owl.jpg)");
+        edit(&mut s, i, "Archived");
+        s.move_note(i, "").unwrap();
+        let now = SystemTime::now();
+        let idle = BTreeSet::new();
+        s.sweep_files(&idle, now).unwrap();
+        assert!(s.sweep_files(&idle, now + 8 * DAY).unwrap().is_empty());
+        assert_eq!(fs::read(photo).unwrap(), b"owl");
+    }
+
+    #[test]
+    fn attachment_recovery_after_undo_move_can_restore_a_saved_version() {
+        let dir = temp_dir("history-undo");
+        let mut s = Store::open(dir.clone()).unwrap();
+        let original = dir.join("bird.jpg");
+        fs::write(&original, b"bird").unwrap();
+        let i = note(&mut s, "", "Field", "![](bird.jpg)");
+        let moved = s.move_picture(&original).unwrap();
+        let version = s.history(i)[0].version.clone();
+        edit(&mut s, i, "Changed separately");
+        s.unmove_picture(&moved).unwrap();
+        fs::write(&original, b"retouched").unwrap();
+        s.restore_version(i, &version).unwrap();
+        assert!(s.notes[i].markdown().contains("attachments/bird.jpg"));
+        assert_eq!(fs::read(&moved.to).unwrap(), b"bird");
+    }
 
     #[test]
     fn whose_a_picture_is() {

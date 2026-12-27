@@ -588,8 +588,11 @@ async fn a_file_goes_by_its_links_over_http() {
     assert_eq!(request(srv.addr, "GET", &put_path, "", b"").await.0, 403, "a put link doesn't fetch");
     assert_eq!(request(srv.addr, "PUT", &put_path, &len(sealed.len()), &sealed).await.0, 204);
     let files: Vec<_> = walk(&data.join("blobs"));
-    assert_eq!(files.len(), 1);
-    let on_disk = std::fs::read(&files[0]).unwrap();
+    assert_eq!(files.len(), 2);
+    let payload = files.iter().find(|f| f.extension().is_none()).unwrap();
+    let on_disk = std::fs::read(payload).unwrap();
+    use sha2::Digest;
+    assert_eq!(std::fs::read_to_string(payload.with_extension("sha256")).unwrap(), hex(&sha2::Sha256::digest(&sealed)));
     assert_eq!(on_disk, sealed);
     assert!(!on_disk.windows(64).any(|w| w == &pic[1000..1064]), "sealed on disk");
     assert!(std::fs::read_dir(data.join("spool")).unwrap().next().is_none(), "nothing left in the spool");

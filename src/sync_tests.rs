@@ -311,6 +311,26 @@ fn an_edit_there_reloads_a_note_with_none_here() {
 }
 
 #[test]
+fn an_incoming_change_keeps_both_unsaved_words_and_a_concurrent_file_edit() {
+    let mut two = Two::new("three-writers");
+    let i = two.make(0, "", "Trip", "Schedule");
+    two.pump();
+    two.type_into(0, "Trip", "Buy tickets");
+    let path = two.sides[0].store.notes[i].path.clone().unwrap();
+    std::fs::write(&path, "# Trip\n\nPack passport\n\nSchedule\n").unwrap();
+    two.type_into(1, "Trip", "Check weather");
+    let j = two.note(1, "Trip").unwrap();
+    two.sides[1].store.save(j, true).unwrap();
+    two.pump();
+    let here = two.file(0, "Trip");
+    for words in ["Buy tickets", "Pack passport", "Check weather"] {
+        assert_eq!(here.matches(words).count(), 1, "{here}");
+    }
+    two.pump();
+    assert_eq!(two.file(1, "Trip"), here);
+}
+
+#[test]
 fn an_edit_there_under_edits_here_keeps_both() {
     let mut two = Two::new("both");
     let a = &mut two.sides[0].store;
@@ -356,6 +376,26 @@ fn an_edit_in_another_app_here_and_one_there_both_stay() {
     // And A gets the other app's line once B's merge goes out.
     two.pump();
     assert_eq!(two.file(0, "List"), here);
+}
+
+#[test]
+fn a_large_remote_removal_backs_up_the_external_edit_too() {
+    let mut two = Two::new("removal-outside");
+    let i = two.make(0, "", "Packing", &"pack the tent ".repeat(20));
+    two.pump();
+    let j = two.note(1, "Packing").unwrap();
+    let path = two.sides[1].store.notes[j].path.clone().unwrap();
+    let outside = format!("{}\nPassport\n", two.file(1, "Packing"));
+    std::fs::write(&path, &outside).unwrap();
+    let a = &mut two.sides[0].store;
+    a.notes[i].doc = Doc::default();
+    a.notes[i].touch();
+    a.save(i, true).unwrap();
+    two.pump();
+    assert!(two.file(1, "Packing").contains("Passport"));
+    let kept = two.sides[1].store.trashed();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read_to_string(&kept[0].path).unwrap(), outside);
 }
 
 /// A change from another device that takes most of a note is applied, and
@@ -477,6 +517,89 @@ fn where_a_note_lives_follows_it_to_the_other_device() {
     two.pump();
     assert!(two.sides[1].dir.join("Home/Shopping.md").exists(), "back where it was: {:?}", two.shape(1));
     assert_eq!(two.shape(0), two.shape(1));
+}
+
+#[test]
+fn retrying_a_failed_remote_write_merges_local_words_only_once() {
+    use carnet_sync::Origin;
+    for state in ["live", "dirty", "deleted"] {
+        let mut two = Two::new(&format!("retry-{state}"));
+        let i = two.make(0, "Work", "Trip", "Schedule");
+        two.pump();
+        let store = &mut two.sides[0].store;
+        let key = store.notes[i].key.unwrap();
+        let path = store.notes[i].path.clone().unwrap();
+        std::fs::write(&path, "# Trip\n\nRail tickets\n\nSchedule\n").unwrap();
+        if state == "dirty" {
+            store.notes[i].doc.push(Block::text("Bring passport"));
+            store.notes[i].touch();
+        }
+        let path = if state == "deleted" { store.trash(i).unwrap().unwrap() } else { path };
+        let replica = store.replica.as_mut().unwrap();
+        replica.set_author(Some(b"local"));
+        replica.absorb_as(key, "# Trip\n\nSchedule\n\nPrint passes\n", Origin::Save).unwrap();
+        let blocked = path.with_extension("md.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(store.remote_changed(key).is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+        store.rescan();
+        let merged = std::fs::read_to_string(&path).unwrap();
+        for words in ["Rail tickets", "Print passes"] {
+            assert_eq!(merged.matches(words).count(), 1, "{state}: {merged}");
+        }
+        if state == "dirty" {
+            assert_eq!(merged.matches("Bring passport").count(), 1, "{merged}");
+        }
+        let replica = store.replica.as_mut().unwrap();
+        assert_eq!(replica.text(key), merged);
+        assert!(replica.history(key).iter().any(|r| r.origin == Some(Origin::OtherApp) && r.device.as_deref() == Some(b"local")));
+    }
+}
+
+#[test]
+fn offline_edits_survive_a_concurrent_move_to_deleted_and_restore() {
+    let mut two = Two::new("offline-trash-edit");
+    let i = two.make(0, "Work", "Trip", "book flights");
+    two.pump();
+    let key = two.sides[0].store.notes[i].key.unwrap();
+    // A file sync lands just before the local move, before a folder scan.
+    let outside = format!("{}\nRail tickets\n", two.file(0, "Trip"));
+    std::fs::write(two.sides[0].dir.join("Work/Trip.md"), outside).unwrap();
+    let deleted = two.sides[0].store.trash(i).unwrap().unwrap();
+    let j = two.note(1, "Trip").unwrap();
+    two.type_into(1, "Trip", "Print passes");
+    two.sides[1].store.save(j, true).unwrap();
+    two.pump();
+    two.pump();
+    let merged = std::fs::read_to_string(&deleted).unwrap();
+    assert!(merged.contains("Rail tickets") && merged.contains("Print passes"), "{merged}");
+    let b = &mut two.sides[1].store;
+    let t = b.trashed().into_iter().find(|t| t.title == "Trip").unwrap();
+    assert_eq!(std::fs::read_to_string(&t.path).unwrap(), merged);
+    b.restore_trashed(&t).unwrap();
+    two.pump();
+    for side in 0..2 {
+        assert_eq!(two.file(side, "Trip"), merged);
+        let i = two.note(side, "Trip").unwrap();
+        assert_eq!(two.sides[side].store.notes[i].key, Some(key));
+    }
+}
+
+#[test]
+fn clearing_a_note_while_the_other_device_moves_it_to_deleted_keeps_a_backup() {
+    let mut two = Two::new("offline-trash-empty");
+    let i = two.make(0, "Work", "Trip", "book flights");
+    two.pump();
+    let before = two.file(0, "Trip");
+    let deleted = two.sides[0].store.trash(i).unwrap().unwrap();
+    std::fs::write(two.sides[1].dir.join("Work/Trip.md"), "").unwrap();
+    two.sides[1].store.rescan();
+    two.pump();
+    let a = &two.sides[0];
+    assert_eq!(std::fs::read_to_string(&deleted).unwrap(), "");
+    let backup = a.store.trashed().into_iter().find(|t| t.path != deleted).unwrap();
+    assert_eq!(std::fs::read_to_string(&backup.path).unwrap(), before);
+    assert_eq!(backup.folder, "Work");
 }
 
 /// A pinned note trashed comes back pinned: put back here, or on the
@@ -1697,4 +1820,211 @@ fn a_synced_note_is_dated_when_it_was_edited_not_when_it_came() {
     let b = &two.sides[1].store;
     let now_when = secs(b.notes[two.note(1, "Older").unwrap()].modified);
     assert!(now_when.abs_diff(edited) <= 1 && now_when > older, "{now_when} vs {edited}");
+}
+
+#[test]
+fn attachment_recovery_remote_drop_never_deletes_a_local_replacement() {
+    let mut two = Two::new("remote-drop-replacement");
+    let src = two.sides[0].store.save_attachment("", "png", b"January").unwrap();
+    for _ in 0..4 { two.pump(); }
+    let other = two.sides[1].dir.join(&src);
+    assert_eq!(std::fs::read(&other).unwrap(), b"January");
+    std::fs::write(&other, b"February").unwrap();
+    let b = &mut two.sides[1];
+    assert!(b.store.unname(&src));
+    b.files.tick(&mut b.store, &mut b.session);
+    assert_eq!(std::fs::read(other).unwrap(), b"February");
+}
+
+#[test]
+fn attachment_recovery_remote_drop_respects_local_history() {
+    let mut two = Two::new("remote-drop-history");
+    let src = two.sides[0].store.save_attachment("", "png", b"January").unwrap();
+    for _ in 0..4 { two.pump(); }
+    let b = &mut two.sides[1];
+    let path = b.dir.join("Record.md");
+    std::fs::write(&path, format!("# Record\n\n![]({src})\n")).unwrap();
+    b.store.rescan();
+    let i = b.store.notes.iter().position(|n| n.title == "Record").unwrap();
+    b.store.notes[i].doc = Doc::new(vec![Block::text("archived")]);
+    b.store.notes[i].touch();
+    b.store.save(i, false).unwrap();
+    assert!(b.store.unname(&src));
+    b.files.tick(&mut b.store, &mut b.session);
+    assert_eq!(std::fs::read(b.dir.join(src)).unwrap(), b"January");
+}
+
+fn shared_attachment(name: &str) -> (Two, String, String) {
+    let mut two = Two::new(name);
+    let path = two.sides[0].store.save_attachment("", "jpg", b"January").unwrap();
+    two.pump();
+    let id = crate::files::hex(&two.sides[0].session.blob_id(b"January"));
+    assert_eq!(std::fs::read(two.sides[1].dir.join(&path)).unwrap(), b"January");
+    (two, path, id)
+}
+
+#[test]
+fn attachment_integrity_a_damaged_cache_cannot_change_the_vault() {
+    let (mut two, path, id) = shared_attachment("cache-bitrot");
+    let a = &mut two.sides[0];
+    let dir = a.store.replica_dir().unwrap();
+    let cache = dir.join("pictures.txt");
+    let fabricated = crate::files::hex(&a.session.blob_id(b"January!"));
+    let text = std::fs::read_to_string(&cache).unwrap().replace(&id, &fabricated);
+    std::fs::write(cache, text).unwrap();
+    a.files = crate::files::FileSync::open(Some(&dir));
+    a.files.tick(&mut a.store, &mut a.session);
+    assert_eq!(a.store.replica.as_ref().unwrap().vault().files()[&path], id);
+    assert!(a.store.take_forgotten().files.is_empty());
+    assert_eq!(a.files.held_why(), None);
+}
+
+#[test]
+fn attachment_integrity_truncated_local_file_never_retires_the_server_copy() {
+    let (mut two, path, id) = shared_attachment("empty-camera");
+    let file = two.sides[0].dir.join(&path);
+    std::fs::write(&file, b"").unwrap();
+    two.pump();
+    assert_eq!(two.puts, 1, "only the original was uploaded");
+    assert!(two.sides[0].files.held_why().is_some());
+    assert!(two.sides[0].files.busy_paths().contains(&path));
+    assert!(!two.worker.blobs.is_marked(ACCOUNT, &unhex(&id)));
+    assert_eq!(two.sides[1].store.replica.as_ref().unwrap().vault().files()[&path], id);
+    std::fs::remove_file(&file).unwrap();
+    two.pump();
+    assert_eq!(std::fs::read(file).unwrap(), b"January");
+    assert_eq!(two.sides[0].files.held_why(), None);
+}
+
+#[test]
+fn attachment_integrity_checks_reopened_files_even_with_identical_metadata() {
+    let (mut two, path, id) = shared_attachment("same-camera");
+    let a = &mut two.sides[0];
+    let file = a.dir.join(&path);
+    let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, b"JanuarZ").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
+    a.files = crate::files::FileSync::open(a.store.replica_dir().as_deref());
+    two.pump();
+    assert_eq!(two.puts, 1);
+    assert!(two.sides[0].files.held_why().is_some());
+    assert_eq!(std::fs::read(file).unwrap(), b"JanuarZ", "preserve local bytes too");
+    assert_eq!(two.sides[0].store.replica.as_ref().unwrap().vault().files()[&path], id);
+}
+
+#[test]
+fn attachment_integrity_a_failed_fetch_is_visible_until_the_file_returns() {
+    let (mut two, path, id) = shared_attachment("missing-server-camera");
+    two.worker.blobs = Default::default();
+    let file = two.sides[1].dir.join(&path);
+    std::fs::remove_file(&file).unwrap();
+    two.pump();
+    assert!(!file.exists());
+    let b = &two.sides[1];
+    assert!(b.files.held_why().is_some());
+    assert_eq!(b.files.waiting(), 1);
+    assert_eq!(b.store.replica.as_ref().unwrap().vault().files()[&path], id);
+    std::fs::write(file, b"January").unwrap();
+    two.pump();
+    assert_eq!(two.sides[1].files.waiting(), 0);
+    assert!(two.sides[1].files.held_why().is_none());
+    assert!(two.worker.blobs.get(ACCOUNT, &unhex(&id)).is_some(), "restore the missing server copy too");
+}
+
+#[test]
+fn attachment_integrity_an_edit_does_not_authorize_later_truncation() {
+    let (mut two, path, id) = shared_attachment("camera-edit-in-flight");
+    let a = &mut two.sides[0];
+    let file = a.dir.join(&path);
+    let edited = std::fs::metadata(&file).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+    std::fs::write(&file, b"February").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(edited).unwrap();
+    a.files.tick(&mut a.store, &mut a.session);
+    assert!(a.files.held_why().is_none());
+    // Before the upload is acknowledged, the edited file loses its tail.
+    std::fs::write(&file, b"Feb").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(edited).unwrap();
+    two.pump();
+    assert_eq!(two.sides[1].store.replica.as_ref().unwrap().vault().files()[&path], id);
+    assert!(two.sides[0].files.held_why().is_some());
+    assert_eq!(std::fs::read(file).unwrap(), b"Feb");
+}
+
+#[test]
+fn attachment_integrity_cached_old_bytes_never_roll_back_a_remote_update() {
+    let (mut two, path, id) = shared_attachment("camera-changed-elsewhere");
+    let a = &mut two.sides[0];
+    let file = a.dir.join(&path);
+    let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, b"February").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp + std::time::Duration::from_secs(1)).unwrap();
+    let new = crate::files::hex(&a.session.blob_id(b"February"));
+    two.pump();
+    assert_ne!(id, new);
+    for s in &two.sides {
+        assert_eq!(s.store.replica.as_ref().unwrap().vault().files()[&path], new);
+    }
+    assert!(!two.worker.blobs.is_marked(ACCOUNT, &unhex(&new)));
+}
+
+#[cfg(unix)]
+#[test]
+fn attachment_integrity_observes_unchanged_mtime_while_running() {
+    let (mut two, path, id) = shared_attachment("changed-live");
+    let file = two.sides[1].dir.join(&path);
+    let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, b"JanuarZ").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
+    two.pump();
+    assert!(two.sides[1].files.held_why().is_some());
+    assert_eq!(two.sides[1].store.replica.as_ref().unwrap().vault().files()[&path], id);
+}
+
+#[test]
+fn attachment_integrity_a_directory_blocking_a_photo_reports_its_location() {
+    let (mut two, path, _) = shared_attachment("blocked-camera");
+    let b = &mut two.sides[1];
+    let file = b.dir.join(&path);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    b.files.tick(&mut b.store, &mut b.session);
+    assert!(b.files.held_why().is_some_and(|s| s.contains(&path)));
+    assert!(!b.files.coming(&path), "downloads cannot fix a blocked path");
+    std::fs::remove_dir(file).unwrap();
+    two.pump();
+    assert_eq!(std::fs::read(two.sides[1].dir.join(&path)).unwrap(), b"January");
+}
+
+#[test]
+fn attachment_integrity_an_old_download_cannot_revive_over_a_new_vault_entry() {
+    let (mut two, path, id) = shared_attachment("stale-revival");
+    let b = &mut two.sides[1];
+    std::fs::remove_file(b.dir.join(&path)).unwrap();
+    assert!(b.store.unname(&path));
+    b.files.want_back(&b.store, &mut b.session, &[path.clone()].into());
+    let fresh = crate::files::hex(&b.session.blob_id(b"Holiday"));
+    b.store.set_file(&path, &fresh);
+    b.files.event(&Event::BlobGot(unhex(&id), b"January".to_vec()), &mut b.store, &mut b.session, &mut OsRandom).unwrap();
+    assert_eq!(b.store.replica.as_ref().unwrap().vault().files()[&path], fresh);
+    assert!(!b.dir.join(&path).exists());
+}
+
+#[test]
+fn attachment_integrity_bad_server_bytes_do_not_replace_a_recovered_copy() {
+    let (mut two, path, id) = shared_attachment("broken-camera");
+    let id = unhex(&id);
+    let mut damaged = two.worker.blobs.get(ACCOUNT, &id).unwrap().clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    two.worker.blobs = Default::default();
+    two.worker.blobs.put(ACCOUNT, &id, &damaged);
+    let file = two.sides[1].dir.join(&path);
+    std::fs::remove_file(&file).unwrap();
+    two.pump();
+    assert!(!file.exists());
+    std::fs::write(&file, b"January").unwrap();
+    two.pump();
+    assert_eq!(std::fs::read(file).unwrap(), b"January");
+    assert!(two.sides[1].files.held_why().is_some_and(|why| why.contains(&path)));
+    assert_eq!(two.sides[1].files.waiting(), 1, "a matching size alone does not verify a repair");
 }

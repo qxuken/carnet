@@ -11,7 +11,7 @@ use carnet_sync::pair::{Joiner, Joining, PairCode};
 use carnet_sync::session::{Docs, Event, Identity, Session};
 use carnet_sync::vault::{self, Place};
 use carnet_sync::{Key, NoteDoc, Origin};
-use carnet_web::notes::{Me, Newer, Notes, STATE, Said};
+use carnet_web::notes::{Me, Notes, STATE, Said, StateError};
 
 const ORIGIN: &str = "https://web.example";
 const ACCOUNT: &[u8] = b"acct-web";
@@ -549,7 +549,7 @@ fn search_finds_a_desktop_notes_title_its_file_name() {
 /// What a browser kept opens in the builds after it: the bytes every
 /// build wrote before state had layouts (`CRS1`, then the cursor and each
 /// room and doc, each after its length) still read. A newer build's are
-/// refused, not started again over; bytes that don't read start again.
+/// refused, as are damaged records that could hide offline edits.
 #[test]
 fn kept_state_opens_in_later_builds_and_not_in_earlier_ones() {
     let mut rng = Seeded(6);
@@ -569,14 +569,48 @@ fn kept_state_opens_in_later_builds_and_not_in_earlier_ones() {
 
     let mut newer = saved.clone();
     newer[3] += 1;
-    assert_eq!(Notes::open(ORIGIN, me.clone(), "Phone", &newer, 99).err(), Some(Newer(STATE + 1)));
+    assert_eq!(Notes::open(ORIGIN, me.clone(), "Phone", &newer, 99).err(), Some(StateError::Newer(STATE + 1)));
     assert!(carnet_web::state_refusal(&newer).contains("newer Carnet"));
 
-    for junk in [&b""[..], b"not state", b"CRS"] {
-        let web = Notes::open(ORIGIN, me.clone(), "Phone", junk, 99).unwrap();
-        assert_eq!((web.session.cursor(), web.rooms.docs.len()), (0, 0), "started again");
-        assert_eq!(carnet_web::state_refusal(junk), "");
+    let empty = Notes::open(ORIGIN, me.clone(), "Phone", &[], 99).unwrap();
+    assert!(empty.rooms.docs.is_empty());
+    for damaged in [b"not state".as_slice(), b"CRS", b"CRS1", &saved[..saved.len() - 1]] {
+        assert_eq!(Notes::open(ORIGIN, me.clone(), "Phone", damaged, 99).err(), Some(StateError::Damaged));
     }
+}
+
+/// A save while the editor is still blank, then a reload before its
+/// first words are kept with the vault. The page replays those words
+/// against the original key and version.
+#[test]
+fn a_new_note_keeps_its_folder_across_a_save_before_its_first_words() {
+    let mut rng = Seeded(58);
+    let (_, _, mut web) = two(&mut rng);
+    let key = web.create("Plans/Next week");
+    assert_eq!(web.draft_folder(&key).as_deref(), Some("Plans/Next week"));
+    let (_, base) = web.source(&key).unwrap();
+    let blank = web.create("");
+    let heading = web.create("Home");
+    let (_, at) = web.source(&heading).unwrap();
+    let (_, at) = web.edit(&heading, &at, "# ", &mut rng).unwrap();
+    web.keep_some(10);
+    let mut again = Notes::open(ORIGIN, web.me.clone(), "Phone", &web.save(), 100).unwrap();
+    assert!(again.notes().iter().all(|n| n.key != key && n.key != blank));
+    assert_eq!(again.draft_folder(&key).as_deref(), Some("Plans/Next week"));
+    assert_eq!(again.draft_folder(&blank).as_deref(), Some(""));
+    again.edit(&key, &base, "# Walk\n", &mut rng).unwrap();
+    assert_eq!(again.draft_folder(&key), None);
+    assert_eq!(again.listed(&key).unwrap().folder, "Plans/Next week");
+    assert!(again.discard(&blank), "left blank, still discardable");
+    assert_eq!(again.draft_folder(&blank), None);
+    again.edit(&heading, &at, "# Bread\n", &mut rng).unwrap();
+    assert_eq!(again.listed(&heading).unwrap().folder, "Home");
+
+    let mut kept = Notes::open(ORIGIN, web.me.clone(), "Phone", &again.save(), 101).unwrap();
+    assert!(kept.source(&blank).is_none());
+    assert!(!kept.discard(&key), "written notes are no longer drafts");
+    assert_eq!(kept.source(&key).unwrap().0, "# Walk\n");
+    assert_eq!(kept.listed(&key).unwrap().folder, "Plans/Next week");
 }
 
 #[test]
@@ -687,6 +721,59 @@ fn a_file_put_in_here_goes_to_the_server_then_the_vault() {
     pump(&mut hub, &mut desk, &mut offline, &mut rng);
     assert!(desk.docs[vault::ROOM].files().contains_key(&path));
     assert!(offline.said.iter().any(|s| matches!(s, Said::Uploaded(_))), "{:?}", offline.said);
+}
+
+/// HTTP may still be sending a file when the socket comes back.
+#[test]
+fn reconnecting_does_not_start_a_second_put() {
+    let mut rng = Seeded(56);
+    let (mut hub, mut desk, mut web) = two(&mut rng);
+    let path = web.picture_free("slow", "png");
+    let id = web.upload(&path, vec![1; 50_000]).unwrap();
+    // Deliver the offer and its link, leaving the HTTP response pending.
+    for b in web.session.take_out() {
+        for o in WORKER.with(|w| w.borrow_mut().done(hub.receive(2, &b, &mut rng))) {
+            if let Out::Send(2, bytes) = o {
+                web.receive(&bytes, &mut rng);
+            }
+        }
+    }
+    let mut transfers = web.take_transfers();
+    assert_eq!(transfers.len(), 1);
+    let pending = transfers.pop().unwrap();
+    web.session.disconnected();
+    let _ = hub.disconnect(2);
+    web.session.connected();
+    for o in hub.connect(2, &mut rng) {
+        if let Out::Send(2, bytes) = o {
+            web.receive(&bytes, &mut rng);
+        }
+    }
+    let before = WEB_PUTS.get();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert_eq!(WEB_PUTS.get() - before, 0, "the first put is still going");
+    assert_eq!(web.files_waiting(), 1);
+
+    // The first put failed after all: a retry now must go through.
+    web.transferred(pending.id(), true, Err("HTTP 503".into()), &mut rng);
+    web.retry_files();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert_eq!(WEB_PUTS.get() - before, 1);
+    assert_eq!(desk.docs[vault::ROOM].files().get(&path), Some(&id));
+}
+
+#[test]
+fn a_link_arriving_after_a_retry_does_not_start_a_second_put() {
+    let mut rng = Seeded(57);
+    let (mut hub, mut desk, mut web) = two(&mut rng);
+    let path = web.picture_free("late", "png");
+    let id = web.upload(&path, vec![2; 50_000]).unwrap();
+    // A retry timer for another file fires before this offer is answered.
+    web.retry_files();
+    let before = WEB_PUTS.get();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert_eq!(WEB_PUTS.get() - before, 1);
+    assert_eq!(desk.docs[vault::ROOM].files().get(&path), Some(&id));
 }
 
 /// The same picture put in twice, under two names (pasted twice): sent
@@ -1685,4 +1772,126 @@ fn the_web_picker_distinguishes_concurrent_duplicate_file_names() {
     assert_eq!(web.linked_note("", "Work/Plan%203.md"), Some(keys[1].to_string()));
     assert_eq!(web.linked_note("", "Work/Plan%202.md"), Some(reserved.to_string()));
     assert_eq!(web.link_notes("Plan Work").iter().find(|n| n.id == keys[1].to_string()).unwrap().path, "Work/Plan 3.md");
+}
+
+#[test]
+fn a_drop_chooses_names_once_and_syncs_each_offline_note() {
+    let mut rng = Seeded(56);
+    let (mut hub, mut desk, mut web) = two(&mut rng);
+    web.import_note("Work", "Plan.md", "Original", &[], &mut rng).unwrap();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    web.session.disconnected();
+    let reads = web.vault_reads();
+    let files = [("Plan.md", "Monday"), ("PLAN.md", ""), ("PLAN.md", "Tuesday"), ("Travel.md", "Wednesday")];
+    let keys = web.import_notes("Work", files, &[], &mut rng);
+    assert!(web.vault_reads() <= reads + 1, "one folder lookup per drop");
+    assert_eq!(keys.len(), files.len());
+    assert!(keys[1].is_err());
+    web.session.connected();
+    for o in hub.connect(2, &mut rng) {
+        if let Out::Send(_, b) = o { web.receive(&b, &mut rng); }
+    }
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    for (i, name) in [(0, "Plan 2"), (2, "PLAN 3"), (3, "Travel")] {
+        let key = keys[i].as_ref().unwrap();
+        let place = desk.docs[vault::ROOM].place(Key::parse(key).unwrap()).unwrap();
+        assert_eq!((place.folder.as_str(), place.name.as_str()), ("Work", name));
+        assert_eq!(desk.docs[key].text(), files[i].1);
+    }
+    assert!(web.unsent(&[]).is_empty());
+}
+
+#[test]
+fn two_offline_tabs_keep_both_edits_and_new_notes_after_reopening() {
+    let mut rng = Seeded(347);
+    let (_, _, mut a) = two(&mut rng);
+    let key = a.create("");
+    a.edit(&key, &a.source(&key).unwrap().1, "# Trip\n\nCentral", &mut rng).unwrap();
+    let mut b = Notes::open(ORIGIN, a.me.clone(), "Browser", &a.save(), 389).unwrap();
+    let base = a.source(&key).unwrap().1;
+    let (typed, version) = a.edit(&key, &base, "# Trip\n\nCentral station", &mut rng).unwrap();
+    b.edit(&key, &base, "# Trip\n\nTo Central", &mut rng).unwrap();
+    let extra = a.create("Here");
+    a.edit(&extra, &a.source(&extra).unwrap().1, "# Tickets", &mut rng).unwrap();
+    let before = b.save();
+    let saved = a.save();
+    assert!(!b.merge_saved(&saved[..saved.len() - 1], &mut rng));
+    assert_eq!(b.save(), before);
+    assert!(b.merge_saved(&saved, &mut rng));
+    assert!(b.take_changed().contains(&key));
+    assert!(b.merge_saved(&saved, &mut rng));
+    assert!(b.take_changed().is_empty());
+    let reopened = Notes::open(ORIGIN, b.me.clone(), "Browser", &b.save(), 390).unwrap();
+    assert_eq!(reopened.source(&key).unwrap().0, "# Trip\n\nTo Central station");
+    assert!(reopened.has_edit(&key, &version, &typed));
+    assert_eq!(reopened.source(&extra).unwrap().0, "# Tickets");
+    assert!(reopened.draft_folder(&extra).is_none());
+}
+
+#[test]
+fn deleting_a_note_preserves_a_pdf_linked_only_in_an_encoded_history_entry() {
+    let mut rng = Seeded(156);
+    let (mut hub, mut desk, mut web) = two(&mut rng);
+    let path = "attachments/annual report.pdf";
+    let bytes = vec![42; 4096];
+    let id = web.upload(path, bytes.clone()).unwrap();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    let gone = web.create("");
+    let diary = web.create("");
+    for key in [&gone, &diary] {
+        web.edit(key, &web.source(key).unwrap().1, "# Files\n\n[Budget](attachments/annual%20report.pdf)", &mut rng).unwrap();
+    }
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    let old = web.source(&diary).unwrap().1;
+    desk.docs[&diary].record("# Files\n\nRetired", Origin::Save);
+    desk.session.saved(&diary, &mut DeskDocs(&mut desk.docs), &mut rng);
+    web.set_trashed(&gone, true, &mut rng);
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert!(web.delete_forever(&gone, &mut rng));
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert_eq!(web.file_id(path), Some(id.clone()));
+    assert!(web.restore(&diary, &old, &mut rng));
+    assert_eq!(web.get_picture(path), Some(id));
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert!(web.files.iter().any(|(_, file)| *file == bytes));
+}
+
+#[test]
+fn deletion_keeps_an_attachment_from_before_a_folder_move() {
+    let mut rng = Seeded(157);
+    let (mut hub, mut desk, mut web) = two(&mut rng);
+    let path = "attachments/receipt.pdf";
+    let id = web.upload(path, vec![13; 4096]).unwrap();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    let gone = web.create("");
+    let diary = web.create("Travel");
+    web.edit(&gone, &web.source(&gone).unwrap().1, "# Files\n\n[Receipt](attachments/receipt.pdf)", &mut rng).unwrap();
+    web.edit(&diary, &web.source(&diary).unwrap().1, "# Trip\n\n[Receipt](../attachments/receipt.pdf)", &mut rng).unwrap();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    desk.docs[&diary].record("# Trip\n\nFinished", Origin::Save);
+    desk.session.saved(&diary, &mut DeskDocs(&mut desk.docs), &mut rng);
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert!(web.move_note(&diary, "", &mut rng));
+    assert!(web.set_trashed(&gone, true, &mut rng));
+    assert!(web.delete_forever(&gone, &mut rng));
+    assert_eq!(web.file_id(path), Some(id));
+}
+
+#[test]
+fn web_permanent_deletion_leaves_a_replacement_at_the_same_path() {
+    let mut rng = Seeded(158);
+    let (mut hub, mut desk, mut web) = two(&mut rng);
+    let path = "attachments/receipt.pdf";
+    web.upload(path, vec![1; 4096]).unwrap();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    let key = web.create("");
+    web.edit(&key, &web.source(&key).unwrap().1, "# Travel\n\n[Receipt](attachments/receipt.pdf)", &mut rng).unwrap();
+    assert!(web.set_trashed(&key, true, &mut rng));
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    let new = web.upload(path, vec![2; 4096]).unwrap();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert_eq!(web.file_id(path).as_ref(), Some(&new));
+    assert!(web.delete_forever(&key, &mut rng));
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert_eq!(web.file_id(path), Some(new));
 }

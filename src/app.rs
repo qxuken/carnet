@@ -81,6 +81,10 @@ const NOTICE_HELD_MOST: Duration = Duration::from_secs(120);
 const POINTER_NUDGE: f32 = 6.0;
 /// How soon a save that failed is tried again.
 const RETRY_AFTER: Duration = Duration::from_millis(350);
+struct FailedSave {
+    retry_at: Instant,
+    warning: String,
+}
 /// How often the inspector's "Checked …" is drawn again while it shows.
 const INSPECTED_EVERY: Duration = Duration::from_secs(20);
 /// The sweep of pictures no note shows (store_owned.rs): a little after
@@ -592,11 +596,15 @@ pub struct Peek {
     pub path: std::path::PathBuf,
     pub title: String,
     pub doc: Doc,
+    /// The file as opened, so Copy never reads a different note.
+    markdown: String,
     /// The folder it came from: what its pictures' paths are from.
     pub folder: String,
     /// "Deleted 3 days ago, from Work".
     pub what: String,
     pub is_folder: bool,
+    deleted_at: SystemTime,
+    folder_contents: Option<store::DeletedFolder>,
     /// Delete forever pressed: the line asks to be sure.
     pub armed: bool,
 }
@@ -745,6 +753,9 @@ pub struct Carnet {
     last_sort: Option<(u64, bool)>,
 
     last_edit: Instant,
+    /// Shared across windows. A note can outlive the editor that last
+    /// tried to save it, especially when the disk fills up.
+    failed_saves: HashMap<u64, FailedSave>,
     pub error: Option<String>,
     block_words: Vec<(std::rc::Weak<Block>, usize)>,
     words: (u64, u64, usize),
@@ -1423,6 +1434,7 @@ impl Carnet {
             paste_pending: None,
             last_sort: None,
             last_edit: Instant::now(),
+            failed_saves: HashMap::new(),
             error: None,
             block_words: Vec::new(),
             words: (u64::MAX, 0, 0),
@@ -1606,6 +1618,12 @@ impl Carnet {
     /// shown or linked to for a week go to the trash, and other devices let go of
     /// theirs. Quietly: nothing shown went.
     fn sweep_files(&mut self) {
+        // Until edits reach disk, the last saved version may still need
+        // a picture that no open document shows.
+        if self.store.notes.iter().any(|n| n.dirty) {
+            self.next_sweep = Instant::now() + SWEEP_LATER;
+            return;
+        }
         let Some(busy) = self.sync.sweep_may_run() else {
             self.next_sweep = Instant::now() + SWEEP_LATER;
             return;
@@ -2032,45 +2050,64 @@ impl Carnet {
     }
 
     fn save_current(&mut self) {
-        let i = self.current;
+        self.save_note(self.current, !self.title_focused);
+    }
+
+    fn save_note(&mut self, i: usize, rename: bool) {
         let note = &mut self.store.notes[i];
+        let id = note.id;
+        self.failed_saves.remove(&id);
         if note.is_blank() && note.path.is_none() {
             // Nothing to keep yet; it is not "saving" either.
             note.dirty = false;
             return;
         }
         // Not renamed while the title is being typed.
-        let rename = !self.title_focused;
-        let links = self.link_state();
-        self.marks.push("note saved");
+        let rename = rename && note.needs_rename();
+        let links = rename.then(|| self.link_state());
         let saved = self.store.save(i, rename);
-        self.links_moved(links);
+        if saved.is_ok() {
+            self.marks.push("note saved");
+        }
+        if let Some(links) = links { self.links_moved(links); }
+        if i == self.current {
+            self.error = None;
+        }
         match saved {
-            Ok(Saved::Merged) => {
-                self.error = None;
-                self.notify("Changed in another app too: merged", None);
-                // The page is the merged note now: its undo history
-                // describes one that is gone.
-                let id = self.store.notes[self.current].id;
+            Ok(result @ (Saved::Merged | Saved::Conflict(_))) => {
+                let text = if let Saved::Conflict(copy) = result {
+                    let name = self.store.notes[copy].display_title();
+                    format!("Changed in another app too: yours is kept as \u{201c}{name}\u{201d}")
+                } else {
+                    "Changed in another app too: merged".into()
+                };
+                // The old history describes a page that is gone.
                 self.histories.remove(&id);
-                self.caret = page::fix(self.doc(), self.caret);
+                if i == self.current {
+                    self.notify(text, None);
+                    self.caret = page::fix(self.doc(), self.caret);
+                } else {
+                    self.notify_wide(text);
+                }
                 self.reorder();
             }
-            Ok(Saved::Conflict(copy)) => {
-                self.error = None;
-                let name = self.store.notes[copy].display_title().to_string();
-                self.notify(
-                    format!("Changed in another app too: yours is kept as \u{201c}{name}\u{201d}"),
-                    None,
-                );
-                let id = self.store.notes[self.current].id;
-                self.histories.remove(&id);
-                self.caret = page::fix(self.doc(), self.caret);
-                self.reorder();
+            Ok(_) => {}
+            Err(e) if self.store.notes[i].dirty => {
+                let name = self.store.notes[i].display_title();
+                let warning = format!("Couldn't save “{name}” ({}). Retrying…", store::plain_error(&e));
+                self.failed_saves.insert(id, FailedSave { retry_at: Instant::now() + RETRY_AFTER, warning });
             }
-            Ok(_) => self.error = None,
             Err(e) => self.error = Some(format!("Couldn't save: {e}")),
         }
+    }
+
+    /// Open editors handle their own autosave after typing pauses. Retry
+    /// the others by id, as notes may move or disappear between attempts.
+    fn background_save(&self) -> Option<(u64, Instant)> {
+        self.failed_saves.iter()
+            .filter(|&(&id, _)| id != self.store.notes[self.current].id && !self.windows.iter().any(|w| w.note == id))
+            .map(|(&id, save)| (id, save.retry_at))
+            .min_by_key(|&(_, at)| at)
     }
 
     /// The notes folder watched, and caught up with when another app
@@ -2373,6 +2410,11 @@ impl Carnet {
                 }
                 self.undo_edit();
                 self.save_current();
+                // On a failed save the file on disk still names the copy.
+                // Leave it for the usual sweep after a successful retry.
+                if self.store.notes[self.current].dirty {
+                    return;
+                }
                 // No undo or redo brings back a path to the copy, gone.
                 self.picture_moved(&copy, &[(note, srcs)], |_, _| None);
                 match self.store.take_back_copy(&copy) {
@@ -2501,7 +2543,7 @@ impl Carnet {
         let Some(t) = self.trash.get(i).cloned() else { return };
         let from = if t.folder.is_empty() { "All notes".to_string() } else { folder_name(&t.folder).to_string() };
         let ago = ago(std::time::SystemTime::now(), t.when);
-        let (title, doc) = if t.is_folder {
+        let (title, doc, markdown) = if t.is_folder {
             if crate::disk::needs_download(&t.path) {
                 self.open_unavailable(t.path);
                 return;
@@ -2512,10 +2554,12 @@ impl Carnet {
             if blocks.is_empty() {
                 blocks.push(Block::text("No notes in it"));
             }
-            (t.title.clone(), Doc::new(blocks))
+            let doc = Doc::new(blocks);
+            let md = carnet_core::doc::to_markdown(Some(&t.title), &doc);
+            (t.title.clone(), doc, md)
         } else {
-            match Note::load_file(&t.path) {
-                Ok(n) => (n.title.clone(), n.doc),
+            match Note::load_text(&t.path) {
+                Ok((n, md)) => (n.title, n.doc, md),
                 Err(e) => {
                     self.error = Some(format!("Couldn't read it: {}", store::plain_error(&e)));
                     self.open_unavailable(t.path.clone());
@@ -2529,9 +2573,12 @@ impl Carnet {
             path: t.path.clone(),
             title,
             doc,
+            markdown,
             folder: t.folder.clone(),
             what: format!("Deleted {ago}, from {from}"),
             is_folder: t.is_folder,
+            deleted_at: t.when,
+            folder_contents: t.folder_contents(),
             armed: false,
         });
         self.caret = Caret::at(page::first(self.doc()));
@@ -2555,7 +2602,21 @@ impl Carnet {
     /// history, here and on every device; the pictures only it showed too.
     fn delete_forever(&mut self) {
         let Some(t) = self.peek_index().and_then(|i| self.trash.get(i).cloned()) else { return };
+        // The path may have been reused or edited while the preview
+        // was open. Confirm only what was actually shown.
+        let unchanged = self.peek.as_ref().is_some_and(|p| {
+            p.deleted_at == t.when && p.is_folder == t.is_folder && if t.is_folder {
+                p.folder_contents.is_some() && p.folder_contents == t.folder_contents()
+            } else {
+                std::fs::read_to_string(&t.path).is_ok_and(|text| text == p.markdown)
+            }
+        });
         self.close_peek();
+        if !unchanged {
+            self.refresh_trash();
+            self.error = Some("This item changed or couldn’t be read. Review it again before deleting it forever.".into());
+            return;
+        }
         match self.store.delete_forever(&t) {
             Ok(()) => self.notify(format!("Deleted \u{201c}{}\u{201d} forever", t.title), None),
             Err(e) => self.error = Some(format!("Couldn't delete it: {e}")),
@@ -2600,13 +2661,13 @@ impl Carnet {
         let id = copy.id;
         self.store.notes.push(copy);
         let i = self.store.notes.len() - 1;
-        if let Err(e) = self.store.save(i, true) {
-            self.error = Some(format!("Couldn't save the copy: {e}"));
-        }
+        self.save_note(i, true);
         self.reorder();
         let i = self.store.notes.iter().position(|n| n.id == id).unwrap_or(i);
         self.open(i);
-        self.notify(format!("Restored as \u{201c}{title}\u{201d}"), None);
+        if !self.store.notes[i].dirty {
+            self.notify(format!("Restored as \u{201c}{title}\u{201d}"), None);
+        }
     }
 
     /// Sync's turn: what came in taken, notes changed on another device
@@ -3849,8 +3910,8 @@ impl Carnet {
                 self.editing = true;
                 self.say = Some(if self.zen { "Zen mode" } else { "Zen mode off" }.into());
             }
-            // Not the note behind a deleted one on the page.
-            Msg::PinNote | Msg::DeleteNote if self.peek.is_some() => {}
+            // Never act on the live note behind a read-only preview.
+            Msg::PinNote | Msg::DeleteNote if self.reading() => {}
             Msg::PinNote => self.pin(self.current),
             Msg::DeleteNote => self.delete_note_at(self.current),
             Msg::Toggle { id } => {
@@ -4277,8 +4338,16 @@ impl Carnet {
             Msg::CopyText { what } => match what {
                 0 => self.clip_out = Some((self.store.dir.display().to_string(), None)),
                 _ => {
-                    let md = self.store.notes[self.current].markdown();
-                    let folder = self.store.notes[self.current].folder.clone();
+                    let md = if let Some(p) = &self.peek {
+                        p.markdown.clone()
+                    } else if let Some(v) = &self.versions {
+                        // The page may include comparison marks.
+                        let Some(text) = self.version_text(v.shown) else { return };
+                        text
+                    } else {
+                        self.store.notes[self.current].markdown()
+                    };
+                    let folder = self.page_folder();
                     self.copy_markdown(md, &folder);
                     self.say = Some("Copied".into());
                 }
@@ -4620,10 +4689,15 @@ impl Carnet {
             KeyCode::Char('n') if shift => self.on_plain(Msg::NewFolder),
             // The open note in a window of its own; not a deleted one read.
             KeyCode::Char('o') if shift && !alt && self.peek.is_none() => self.open_in_window(self.store.notes[self.current].id),
-            KeyCode::Char('p') if shift => self.pin(self.current),
+            KeyCode::Char('p') if shift => self.on_plain(Msg::PinNote),
             // What is chosen in the library, or the open note.
-            KeyCode::Backspace | KeyCode::Delete if shift && self.picked.len() > 1 => self.trash_picked(),
-            KeyCode::Backspace | KeyCode::Delete if shift => self.delete_note_at(self.current),
+            KeyCode::Backspace | KeyCode::Delete if shift && !alt && !self.reading() => {
+                if self.note_window.is_none() && self.picked.len() > 1 {
+                    self.trash_picked();
+                } else {
+                    self.on_plain(Msg::DeleteNote);
+                }
+            }
             KeyCode::Char('z') | KeyCode::Char('Z') if shift => self.redo_edit(),
             // A note just moved to the trash: Ctrl+Z brings it back, as its
             // notice's Undo says — not an edit in the note that took its
@@ -4645,7 +4719,7 @@ impl Carnet {
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.save_current();
-                if self.error.is_none() {
+                if self.error.is_none() && self.failed_saves.is_empty() {
                     self.say = Some("Saved".into());
                 }
             }
@@ -4975,7 +5049,9 @@ impl Carnet {
     }
 
     fn say_unavailable(&mut self) {
-        if !self.store.unavailable.is_empty() {
+        if !self.store.blocked_edits.is_empty() {
+            self.say = Some("Check the affected files. Carnet paused their external edits.".into());
+        } else if !self.store.unavailable.is_empty() {
             self.say = Some("Some notes aren't available on this Mac. Download or retry to read them.".into());
         }
     }
@@ -5268,8 +5344,21 @@ impl Carnet {
             }};
         }
         // Autosave once typing has paused.
-        if self.store.notes[self.current].dirty && self.last_edit.elapsed() >= SAVE_AFTER {
+        let note = &self.store.notes[self.current];
+        if !note.dirty {
+            // Another operation, such as moving the note, may have saved it.
+            self.failed_saves.remove(&note.id);
+        } else if self.last_edit.elapsed() >= SAVE_AFTER
+            && self.failed_saves.get(&note.id).is_none_or(|save| save.retry_at <= Instant::now())
+        {
             timed!("autosave", self.save_current());
+        }
+        if main && let Some((id, at)) = self.background_save() && at <= Instant::now() {
+            if let Some(i) = self.store.notes.iter().position(|n| n.id == id && n.dirty) {
+                timed!("autosave", self.save_note(i, true));
+            } else {
+                self.failed_saves.remove(&id);
+            }
         }
         for m in self.marks.drain(..) {
             ui.core().perf_mark(m);
@@ -5278,6 +5367,10 @@ impl Carnet {
             self.availability_tick(ui);
             timed!("folder watch", self.watch_tick());
             timed!("sync", self.sync_tick());
+            if self.notice.is_none() && std::mem::take(&mut self.store.external_backup) {
+                self.refresh_trash();
+                self.notify_wide("An external edit removed most of a note. The previous version is in Deleted.");
+            }
             timed!("server check", self.connect_tick());
             timed!("update check", self.updates_tick());
             if self.joined_said && !self.settings_open {
@@ -5319,7 +5412,14 @@ impl Carnet {
         let note = &self.store.notes[self.current];
         let mut due = Vec::new();
         if note.dirty && !(note.is_blank() && note.path.is_none()) {
-            due.push(SAVE_AFTER.saturating_sub(self.last_edit.elapsed()));
+            let mut at = self.last_edit + SAVE_AFTER;
+            if let Some(save) = self.failed_saves.get(&note.id) {
+                at = at.max(save.retry_at);
+            }
+            due.push(at.saturating_duration_since(Instant::now()));
+        }
+        if main && let Some((_, at)) = self.background_save() {
+            due.push(at.saturating_duration_since(Instant::now()));
         }
         if let Some(n) = &self.notice {
             due.push(NOTICE_FOR.saturating_sub(n.at.elapsed()));

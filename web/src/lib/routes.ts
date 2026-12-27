@@ -19,3 +19,16 @@ export function noteAddress(key: string, href: string): string {
   const section = at >= 0 ? href.slice(at + 1) : '';
   return `#note/${key}${section ? `?section=${encodeURIComponent(section)}` : ''}`;
 }
+
+/// A new note recovered before its first save can have a different key.
+/// Resume writing at the end of its words as for any existing note.
+export function recoveredAddress(hash: string, recovered: ReadonlyMap<string, string>, exists: (key: string) => boolean): string {
+  if (!recovered.size) return hash;
+  const route = readRoute(hash);
+  if (route.kind !== 'note' && route.kind !== 'history') return hash;
+  const key = recovered.get(route.key);
+  // A conflict copy must never take over the original's links or history.
+  if (!key || key === route.key || exists(route.key)) return hash;
+  if (route.kind === 'note' && route.fresh) return `#note/${key}/edit`;
+  return hash.replace(`#note/${route.key}`, `#note/${key}`);
+}

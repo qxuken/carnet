@@ -59,15 +59,27 @@ pub struct Note {
     pub renamable: bool,
     /// The file used CRLF line endings; it keeps them.
     pub crlf: bool,
-    /// The file as last read or written (modified time, length): what tells
-    /// an edit made elsewhere from our own.
+    /// Modified time and length for quick folder rescans.
     pub disk: Option<(SystemTime, u64)>,
+    /// Hash the actual file text (including a BOM or original formatting),
+    /// since another editor can change it without changing either stamp.
+    disk_hash: Option<u64>,
     /// The folder it lives in, relative to the notes folder with `/`
     /// between the parts; empty for the top level.
     pub folder: String,
     /// Which note this is in the replica, across renames and moves; `None`
     /// until its file is first written or read with a replica open.
     pub key: Option<Key>,
+}
+
+/// A zero-filled extent after an interrupted write is valid UTF-8, but
+/// taking it for a Markdown edit would replace good text on every device.
+fn read_markdown(path: &Path) -> io::Result<String> {
+    let text = fs::read_to_string(path)?;
+    if text.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "This note contains binary data. Check the original file and retry."));
+    }
+    Ok(text)
 }
 
 impl Note {
@@ -86,6 +98,7 @@ impl Note {
             renamable: true,
             crlf: false,
             disk: None,
+            disk_hash: None,
             folder: String::new(),
             key: None,
         }
@@ -96,18 +109,11 @@ impl Note {
         Self::load_text(path).map(|(note, _)| note)
     }
 
-    /// The note in a file not in the list (in the trash), to read.
-    pub fn load_file(path: &Path) -> io::Result<Self> {
-        Self::load(path)
-    }
-
     /// The note in the file at `path`, and the file's text as it is: what
     /// the replica keeps, which a note written back need not be byte for
     /// byte (a BOM, for one, is dropped).
-    fn load_text(path: &Path) -> io::Result<(Self, String)> {
-        let bytes = fs::read(path)?;
-        let src = String::from_utf8(bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    pub(crate) fn load_text(path: &Path) -> io::Result<(Self, String)> {
+        let src = read_markdown(path)?;
         let (title, doc) = doc::from_markdown(&src);
         let stem = stem_of(path);
         let note = Note {
@@ -125,6 +131,7 @@ impl Note {
             renamable: false,
             crlf: src.contains("\r\n"),
             disk: stamp(path),
+            disk_hash: Some(carnet_sync::text_hash(&src)),
             folder: String::new(),
             path: Some(path.to_path_buf()),
             key: None,
@@ -135,6 +142,14 @@ impl Note {
     pub fn display_title(&self) -> &str {
         let t = self.title.trim();
         if t.is_empty() { "Untitled" } else { t }
+    }
+
+    /// Only a rename can change links in other notes on save.
+    pub fn needs_rename(&self) -> bool {
+        self.renamable && self.path.as_ref().is_some_and(|p| {
+            let wanted = slug(self.display_title());
+            !same_stem(&stem_of(p), &wanted) && !numbered_as(p, &wanted)
+        })
     }
 
     pub fn touch(&mut self) {
@@ -151,6 +166,16 @@ impl Note {
                 .blocks()
                 .iter()
                 .all(|b| matches!(&b.kind, Kind::Text(t) if t.trim().is_empty()))
+    }
+
+    /// Check one file before writing over it or opening it in the editor.
+    /// An unreadable file must leave an edit dirty for retry or rescue.
+    fn changed_text(&self, path: &Path) -> io::Result<Option<String>> {
+        match read_markdown(path) {
+            Ok(text) => Ok((Some(carnet_sync::text_hash(&text)) != self.disk_hash).then_some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// This note as the file at `path` has it now: the same note — its id,
@@ -210,12 +235,31 @@ pub enum Saved {
     Conflict(usize),
 }
 
+/// Kept locked so a rescan cannot import a live writer's fallback.
+struct CrashCopy {
+    rev: u64,
+    path: PathBuf,
+    _lock: fs::File,
+}
+
 pub struct Store {
+    crash_copies: HashMap<u64, CrashCopy>,
+    /// Attachments observed when this device moved a note or folder to
+    /// Deleted. After a restart, leave unverified files to the regular sweep.
+    trashed_attachments: HashMap<PathBuf, HashMap<String, u64>>,
     pub dir: PathBuf,
     pub notes: Vec<Note>,
-    /// `.md` files that could not be read (not UTF-8), by name: left alone,
+    /// A move can succeed even if the pin list couldn't be updated.
+    pub pins_unsaved: bool,
+    /// `.md` files that could not be read as plain text, by name: left alone,
     /// and said so.
     pub skipped: Vec<String>,
+    /// An external edit removed most of a note. Tell the user where the
+    /// old file is once any active Undo notice has finished.
+    pub external_backup: bool,
+    /// Existing files held out of sync until their contents can be
+    /// validated and, when necessary, backed up.
+    pub blocked_edits: HashSet<PathBuf>,
     /// Files temporarily unreadable (including cloud placeholders).
     /// Retried on rescan; never treated as empty notes or as invalid UTF-8.
     pub unavailable: Vec<PathBuf>,
@@ -448,6 +492,52 @@ pub struct Trashed {
     pub when: SystemTime,
 }
 
+/// The folder a user saw before confirming permanent deletion. Include
+/// non-note files, too, since deleting the folder would remove them all.
+pub type DeletedFolder = HashMap<PathBuf, (SystemTime, u64, Option<u64>)>;
+
+/// A sync client can preserve both the size and modification date of a
+/// replacement. Compare the bytes, even for large documents and videos.
+fn deletion_fingerprint(path: &Path, size: u64) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).ok()?;
+    let mut hash = DefaultHasher::new();
+    let mut buf = [0; 32 * 1024];
+    let mut left = size;
+    while left != 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).ok()?;
+        hash.write(&buf[..n]);
+        left -= n as u64;
+    }
+    (file.read(&mut buf[..1]).ok()? == 0).then(|| hash.finish())
+}
+
+impl Trashed {
+    pub fn folder_contents(&self) -> Option<DeletedFolder> {
+        if !self.is_folder { return None; }
+        let mut contents = HashMap::new();
+        let mut dirs = vec![self.path.clone()];
+        while let Some(dir) = dirs.pop() {
+            for item in fs::read_dir(dir).ok()? {
+                let item = item.ok()?;
+                let path = item.path();
+                if crate::disk::cloud_original(&path).is_some() || crate::disk::needs_download(&path) {
+                    return None;
+                }
+                let meta = item.metadata().ok()?;
+                if meta.is_dir() { dirs.push(path.clone()); }
+                let fingerprint = if meta.is_file() {
+                    Some(deletion_fingerprint(&path, meta.len())?)
+                } else { None };
+                contents.insert(path, (meta.modified().ok()?, meta.len(), fingerprint));
+            }
+        }
+        Some(contents)
+    }
+}
+
 impl Store {
     pub(crate) fn note_paths(&self) -> carnet_core::navigation::Paths {
         self.notes.iter().filter_map(|n| Some((n.key.map_or_else(|| format!("local:{}", n.id), |k| k.to_string()), n.rel_path()?))).collect()
@@ -467,12 +557,12 @@ impl Store {
             let id = n.key.map_or_else(|| format!("local:{}", n.id), |k| k.to_string());
             let (Some(path), Some(to)) = (n.path.clone(), after.get(&id)) else { continue };
             let from = before.get(&id).unwrap_or(to);
-            let text = if n.dirty { n.markdown() } else { fs::read_to_string(&path)? };
+            let text = if n.dirty { n.markdown() } else { read_markdown(&path)? };
             if nav::rewrite(&text, from, to, &moved).is_none() { continue; }
             // Merge anything another editor wrote before changing URLs.
             if self.notes[i].dirty { self.save(i, false)?; }
-            self.refresh(i);
-            let text = fs::read_to_string(&path)?;
+            self.try_refresh(i)?;
+            let text = read_markdown(&path)?;
             let Some(new) = nav::rewrite(&text, from, to, &moved) else { continue };
             write_atomic(&path, &new)?;
             let n = &mut self.notes[i];
@@ -480,6 +570,7 @@ impl Store {
             n.touch();
             n.dirty = false;
             n.disk = stamp(&path);
+            n.disk_hash = Some(carnet_sync::text_hash(&new));
             self.track(i, &new, Origin::Save);
             changed = true;
         }
@@ -506,14 +597,23 @@ impl Store {
         }
         let (replica, replica_refused) = match replica.map(|d| Replica::open(&d)) {
             Some(Ok(r)) => (Some(r), None),
-            Some(Err(e)) => (None, Newer::of(&e).map(Newer::to_string)),
+            Some(Err(e)) => {
+                let why = Newer::of(&e).map(Newer::to_string).unwrap_or_else(||
+                    "Carnet couldn’t open the notes’ history. The notes are available without history or sync.".into());
+                (None, Some(why))
+            }
             None => (None, None),
         };
         let paths_before = replica.as_ref().map(|r| r.keys().into_iter().filter_map(|k| r.entry(k).map(|e| (k.to_string(), e.path.clone()))).collect()).unwrap_or_default();
         let mut store = Self {
+            crash_copies: HashMap::new(),
+            trashed_attachments: HashMap::new(),
             dir,
             notes: Vec::new(),
+            pins_unsaved: false,
             skipped: Vec::new(),
+            external_backup: false,
+            blocked_edits: HashSet::new(),
             unavailable: Vec::new(),
             incomplete: Vec::new(),
             catalog: HashMap::new(),
@@ -537,10 +637,10 @@ impl Store {
         }
         let pins = store.read_pins();
         let mut taken = HashSet::new();
-        let mut files = store.note_files()?;
+        let mut files = store.note_files(true)?;
         files.extend(store.recover_drafts());
         for (path, folder) in files {
-            match Note::load_text(&path) {
+            match store.read_external(&path, &folder, None) {
                 Ok((mut note, text)) => {
                     note.pinned = pins.contains(&pin_key(&folder, &path));
                     note.folder = folder;
@@ -548,7 +648,7 @@ impl Store {
                     // Changed while the app was closed: another app's edit.
                     store.track_in(store.notes.len() - 1, &text, Origin::OtherApp, &mut taken);
                 }
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => store.skipped.push(file_name(&path)),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData && !store.blocked_edits.contains(&path) => store.skipped.push(file_name(&path)),
                 Err(_) => store.unavailable.push(path),
             }
         }
@@ -576,10 +676,17 @@ impl Store {
     /// Every note file under the notes folder with the folder it is in,
     /// and the folders as found. Hidden ones (`.trash`, `.git`, an
     /// editor's own) are not notes.
-    fn note_files(&mut self) -> io::Result<Vec<(PathBuf, String)>> {
+    fn note_files(&mut self, opening: bool) -> io::Result<Vec<(PathBuf, String)>> {
         let mut found = Found::default();
         if walk(&self.dir, "", 0, &mut found).is_err() {
             found.incomplete.push(self.dir.clone());
+        }
+        if opening {
+            for (path, folder) in found.interrupted {
+                if let Some(to) = self.recover_save(&path, &folder) {
+                    found.files.push((to, folder));
+                }
+            }
         }
         let trash = self.dir.join(TRASH);
         if trash.try_exists().unwrap_or(true) || crate::disk::has_cloud_placeholder(&trash) {
@@ -891,14 +998,16 @@ impl Store {
             }
         }
         self.folders.sort_by_key(|f| f.to_lowercase());
+        let mut pinned = false;
         for n in &mut self.notes {
             let Some(new) = moved(&n.folder) else { continue };
+            pinned |= n.pinned;
             n.folder = new;
             if let Some(rest) = n.path.as_deref().and_then(|p| p.strip_prefix(&from_dir).ok()) {
                 n.path = Some(to_dir.join(rest));
             }
         }
-        self.save_pins()?;
+        self.pins_after_move(pinned);
         self.repair_note_links(&before)?;
         Ok(())
     }
@@ -979,9 +1088,12 @@ impl Store {
                 }
             }
         }
+        let photos = self.attachment_snapshot(self.notes.iter().filter(|n| inside(&n.folder)));
+        self.trashed_attachments.insert(to.clone(), photos);
+        let pinned = self.notes.iter().any(|n| n.pinned && inside(&n.folder));
         self.notes.retain(|n| !inside(&n.folder));
         self.folders.retain(|f| !inside(f));
-        self.save_pins()?;
+        self.pins_after_move(pinned);
         Ok(to)
     }
 
@@ -995,6 +1107,17 @@ impl Store {
             fs::create_dir_all(parent)?;
         }
         rename_retrying(from, &to)?;
+        // Two notes may have identical contents. Transfer the exact
+        // paths before the scan, so each keeps its own history.
+        if let Some(r) = self.replica.as_mut() {
+            let prefix = format!("{TRASH}/{}/", file_name(from));
+            for key in r.keys() {
+                if let Some(inner) = r.entry(key).and_then(|e| e.path.strip_prefix(&prefix)) {
+                    let _ = r.moved(key, &format!("{folder}/{inner}"));
+                }
+            }
+        }
+        self.trashed_attachments.remove(from);
         self.note_origin(from, None);
         self.rescan();
         Ok(())
@@ -1061,7 +1184,7 @@ impl Store {
             self.notes[i].touch();
             self.save(i, false)?;
         }
-        self.save_pins()?;
+        self.pins_after_move(self.notes[i].pinned);
         self.repair_note_links(&before)?;
         Ok(())
     }
@@ -1148,7 +1271,7 @@ impl Store {
         let dir = self.dir.join(ATTACHMENTS);
         fs::create_dir_all(&dir)?;
         let path = free_file(&dir, &slug(stem).replace(' ', "-"), ext);
-        write_bytes_atomic(&path, bytes)?;
+        write_attachment(&path, bytes, |_| {})?;
         Ok(relative(&self.folder_dir(folder), &path))
     }
 
@@ -1203,7 +1326,7 @@ impl Store {
         for (i, n) in self.notes.iter().enumerate() {
             let text = n.markdown();
             let from = self.folder_dir(&n.folder);
-            let targets = link_targets(&text);
+            let (mut targets, wikis) = attachment_targets(&text);
             for r in &targets {
                 let t = &text[r.clone()];
                 if is_relative(t)
@@ -1213,7 +1336,6 @@ impl Store {
                     links.entry(k).or_default().push(i);
                 }
             }
-            let wikis = wiki_targets(&text);
             for r in &wikis {
                 let t = &text[r.clone()];
                 let Some(p) = doc::find_picture(&n.folder, t, true, &self.files) else { continue };
@@ -1224,10 +1346,19 @@ impl Store {
                     named.insert(t.rsplit('/').next().unwrap_or(t).to_lowercase());
                 }
             }
-            let low = text.to_lowercase();
-            let linked: usize = targets.iter().chain(&wikis).map(|r| text[r.clone()].to_lowercase().matches("attachments/").count()).sum();
-            if low.matches("attachments/").count() > linked {
-                odd.push(decode_src(&low));
+            // Only names outside real links must stay in place. A code
+            // example shouldn't prevent a different picture from moving.
+            targets.extend(wikis);
+            targets.sort_unstable_by_key(|r| r.start);
+            let mut last = 0;
+            for r in targets.into_iter().chain(std::iter::once(text.len()..text.len())) {
+                if last < r.start {
+                    let other = text[last..r.start].to_lowercase();
+                    if other.contains("attachments/") {
+                        odd.push(decode_src(&other));
+                    }
+                }
+                last = last.max(r.end);
             }
         }
         let mut moved: HashMap<String, (PathBuf, PathBuf)> = HashMap::new();
@@ -1308,16 +1439,17 @@ impl Store {
     fn relink(&mut self, i: usize, moved: &HashMap<String, (PathBuf, PathBuf)>) -> io::Result<bool> {
         // Changed in another app since it was read: that text is the one
         // rewritten.
-        self.refresh(i);
+        self.try_refresh(i)?;
         let Some(path) = self.notes[i].path.clone() else { return Ok(false) };
-        let text = fs::read_to_string(&path)?;
+        let text = read_markdown(&path)?;
         let folder = &self.notes[i].folder;
         let from = self.folder_dir(folder);
         // Each target that names a moved file, and what it says now: a
         // link its path from the note, an Obsidian one its path from the
         // notes folder.
         let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        for r in link_targets(&text) {
+        let (targets, wikis) = attachment_targets(&text);
+        for r in targets {
             let t = &text[r.clone()];
             if let Some((_, to)) = is_relative(t)
                 .then(|| key_under(&self.dir, &from.join(decode_src(t))))
@@ -1327,7 +1459,7 @@ impl Store {
                 edits.push((r, encode_src(&relative(&from, to))));
             }
         }
-        for r in wiki_targets(&text) {
+        for r in wikis {
             let t = &text[r.clone()];
             if let Some((_, to)) = doc::find_picture(folder, t, true, &self.files).and_then(|p| moved.get(&p.to_lowercase()))
                 && let Some(k) = to.strip_prefix(&self.dir).ok().map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -1358,6 +1490,58 @@ impl Store {
         Ok(true)
     }
 
+    /// Check an outside write before replacing the editor or admitting a
+    /// new revision to sync. A failed check leaves the old note in memory.
+    fn read_external(&mut self, path: &Path, folder: &str, current: Option<usize>) -> io::Result<(Note, String)> {
+        let key = current.and_then(|i| self.notes[i].key).or_else(|| {
+            let rel = path.strip_prefix(&self.dir).ok()?.to_str()?.replace('\\', "/");
+            self.replica.as_ref()?.key_at_path(&rel)
+        });
+        let read = match current {
+            Some(i) => self.notes[i].reread(path),
+            None => Note::load_text(path),
+        };
+        let (note, text) = read.inspect_err(|e| {
+            if key.is_some() && e.kind() == io::ErrorKind::InvalidData {
+                self.blocked_edits.insert(path.to_path_buf());
+            }
+        })?;
+        if let Some(entry) = key.and_then(|k| self.replica.as_ref()?.entry(k))
+            && Some(entry.hash) != note.disk_hash
+            && !key.is_some_and(|k| self.deferred.contains(&k))
+        {
+            self.protect_external(key, path, folder, &text)?;
+        }
+        Ok((note, text))
+    }
+
+    /// A truncated file can look like a legitimate clear. Keep an exact
+    /// local copy of the previous file, including its line endings, before
+    /// accepting a large cut. Only a changed file needs its history read.
+    fn protect_external(&mut self, key: Option<Key>, path: &Path, folder: &str, text: &str) -> io::Result<()> {
+        let (Some(key), Some(r)) = (key, self.replica.as_mut()) else { return Ok(()) };
+        let Some(entry) = r.entry(key) else { return Ok(()) };
+        if entry.hash == carnet_sync::text_hash(text) { return Ok(()); }
+        let (hash, version) = (entry.hash, entry.version.clone());
+        let prior = r.text_at(key, &version);
+        let result = prior.and_then(|before| {
+            if carnet_sync::text_hash(&before) != hash {
+                return Err(io::Error::other("The previous version does not match this note's history."));
+            }
+            self.keep_before_change(folder, path, &before, text, "before external edit")
+        });
+        match result {
+            Ok(saved) => {
+                self.external_backup |= saved;
+                Ok(())
+            }
+            Err(e) => {
+                self.blocked_edits.insert(path.to_path_buf());
+                Err(io::Error::other(format!("Couldn't protect the previous version of {}. {e}", file_name(path))))
+            }
+        }
+    }
+
     /// Catches up with the folder: a note changed on disk and not here is
     /// reloaded, one deleted there and not edited here goes, and a new
     /// file comes in. Returns whether anything changed. What the app runs
@@ -1366,9 +1550,10 @@ impl Store {
         let unavailable_before = self.unavailable.clone();
         let folders_before = self.folders.clone();
         self.unavailable.clear();
+        self.blocked_edits.clear();
         // Discover incomplete subtrees before deciding whether a known
         // file vanished. A failed directory enumeration is not deletion.
-        let mut files = self.note_files().unwrap_or_default();
+        let mut files = self.note_files(false).unwrap_or_default();
         files.extend(self.recover_drafts());
         let paths_before = self.note_paths();
         // Notes whose files went: one may be back under another name,
@@ -1409,14 +1594,15 @@ impl Store {
             if !stale.contains(&note.id) {
                 continue;
             }
-            match note.reread(path) {
+            let (path, folder) = (path.to_path_buf(), note.folder.clone());
+            match self.read_external(&path, &folder, Some(i)) {
                 Ok((fresh, text)) => {
                     self.notes[i] = fresh;
                     self.bring_back(&self.notes[i].folder, &text);
                     self.track_in(i, &text, Origin::OtherApp, &mut taken);
                     changed = true;
                 }
-                Err(_) => self.unavailable.push(path.to_path_buf()),
+                Err(_) => self.unavailable.push(path),
             }
         }
         let pins = self.read_pins();
@@ -1428,7 +1614,7 @@ impl Store {
                 if !known.insert(path_key(&path)) || self.skipped.contains(&file_name(&path)) {
                     continue;
                 }
-                match Note::load_text(&path) {
+                match self.read_external(&path, &folder, None) {
                     Ok((mut note, text)) => {
                         note.pinned = pins.contains(&pin_key(&folder, &path));
                         note.folder = folder;
@@ -1456,19 +1642,33 @@ impl Store {
     /// Reloads note `i` from disk when it changed there and has no edits
     /// here. True when it did.
     pub fn refresh(&mut self, i: usize) -> bool {
+        self.try_refresh(i).unwrap_or(false)
+    }
+
+    /// Opening a cached note can tolerate a read error. Restoring over
+    /// the file needs to know that its current contents were readable.
+    fn try_refresh(&mut self, i: usize) -> io::Result<bool> {
         let note = &self.notes[i];
-        let Some(path) = note.path.clone() else { return false };
-        if note.dirty || stamp(&path) == note.disk || stamp(&path).is_none() {
-            return false;
+        let Some(path) = note.path.clone() else { return Ok(false) };
+        if note.dirty {
+            return Ok(false);
         }
-        match note.reread(&path) {
-            Ok((fresh, text)) => {
-                self.notes[i] = fresh;
-                self.track(i, &text, Origin::OtherApp);
-                true
+        if crate::disk::needs_download(&path) {
+            return Err(io::Error::other("This note isn't downloaded yet."));
+        }
+        if let Some(now) = stamp(&path)
+            && Some(now) == note.disk && matches!(note.changed_text(&path), Ok(None))
+        {
+            return Ok(false);
+        }
+        let (fresh, text) = self.read_external(&path, &note.folder.clone(), Some(i)).inspect_err(|_| {
+            if self.blocked_edits.contains(&path) && !self.unavailable.contains(&path) {
+                self.unavailable.push(path.clone());
             }
-            Err(_) => false,
-        }
+        })?;
+        self.notes[i] = fresh;
+        self.track(i, &text, Origin::OtherApp);
+        Ok(true)
     }
 
     /// Writes note `i` if it has edits, to the file it already has. With
@@ -1476,17 +1676,26 @@ impl Store {
     /// its title names — the app passes it once the title is no longer
     /// being typed, so a file is not renamed letter by letter.
     pub fn save(&mut self, i: usize, rename: bool) -> io::Result<Saved> {
+        let id = self.notes[i].id;
+        let result = self.save_to_disk(i, rename);
+        if result.is_err() && self.notes[i].dirty {
+            // The vault can be full or offline while app data is still
+            // writable. Don't wait for a clean shutdown to use it.
+            let _ = self.keep_crash_copy(i);
+        } else if let Some(copy) = self.crash_copies.remove(&id) {
+            let _ = fs::remove_file(copy.path);
+        }
+        result
+    }
+
+    fn save_to_disk(&mut self, i: usize, rename: bool) -> io::Result<Saved> {
         let note = &self.notes[i];
-        let wanted = slug(note.display_title());
-        let current = note.path.clone();
-        let named_right = current
-            .as_ref()
-            .is_some_and(|p| same_stem(&stem_of(p), &wanted) || numbered_as(p, &wanted));
-        let move_it = current.is_some() && rename && note.renamable && !named_right;
-        let paths_before = move_it.then(|| self.note_paths());
+        let move_it = rename && note.needs_rename();
         if !note.dirty && !move_it {
             return Ok(Saved::Clean);
         }
+        let current = note.path.clone();
+        let paths_before = move_it.then(|| self.note_paths());
         if self.incomplete.iter().any(|p| self.folder_dir(&note.folder).starts_with(p))
             || note.path.as_ref().is_some_and(|p| crate::disk::needs_download(p))
         {
@@ -1494,17 +1703,16 @@ impl Store {
         }
         // Changed on disk since we read it: merge, or keep both.
         if let Some(p) = &current
-            && let Some(now) = stamp(p)
-            && Some(now) != note.disk
+            && let Some(theirs) = note.changed_text(p)?
         {
-            return self.merge_disk(i, p);
+            return self.merge_disk(i, p, &theirs);
         }
         let target = match &current {
             Some(p) if !move_it => p.clone(),
             _ => {
                 let folder = note.folder.clone();
                 fs::create_dir_all(self.folder_dir(&folder))?;
-                self.free_path(&wanted, current.as_deref(), &folder)?
+                self.free_path(&slug(note.display_title()), current.as_deref(), &folder)?
             }
         };
         let text = note.markdown();
@@ -1520,11 +1728,10 @@ impl Store {
         note.path = Some(target);
         note.dirty = false;
         note.disk = disk;
-        let pins = note.pinned || move_it;
+        note.disk_hash = Some(carnet_sync::text_hash(&text));
+        let pinned = note.pinned;
         self.track(i, &text, Origin::Save);
-        if pins {
-            self.save_pins()?;
-        }
+        self.pins_after_move(pinned);
         if let Some(before) = paths_before { self.repair_note_links(&before)?; }
         Ok(Saved::Written)
     }
@@ -1534,17 +1741,19 @@ impl Store {
     /// held, merged, and written; the note reloads with both. Without a
     /// version to merge from (no replica, or a file it never saw), both
     /// are kept as before.
-    fn merge_disk(&mut self, i: usize, path: &Path) -> io::Result<Saved> {
+    fn merge_disk(&mut self, i: usize, path: &Path, theirs: &str) -> io::Result<Saved> {
         let ours = self.notes[i].markdown();
-        // An unreadable file is not a missing merge base. Leave the edit
-        // dirty for retry (or rescue on close), and the disk file alone.
-        let theirs = fs::read_to_string(path)?;
-        let merged = match (self.notes[i].key, self.replica.as_mut()) {
-            (Some(key), Some(replica)) => replica.merge(key, &theirs, &ours).ok().flatten(),
-            _ => None,
+        self.protect_external(self.notes[i].key, path, &self.notes[i].folder.clone(), theirs)?;
+        let (Some(key), Some(replica)) = (self.notes[i].key, self.replica.as_mut()) else {
+            return self.keep_both(i);
         };
-        let Some(merged) = merged else { return self.keep_both(i) };
-        write_atomic(path, &merged)?;
+        // A full disk can prompt many retries. Leave the live replica
+        // at its old version until the merged file is in place.
+        let mut edits = vec![(ours.as_str(), Origin::Save)];
+        if theirs != ours { edits.push((theirs, Origin::OtherApp)); }
+        let Ok(Some(staged)) = replica.prepare_merge(key, &edits) else { return self.keep_both(i) };
+        write_atomic(path, &staged.text())?;
+        staged.commit(replica)?;
         let (fresh, text) = self.notes[i].reread(path)?;
         self.notes[i] = fresh;
         self.track(i, &text, Origin::Save);
@@ -1582,15 +1791,16 @@ impl Store {
         if self.notes[i].dirty {
             return Err(io::Error::other("it has changes that are not saved yet"));
         }
-        self.refresh(i);
+        self.try_refresh(i)?;
         let (Some(key), Some(path)) = (self.notes[i].key, self.notes[i].path.clone()) else {
             return Err(io::Error::other("it has no history yet"));
         };
         let Some(r) = self.replica.as_mut() else {
             return Err(io::Error::other("its history could not be opened"));
         };
-        let text = r.restore(key, version)?;
-        write_atomic(&path, &text)?;
+        let staged = r.prepare_restore(key, version)?;
+        write_atomic(&path, &staged.text())?;
+        staged.commit(r)?;
         let (fresh, text) = self.notes[i].reread(&path)?;
         self.notes[i] = fresh;
         self.track(i, &text, Origin::Restore);
@@ -1791,7 +2001,7 @@ impl Store {
         // the notes are readable, rather than interpreting failure as
         // an empty note and sweeping or deleting somebody's files.
         let all = || self.attachments().into_iter().map(|(rel, _)| rel).collect();
-        if !self.unavailable.is_empty() {
+        if !self.unavailable.is_empty() || !self.incomplete.is_empty() || !self.skipped.is_empty() {
             return all();
         }
         let mut used = BTreeSet::new();
@@ -1833,12 +2043,35 @@ impl Store {
         r.keys().into_iter().find(|k| r.entry(*k).is_some_and(|e| e.path == rel))
     }
 
+    fn attachment_snapshot<'a>(&self, notes: impl Iterator<Item = &'a Note>) -> HashMap<String, u64> {
+        let mut snapshot = HashMap::new();
+        // Bound synchronous work when moving a big album to Deleted.
+        let mut remaining = 16 * 1024 * 1024;
+        for note in notes {
+            for rel in doc::file_paths(&note.folder, &note.markdown(), &self.files) {
+                if snapshot.contains_key(&rel) { continue; }
+                if let Some(hash) = self.attachment_fingerprint(&rel, &mut remaining) {
+                    snapshot.insert(rel, hash);
+                }
+            }
+        }
+        snapshot
+    }
+
+    fn attachment_fingerprint(&self, rel: &str, remaining: &mut u64) -> Option<u64> {
+        if !is_owned(rel) { return None; }
+        let path = self.inside(self.dir.join(rel)).ok()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || crate::disk::needs_download(&path) { return None; }
+        *remaining = remaining.checked_sub(meta.len())?;
+        deletion_fingerprint(&path, meta.len())
+    }
+
     /// Deletes `t` (a note, or a folder of them) from the trash forever,
     /// on every device: its file, its history, its place in the vault
     /// (marked gone), and its room on the server, through sync. The
-    /// files it showed, in any version, that no other note shows now
-    /// (one in the trash counts) go too: from the attachments folder, and
-    /// dropped in the vault for the server to drop.
+    /// files still shown when trashed go too if unchanged and unused.
+    /// A historical path alone cannot identify today's file.
     pub fn delete_forever(&mut self, t: &Trashed) -> io::Result<()> {
         let files: Vec<PathBuf> = if t.is_folder {
             let mut found = Found::default();
@@ -1861,12 +2094,7 @@ impl Store {
                 }
             });
             shown.extend(doc::file_paths(&folder, &fs::read_to_string(path).unwrap_or_default(), &self.files));
-            if let (Some(key), Some(r)) = (key, self.replica.as_mut()) {
-                for rev in r.history(key) {
-                    if let Ok(text) = r.text_at(key, &rev.version) {
-                        shown.extend(doc::file_paths(&folder, &text, &self.files));
-                    }
-                }
+            if let Some(key) = key {
                 keys.push(key);
             }
         }
@@ -1884,7 +2112,11 @@ impl Store {
             }
         }
         self.forgotten.keys.extend(keys);
-        self.drop_files(&shown);
+        if let Some(snapshot) = self.trashed_attachments.remove(&t.path) {
+            let mut remaining = 16 * 1024 * 1024;
+            shown.retain(|p| snapshot.get(p).is_some_and(|&hash| self.attachment_fingerprint(p, &mut remaining) == Some(hash)));
+            self.drop_files(&shown);
+        }
         if let Some(r) = &self.replica {
             r.persist_vault()?;
             self.vault_changed = true;
@@ -1892,45 +2124,69 @@ impl Store {
         Ok(())
     }
 
-    /// Of `paths`, the files some version of a note still here shows:
-    /// one restored would show them again. Only notes whose history may
-    /// hold the file's name are read version by version.
-    fn shown_in_history(&mut self, paths: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut shown = BTreeSet::new();
-        let files = self.files.clone();
-        let Some(r) = self.replica.as_mut() else { return shown };
-        for key in r.keys() {
-            let names: Vec<&str> = paths.iter().filter(|p| !shown.contains(*p)).map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
-            if names.is_empty() {
-                break;
-            }
-            if !names.iter().any(|n| r.may_have_held(key, n)) {
-                continue;
-            }
-            let folder = r.vault().place(key).map(|p| p.folder).unwrap_or_default();
-            for rev in r.history(key) {
-                if let Ok(text) = r.text_at(key, &rev.version) {
-                    for p in doc::file_paths(&folder, &text, &files) {
-                        if let Some(q) = paths.iter().find(|q| q.eq_ignore_ascii_case(&p)) {
-                            shown.insert(q.clone());
-                        }
-                    }
+    /// An attachment can go only when neither current nor restorable
+    /// notes refer to it. Check actual revisions: a compressed snapshot
+    /// need not contain literal filenames, and links can be escaped.
+    /// None means part of the library could not be read. Call only for
+    /// actual deletion candidates, never on a routine scan of every file.
+    pub(crate) fn unused_attachments(&mut self, paths: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+        if paths.is_empty() { return Some(BTreeSet::new()); }
+        if !self.unavailable.is_empty() || !self.incomplete.is_empty() || !self.skipped.is_empty() { return None; }
+        let used: HashSet<_> = self.files_in_use().iter().map(|p| p.to_lowercase()).collect();
+        let mut left: HashMap<_, Vec<_>> = HashMap::new();
+        for path in paths {
+            let low = path.to_lowercase();
+            if is_owned(path) && !used.contains(&low) { left.entry(low).or_default().push(path.clone()); }
+        }
+        if left.is_empty() { return Some(BTreeSet::new()); }
+
+        // An older or manually restored trash may contain notes not in
+        // the replica. We might not know their original folder.
+        let trash = self.dir.join(TRASH);
+        if trash.try_exists().ok()? {
+            let mut incomplete = Vec::new();
+            for f in files_under_checked(&trash, 0, &mut incomplete) {
+                if f.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
+                    let text = decode_src(&fs::read_to_string(&f).ok()?).to_lowercase();
+                    left.retain(|p, _| !text.contains(p.rsplit('/').next().unwrap_or(p)));
                 }
             }
+            if !incomplete.is_empty() { return None; }
         }
-        shown
+
+        let r = self.replica.as_mut()?;
+        for key in r.keys() {
+            if left.is_empty() { break; }
+            let folder = r.vault().place(key).map(|p| p.folder).unwrap_or_default();
+            let history = r.history(key);
+            if history.is_empty() {
+                if !r.checked_text(key).ok()?.is_empty() || r.entry(key)?.hash != carnet_sync::text_hash("") { return None; }
+                continue;
+            }
+            for rev in &history {
+                let text = if history.len() == 1 { r.checked_text(key).ok()? } else { r.text_at(key, &rev.version).ok()? };
+                if !text.contains("](") && !text.contains("[[") { continue; }
+                for p in doc::file_paths(&folder, &text, &self.files) {
+                    left.remove(&p.to_lowercase());
+                }
+                // The note may have changed folders. A prior relative
+                // path to top-level attachments still protects the file.
+                for target in link_targets(&text).into_iter().chain(wiki_targets(&text)) {
+                    let path = decode_src(&text[target]).replace('\\', "/").to_lowercase();
+                    left.remove(path.trim_start_matches("../"));
+                }
+                if left.is_empty() { break; }
+            }
+        }
+        Some(left.into_values().flatten().collect())
     }
 
     /// Of the files at `paths`, Carnet's (in the attachments folder)
     /// that no note shows now, nor any version of one: their files gone,
     /// and dropped in the vault. The user's own are never touched.
     fn drop_files(&mut self, paths: &BTreeSet<String>) {
-        let paths: BTreeSet<String> = paths.iter().filter(|p| is_owned(p)).cloned().collect();
-        let paths = &paths;
-        let mut used = self.files_in_use();
-        let rest: BTreeSet<String> = paths.difference(&used).cloned().collect();
-        used.extend(self.shown_in_history(&rest));
-        for p in paths.difference(&used) {
+        let Some(unused) = self.unused_attachments(paths) else { return };
+        for p in &unused {
             if let Some(r) = &self.replica
                 && r.vault().files().contains_key(p)
             {
@@ -1963,31 +2219,58 @@ impl Store {
                     continue;
                 }
                 let untouched = known.notes.get(&key).is_some_and(|b| !b.trashed && b.folder == n.folder && b.pinned == n.pinned && n.path.as_deref().is_some_and(|p| stem_of(p) == b.name || numbered_as(p, &b.name)));
+                // A folder-watch event may still be waiting. Compare
+                // the bytes before letting the remote deletion win.
+                let mut edited = None;
+                if let Some(path) = &n.path {
+                    if crate::disk::needs_download(path) {
+                        waiting = true;
+                        continue;
+                    }
+                    if n.changed_text(path)?.is_some() {
+                        edited = Some(n.reread(path)?);
+                    }
+                }
+                let remove = untouched && edited.is_none();
+                if remove && let Some(path) = n.path.clone() {
+                    remove_if_present(&self.inside(path)?)?;
+                }
                 if let Some(r) = self.replica.as_mut() {
                     r.forget(key)?;
                 }
-                if untouched {
-                    if let Some(path) = self.notes[i].path.clone().and_then(|p| self.inside(p).ok()) {
-                        let _ = fs::remove_file(&path);
-                        mark_own(&path);
-                    }
-                    self.notes.remove(i);
-                    self.save_pins()?;
+                if remove {
+                    let pinned = self.notes.remove(i).pinned;
+                    self.pins_after_move(pinned);
                 } else {
                     // Its own note from now on.
+                    let text = if let Some((fresh, text)) = edited {
+                        self.notes[i] = fresh;
+                        text
+                    } else {
+                        self.notes[i].markdown()
+                    };
                     self.notes[i].key = None;
-                    let text = self.notes[i].markdown();
                     self.track(i, &text, Origin::Save);
                 }
                 changed = true;
-            } else if let Some(rel) = self.replica.as_ref().and_then(|r| r.entry(key)).map(|e| e.path.clone()) {
-                let path = self.dir.join(&rel);
-                if within(&self.dir, &path) {
-                    let _ = fs::remove_file(&path);
-                    mark_own(&path);
+            } else if let Some(entry) = self.replica.as_ref().and_then(|r| r.entry(key)) {
+                let path = self.inside(self.dir.join(&entry.path))?;
+                if crate::disk::needs_download(&path) {
+                    waiting = true;
+                    continue;
                 }
-                if rel.matches('/').count() == 1 {
-                    self.note_origin(&path, None);
+                // This path may now hold a replacement or a file edited
+                // while in Deleted. Leave those bytes and their origin.
+                let unchanged = match fs::read_to_string(&path) {
+                    Ok(text) => carnet_sync::text_hash(&text) == entry.hash,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(e) => return Err(e),
+                };
+                if unchanged {
+                    remove_if_present(&path)?;
+                    if entry.path.starts_with(".trash/") && entry.path.matches('/').count() == 1 {
+                        self.note_origin(&path, None);
+                    }
                 }
                 if let Some(r) = self.replica.as_mut() {
                     r.forget(key)?;
@@ -2365,7 +2648,7 @@ impl Store {
     pub fn recovery_copy(&mut self, path: &Path) -> Option<(String, i64)> {
         let key = self.recovery_key(path)?;
         let replica = self.replica.as_mut()?;
-        let text = replica.text(key);
+        let text = replica.checked_text(key).ok()?;
         if text.is_empty() { return None; }
         Some((text, replica.modified(key)))
     }
@@ -2385,7 +2668,8 @@ impl Store {
         copy.folder = folder;
         let i = self.notes.len();
         self.notes.push(copy);
-        if let Err(e) = self.save(i, true) {
+        // This is a generated copy, rolled back entirely on failure.
+        if let Err(e) = self.save_to_disk(i, true) {
             self.notes.remove(i);
             return Err(e);
         }
@@ -2421,22 +2705,44 @@ impl Store {
 
     fn apply_remote(&mut self, key: Key) -> io::Result<Remote> {
         let Some(replica) = self.replica.as_mut() else { return Ok(Remote::Same) };
-        let text = replica.text(key);
+        let text = replica.checked_text(key)?;
+        if text.contains('\0') {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "The incoming note contains binary data."));
+        }
         let Some(i) = self.notes.iter().position(|n| n.key == Some(key)) else {
-            if text.is_empty() {
-                return Ok(Remote::Same);
-            }
-            // In the trash here: its file there takes the text.
-            let in_trash = replica.entry(key).map(|e| e.path.clone()).filter(|p| p.starts_with(&format!("{TRASH}/")));
-            if let Some(rel) = in_trash {
+            // A file can move to Deleted before the next folder scan.
+            // Its unseen edits must still merge, and a remote clearing
+            // must reach this file too or restoring it revives old text.
+            if let Some(entry) = replica.entry(key).filter(|e| e.path.starts_with(&format!("{TRASH}/"))) {
+                let rel = entry.path.clone();
                 let path = self.dir.join(&rel);
-                if within(&self.dir, &path) && path.exists() {
-                    write_atomic(&path, &text)?;
+                if within(&self.dir, &path) && path.try_exists()? {
+                    let before = read_markdown(&path)?;
+                    let outside = before != text && entry.hash != carnet_sync::text_hash(&before);
+                    let folder = replica.vault().place(key).map(|p| p.folder).unwrap_or_default();
+                    let staged = if outside {
+                        self.protect_external(Some(key), &path, &folder, &before)?;
+                        self.replica.as_mut().unwrap().prepare_merge(key, &[(&before, Origin::OtherApp)])?
+                    } else {
+                        None
+                    };
+                    let merged = staged.as_ref().map_or(text, |m| m.text());
+                    if before != merged {
+                        self.keep_before_sync(&folder, &path, &before, &merged)?;
+                        write_atomic(&path, &merged)?;
+                    }
                     if let Some(r) = self.replica.as_mut() {
-                        let _ = r.record(key, &rel, &text, Origin::OtherApp);
+                        if let Some(m) = staged { m.commit(r)?; }
+                        r.record(key, &rel, &merged, Origin::OtherApp)?;
+                    }
+                    if outside && !self.changed.contains(&key) {
+                        self.changed.push(key);
                     }
                     return Ok(Remote::Same);
                 }
+            }
+            if text.is_empty() {
+                return Ok(Remote::Same);
             }
             // Where the vault says it goes; without a word from it yet, at
             // the top, named for its title, until it does.
@@ -2475,36 +2781,44 @@ impl Store {
             return Ok(Remote::Created(i));
         };
         let Some(path) = self.notes[i].path.clone() else { return Ok(Remote::Same) };
-        let before = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        let before = match read_markdown(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        if self.notes[i].dirty {
-            let editor = self.notes[i].markdown();
-            let merged = self.replica.as_mut().map(|r| r.absorb(key, &editor)).transpose()?.flatten().unwrap_or(text);
-            self.keep_before_sync(i, &path, &editor, &merged)?;
+        let outside = before.as_ref().is_some_and(|file| file != &text
+            && replica.entry(key).is_some_and(|e| e.hash != carnet_sync::text_hash(file)));
+        let before = before.unwrap_or_default();
+        let editor = self.notes[i].dirty.then(|| self.notes[i].markdown());
+        if editor.is_some() || outside {
+            // Both local writers started at the same file version. Wait
+            // for the backup and file write before committing their edits.
+            let mut edits = Vec::new();
+            if outside {
+                self.protect_external(Some(key), &path, &self.notes[i].folder.clone(), &before)?;
+            }
+            if outside && editor.as_ref() != Some(&before) {
+                edits.push((before.as_str(), Origin::OtherApp));
+            }
+            if let Some(words) = &editor {
+                edits.push((words.as_str(), Origin::Save));
+            }
+            let staged = self.replica.as_mut().unwrap().prepare_merge(key, &edits)?;
+            let merged = staged.as_ref().map_or(text, |m| m.text());
+            for (words, _) in edits {
+                self.keep_before_sync(&self.notes[i].folder, &path, words, &merged)?;
+            }
             write_atomic(&path, &merged)?;
+            if let Some(m) = staged { m.commit(self.replica.as_mut().unwrap())?; }
             let (fresh, written) = self.notes[i].reread(&path)?;
             self.reloaded(i, fresh);
-            self.track(i, &written, Origin::Save);
-            return Ok(Remote::Merged(i));
+            self.track(i, &written, if editor.is_some() { Origin::Save } else { Origin::OtherApp });
+            return Ok(if editor.is_some() { Remote::Merged(i) } else { Remote::Updated(i) });
         }
         if before == text {
             return Ok(Remote::Same);
         }
-        // The file changed outside since it was last read or written here
-        // (another app, a moment before this came, not yet looked at):
-        // that change and this one merged, not the file written over.
-        let outside = self.replica.as_ref().and_then(|r| r.entry(key)).is_some_and(|e| e.hash != carnet_sync::text_hash(&before));
-        if outside && let Some(merged) = self.replica.as_mut().map(|r| r.absorb_as(key, &before, Origin::OtherApp)).transpose()?.flatten() {
-            write_atomic(&path, &merged)?;
-            let (fresh, written) = self.notes[i].reread(&path)?;
-            self.reloaded(i, fresh);
-            self.track(i, &written, Origin::OtherApp);
-            return Ok(Remote::Updated(i));
-        }
-        self.keep_before_sync(i, &path, &before, &text)?;
+        self.keep_before_sync(&self.notes[i].folder, &path, &before, &text)?;
         write_atomic(&path, &text)?;
         self.edited_when(key, &path);
         let (fresh, written) = self.notes[i].reread(&path)?;
@@ -2537,27 +2851,39 @@ impl Store {
         self.before_remote.entry(was.id).or_insert(was.doc);
     }
 
-    /// A change from another device that empties note `i`, or takes more
+    /// A change from another device that empties a note, or takes more
     /// than half of it, is applied: it's a real edit, and every copy must
     /// end the same. But the text from just before goes to the trash as
     /// `… (before sync).md`, and shows in Deleted (docs/SYNC.md §9).
-    fn keep_before_sync(&self, i: usize, path: &Path, before: &str, after: &str) -> io::Result<()> {
+    fn keep_before_sync(&self, folder: &str, path: &Path, before: &str, after: &str) -> io::Result<()> {
+        self.keep_before_change(folder, path, before, after, "before sync").map(|_| ())
+    }
+
+    fn keep_before_change(&self, folder: &str, path: &Path, before: &str, after: &str, label: &str) -> io::Result<bool> {
         let (was, now) = (before.trim().chars().count(), after.trim().chars().count());
         if was == 0 || now * 2 >= was {
-            return Ok(());
+            return Ok(false);
         }
-        let bin = self.dir.join(TRASH);
+        let bin = self.inside(self.dir.join(TRASH))?;
         fs::create_dir_all(&bin)?;
-        let stem = format!("{} (before sync)", stem_of(path));
+        let stem = format!("{} ({label})", slug(&stem_of(path)));
         let mut to = bin.join(format!("{stem}.md"));
         let mut n = 2;
-        while to.exists() {
+        while to.try_exists()? {
+            // A failed merge may be retried before the next edit.
+            if self.origins().get(&file_name(&to)).is_some_and(|(f, name, _, _)| f == folder && name == &file_name(path))
+                && fs::symlink_metadata(&to)?.is_file() && fs::read(&to)? == before.as_bytes() {
+                return Ok(false);
+            }
             to = bin.join(format!("{stem} {n}.md"));
             n += 1;
         }
-        write_atomic(&to, before)?;
-        self.note_origin(&to, Some((&self.notes[i].folder, &file_name(path), false)));
-        Ok(())
+        write_staged(&to, spare_stage(&to), publish_attachment, |file, _| file.write_all(before.as_bytes()))?;
+        if fs::read(&to)? != before.as_bytes() {
+            return Err(io::Error::other("Couldn't verify the recovery copy in Deleted."));
+        }
+        self.note_origin(&to, Some((folder, &file_name(path), false)));
+        Ok(true)
     }
 
     fn keep_both(&mut self, i: usize) -> io::Result<Saved> {
@@ -2604,28 +2930,72 @@ impl Store {
         first_err.map_or(Ok(()), Err)
     }
 
-    /// The last resort when a save failed as the app closes: the note goes
-    /// to a new file of its own beside the others, so nothing typed is lost.
+    /// Write a new record before retiring the prior one. A second
+    /// failure (even another full volume) preserves the last good copy.
+    fn keep_crash_copy(&mut self, i: usize) -> io::Result<PathBuf> {
+        let note = &self.notes[i];
+        if let Some(copy) = self.crash_copies.get(&note.id)
+            && copy.rev == note.rev && copy.path.is_file()
+        {
+            return Ok(copy.path.clone());
+        }
+        let drafts = self.replica_dir().ok_or(io::ErrorKind::NotFound)?.join("unsaved");
+        fs::create_dir_all(&drafts)?;
+        let path = drafts.join(format!("{}.json", Key::random()));
+        let stem = format!("{} (unsaved)", slug(note.display_title()));
+        let record = serde_json::json!({"folder": note.folder, "stem": stem, "text": note.markdown()});
+        let mut file = fs::File::create_new(&path)?;
+        let mut write = || -> io::Result<()> {
+            file.try_lock()?;
+            serde_json::to_writer(&mut file, &record)?;
+            file.sync_all()
+        };
+        if let Err(error) = write() {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        let copy = CrashCopy { rev: note.rev, path: path.clone(), _lock: file };
+        if let Some(old) = self.crash_copies.insert(note.id, copy) {
+            let _ = fs::remove_file(old.path);
+        }
+        Ok(path)
+    }
+
+    /// The last resort on close when app data couldn't take a copy:
+    /// try a separate file beside the notes.
     pub fn rescue(&mut self, i: usize) -> io::Result<PathBuf> {
+        if let Ok(path) = self.keep_crash_copy(i) { return Ok(path); }
         let note = &self.notes[i];
         let stem = format!("{} (unsaved)", slug(note.display_title()));
-        let folder = note.folder.clone();
-        let text = note.markdown();
-        let beside = self.free_path(&stem, None, &folder).and_then(|path| {
-            write_atomic(&path, &text)?;
-            Ok(path)
-        });
-        if beside.is_ok() { return beside; }
-        let Some(data) = self.replica_dir() else { return beside };
-        let drafts = data.join("unsaved");
-        fs::create_dir_all(&drafts)?;
-        // Same note, same process: a repeated rescue replaces only its
-        // own draft. The time keeps a later process's note ids distinct.
-        let stamp = note.created.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let path = drafts.join(format!("{stamp}-{}.json", note.id));
-        let record = serde_json::json!({"folder": folder, "stem": stem, "text": text});
-        write_atomic(&path, &record.to_string())?;
+        let path = self.free_path(&stem, None, &note.folder)?;
+        write_atomic(&path, &note.markdown())?;
+        if let Some(copy) = self.crash_copies.remove(&note.id) {
+            let _ = fs::remove_file(copy.path);
+        }
         Ok(path)
+    }
+
+    /// A crash can leave an autosave between writing and renaming it.
+    /// A separate copy preserves any newer edits to the original file.
+    fn recover_save(&self, path: &Path, folder: &str) -> Option<PathBuf> {
+        let name = path.file_name()?.to_str()?;
+        let (checksum, stem) = name.strip_prefix(SAVE_PREFIX)?.strip_suffix(".md.tmp")?.split_once('-')?;
+        if !carnet_core::name::is_plain_name(stem) || crate::disk::needs_download(path) {
+            return None;
+        }
+        let mut file = fs::File::options().read(true).write(true).open(path).ok()?;
+        file.try_lock().ok()?; // Another window may still be saving.
+        let mut text = String::new();
+        io::Read::read_to_string(&mut file, &mut text).ok()?;
+        if checksum != format!("{:016x}", carnet_sync::text_hash(&text)) {
+            return None; // Incomplete write. Leave the fragment alone.
+        }
+        let to = self.free_path(&format!("{stem} (recovered)"), None, folder).ok()?;
+        // No replacement even if another process took the name, and no
+        // second copy of the bytes needed on a nearly full disk.
+        fs::hard_link(path, &to).ok()?;
+        let _ = fs::remove_file(path);
+        Some(to)
     }
 
     /// A whole offloaded directory cannot take the usual rescue copy.
@@ -2638,8 +3008,9 @@ impl Store {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "json") { continue; }
-            let Ok(text) = fs::read_to_string(&path) else { continue };
-            let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            let Ok(file) = fs::File::options().read(true).write(true).open(&path) else { continue };
+            if file.try_lock().is_err() { continue; }
+            let Ok(record) = serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(&file)) else { continue };
             let (Some(folder), Some(stem), Some(text)) = (record["folder"].as_str(), record["stem"].as_str(), record["text"].as_str()) else { continue };
             let Ok(dir) = self.inside(self.folder_dir(folder)) else { continue };
             if fs::create_dir_all(dir).is_err() { continue; }
@@ -2671,6 +3042,8 @@ impl Store {
                 n += 1;
             }
             rename_retrying(&path, &to)?;
+            let photos = self.attachment_snapshot(std::iter::once(&self.notes[i]));
+            self.trashed_attachments.insert(to.clone(), photos);
             // Pinned, it comes back pinned.
             self.note_origin(&to, Some((&self.notes[i].folder, &file_name(&path), self.notes[i].pinned)));
             // Kept in the replica at its place in the trash: not a note
@@ -2680,8 +3053,8 @@ impl Store {
             }
             gone = Some(to);
         }
-        self.notes.remove(i);
-        self.save_pins()?;
+        let pinned = self.notes.remove(i).pinned;
+        self.pins_after_move(pinned);
         Ok(gone)
     }
 
@@ -2752,7 +3125,7 @@ impl Store {
         }
         self.notes.push(welcome());
         let i = self.notes.len() - 1;
-        if let Err(e) = self.save(i, true) {
+        if let Err(e) = self.save_to_disk(i, true) {
             self.notes.pop();
             return Err(e);
         }
@@ -2762,27 +3135,33 @@ impl Store {
     /// Brings a trashed file back as a note under its old name (or the
     /// first free one), in the folder it was in. Returns its index.
     pub fn restore(&mut self, from: &Path, name: &str, folder: &str) -> io::Result<usize> {
+        // Read before moving anything. A failed read must leave both
+        // the deleted file and its original location available to retry.
+        let (mut note, text) = Note::load_text(from)?;
+        if let Some(rel) = from.strip_prefix(&self.dir).ok().and_then(Path::to_str) {
+            note.key = self.replica.as_ref().and_then(|r| r.key_at_path(&rel.replace('\\', "/")))
+                .filter(|key| !self.notes.iter().any(|n| n.key == Some(*key)));
+        }
+        self.protect_external(note.key, from, folder, &text)?;
         let stem = name.strip_suffix(".md").unwrap_or(name);
         fs::create_dir_all(self.inside(self.folder_dir(folder))?)?;
         let to = self.inside(self.free_path(stem, None, folder)?)?;
         rename_retrying(from, &to)?;
         let pinned = self.origins().get(&file_name(from)).is_some_and(|o| o.3);
+        self.trashed_attachments.remove(from);
         self.note_origin(from, None);
         if !folder.is_empty() && !self.folders.iter().any(|f| f == folder) {
             // Its folder went too and is back now, empty but for it.
             self.folders.push(folder.to_string());
             self.folders.sort_by_key(|f| f.to_lowercase());
         }
-        let (mut note, text) = Note::load_text(&to)?;
+        note.renamed_to(to);
         note.folder = folder.to_string();
         note.pinned = pinned;
         self.notes.push(note);
-        // Back where it was, or found by its text: the same note, history
-        // and all.
+        // Prefer its trash key even if it was edited while in Deleted.
         self.track(self.notes.len() - 1, &text, Origin::OtherApp);
-        if pinned {
-            self.save_pins()?;
-        }
+        self.pins_after_move(pinned);
         Ok(self.notes.len() - 1)
     }
 
@@ -2808,8 +3187,14 @@ impl Store {
         if meta.len() > IMPORT_MOST {
             return Err(io::Error::other("it's too big to be a note"));
         }
-        let text = String::from_utf8(fs::read(from)?)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "it isn't text Carnet can read (not UTF-8)"))?;
+        let text = fs::read_to_string(from).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData {
+                io::Error::new(e.kind(), "it isn't text Carnet can read (not UTF-8)")
+            } else { e }
+        })?;
+        if text.contains('\0') {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the file contains binary data"));
+        }
         let to_dir = self.inside(self.folder_dir(folder))?;
         let text = self.bring_linked(&text, from.parent().unwrap_or(Path::new("")), &to_dir);
         fs::create_dir_all(&to_dir)?;
@@ -2855,13 +3240,14 @@ impl Store {
             copied.insert(k, done.clone());
             Some(done)
         };
+        let (links, wikis) = attachment_targets(text);
         let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        for r in link_targets(text) {
+        for r in links {
             if let Some(p) = bring(&text[r.clone()]) {
                 edits.push((r, encode_src(&relative(to, &p))));
             }
         }
-        for r in wiki_targets(text) {
+        for r in wikis {
             if let Some(p) = bring(&text[r.clone()])
                 && let Some(k) = p.strip_prefix(&self.dir).ok().map(|p| p.to_string_lossy().replace('\\', "/"))
                 && !k.contains(['[', ']', '|', '#'])
@@ -3008,7 +3394,21 @@ impl Store {
         Ok(None)
     }
 
-    pub fn save_pins(&self) -> io::Result<()> {
+    /// The move is already on disk. Reporting it as failed would lose
+    /// its Undo and leave the editor pointing at a removed note.
+    fn pins_after_move(&mut self, pinned: bool) {
+        if pinned || self.pins_unsaved {
+            let _ = self.save_pins();
+        }
+    }
+
+    pub fn save_pins(&mut self) -> io::Result<()> {
+        let result = self.write_pins();
+        self.pins_unsaved = result.is_err();
+        result
+    }
+
+    fn write_pins(&self) -> io::Result<()> {
         // Do not replace a temporarily unavailable pin list with only
         // the subset of notes this device could read.
         let path = self.dir.join(PINS);
@@ -3272,6 +3672,18 @@ fn remove_empty_dirs(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
+/// Import and attachment gathering must agree on which references are
+/// real links. Positions are in the original Markdown, in bytes.
+fn attachment_targets(text: &str) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+    let (mut links, mut wikis) = (Vec::new(), Vec::new());
+    carnet_core::navigation::visit_link_text(text, |offset, part| {
+        let absolute = |r: std::ops::Range<usize>| offset + r.start..offset + r.end;
+        links.extend(link_targets(part).into_iter().map(absolute));
+        wikis.extend(wiki_targets(part).into_iter().map(absolute));
+    });
+    (links, wikis)
+}
+
 /// Where each link's and picture's target is in Markdown text: `](…)`,
 /// `](<…>)`, and an HTML `src="…"`. The byte ranges of the targets alone,
 /// in order.
@@ -3417,14 +3829,39 @@ fn wall_clock(at: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> String {
     at.to_zoned(tz.clone()).strftime("%Y-%m-%d-%H%M%S").to_string()
 }
 
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp-carnet");
-    {
-        let mut f = fs::File::create(&tmp)?;
-        io::Write::write_all(&mut f, bytes)?;
-        f.sync_all()?;
+/// A new attachment. Mark downloads on the very file that will be
+/// published, even if an earlier interrupted save took the usual name.
+pub(crate) fn write_attachment(path: &Path, bytes: &[u8], mark: impl FnOnce(&Path)) -> io::Result<()> {
+    write_staged(path, spare_stage(path), publish_attachment, |f, tmp| {
+        f.write_all(bytes)?;
+        mark(tmp);
+        Ok(())
+    })
+}
+
+fn publish_attachment(tmp: &Path, path: &Path) -> io::Result<()> {
+    // A local file may have taken the name since the transfer started.
+    match fs::hard_link(tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            mark_own(path);
+            Ok(())
+        }
+        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) => {
+            // FAT and some cloud folders lack hard links. Recheck even
+            // dangling links immediately before the ordinary rename.
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::rename(tmp, path)?;
+                    mark_own(path);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+                Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            }
+        }
+        Err(e) => Err(e),
     }
-    rename_retrying(&tmp, path)
 }
 
 /// The files the app wrote, renamed or removed itself, each as it left
@@ -3480,6 +3917,7 @@ fn pin_key(folder: &str, path: &Path) -> String {
 /// What a walk of the notes folder found.
 #[derive(Default)]
 struct Found {
+    interrupted: Vec<(PathBuf, String)>,
     incomplete: Vec<PathBuf>,
     /// Every note file, with the folder it is in.
     files: Vec<(PathBuf, String)>,
@@ -3511,6 +3949,11 @@ fn walk(dir: &Path, rel: &str, depth: usize, found: &mut Found) -> io::Result<(b
             continue;
         }
         if name.starts_with('.') {
+            if name.starts_with(SAVE_PREFIX) && name.ends_with(".md.tmp")
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                found.interrupted.push((path, rel.to_string()));
+            }
             continue;
         }
         // The type the folder's listing gives, with no look at the file
@@ -3631,27 +4074,83 @@ fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => mark_own(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     write_made(path, text, None)
 }
+
+const SAVE_PREFIX: &str = ".carnet-save-";
 
 /// [`write_atomic`], the file born at `made` (by default when the one it
 /// replaces was) where the system lets that be set: a save is a new file
 /// taking the old one's place, which would be born anew at every save.
 fn write_made(path: &Path, text: &str, made: Option<SystemTime>) -> io::Result<()> {
+    // Never publish a note that the next open would have to quarantine.
+    if is_markdown(path) && text.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Remove the binary data before saving this note."));
+    }
+    // Only local notes and imports are recoverable. The generic writer
+    // also handles metadata and replica material that must stay private.
+    let recoverable = made.is_some() && is_markdown(path);
+    let tmp = if recoverable {
+        let hash = carnet_sync::text_hash(text);
+        let stem = slug(&stem_of(path).chars().take(48).collect::<String>());
+        path.with_file_name(format!("{SAVE_PREFIX}{hash:016x}-{stem}.md.tmp"))
+    } else {
+        path.with_extension("md.tmp")
+    };
     let made = made.or_else(|| fs::metadata(path).and_then(|m| m.created()).ok());
-    let tmp = path.with_extension("md.tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
+    write_staged(path, tmp, rename_retrying, |f, _| {
+        if recoverable {
+            // On volumes without advisory locks, recovery skips the file.
+            if let Err(fs::TryLockError::WouldBlock) = f.try_lock() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
         f.write_all(text.as_bytes())?;
         if let Some(t) = made.filter(|t| *t > UNIX_EPOCH) {
-            keep_created(&f, t);
+            keep_created(f, t);
         }
+        Ok(())
+    })
+}
+
+fn spare_stage(path: &Path) -> PathBuf {
+    path.with_file_name(format!(".{}-{}.tmp-carnet", std::process::id(), doc::new_id()))
+}
+
+fn write_staged(
+    path: &Path,
+    mut tmp: PathBuf,
+    publish: fn(&Path, &Path) -> io::Result<()>,
+    write: impl FnOnce(&mut fs::File, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // Never truncate a previous crash's only copy or another writer's file.
+    let mut f = match fs::File::create_new(&tmp) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tmp.is_file() => {
+            tmp = spare_stage(path);
+            fs::File::create_new(&tmp)?
+        }
+        result => result?,
+    };
+    let result = (|| {
+        write(&mut f, &tmp)?;
         // On disk before it takes the old file's place: a power cut leaves
         // the old version or the new one, never an empty file.
         f.sync_all()?;
-    }
-    rename_retrying(&tmp, path).inspect_err(|_| {
+        publish(&tmp, path)
+    })();
+    result.inspect_err(|_| {
+        // This attempt owns its staging file. Release its space even
+        // when write_all or sync_all failed before reaching the rename.
         let _ = fs::remove_file(&tmp);
     })
 }
@@ -3892,6 +4391,261 @@ fn welcome_until_0_1_3() -> Note {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integrity_external_truncation_keeps_exact_previous_file_before_sync() {
+        for open in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("notes");
+            fs::create_dir_all(dir.join("Work")).unwrap();
+            let path = dir.join("Work/Trip.md");
+            let original = "\u{feff}# Trip\r\n\r\n[Receipt](../attachments/train.pdf)\r\n";
+            fs::write(&path, original).unwrap();
+            let mut s = Store::open(dir.clone()).unwrap();
+            let key = s.notes[0].key.unwrap();
+            s.take_changed();
+            fs::write(&path, "").unwrap();
+            if open {
+                assert!(s.rescan());
+            } else {
+                drop(s);
+                s = Store::open(dir.clone()).unwrap();
+            }
+            assert_eq!(s.take_changed(), [key], "an intentional clear is still a valid external edit");
+            assert_eq!(s.replica.as_mut().unwrap().text(key), "");
+            assert_eq!(s.notes.len(), 1);
+            assert_eq!(s.trashed().len(), 1);
+            let t = s.trashed().pop().unwrap();
+            assert_eq!(t.folder, "Work");
+            assert_eq!(fs::read_to_string(&t.path).unwrap(), original);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "");
+            drop(s);
+            assert_eq!(Store::open(dir).unwrap().trashed().len(), 1);
+        }
+    }
+
+    #[test]
+    fn integrity_failed_local_recovery_copy_holds_back_external_cut_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        let original = "# Trip\n\nA very important set of notes.\n";
+        fs::write(&path, original).unwrap();
+        let mut s = Store::open(dir.clone()).unwrap();
+        let key = s.notes[0].key.unwrap();
+        s.take_changed();
+        fs::write(dir.join(TRASH), "blocked").unwrap();
+        fs::write(&path, "# Trip").unwrap();
+        assert!(!s.refresh(0));
+        s.rescan();
+        assert_eq!(s.replica.as_mut().unwrap().text(key), original);
+        assert!(s.take_changed().is_empty());
+        assert_eq!(s.notes[0].markdown(), original);
+        fs::remove_file(dir.join(TRASH)).unwrap();
+        assert!(s.rescan());
+        assert_eq!(s.take_changed(), [key]);
+        assert_eq!(s.replica.as_mut().unwrap().text(key), "# Trip");
+        assert_eq!(s.trashed().len(), 1);
+    }
+
+    #[test]
+    fn integrity_local_binary_text_cannot_replace_a_readable_note() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        let original = "# Trip\n\nHealthy note.\n";
+        fs::write(&path, original).unwrap();
+        let mut s = Store::open(dir).unwrap();
+        s.take_changed();
+        s.notes[0].doc.push(Block::text("pasted\0data"));
+        s.notes[0].touch();
+        assert!(s.save(0, false).is_err());
+        assert!(s.notes[0].dirty);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(s.take_changed().is_empty());
+    }
+
+    #[test]
+    fn integrity_binary_replacement_can_share_a_timestamp_and_length() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        let original = "# Trip\n\nKeep these words.\n";
+        fs::write(&path, original).unwrap();
+        let mut s = Store::open(dir).unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        s.take_changed();
+        fs::write(&path, vec![0; original.len()]).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(before).unwrap();
+        assert!(!s.refresh(0));
+        assert!(s.blocked_edits.contains(&path) && s.is_unavailable(&path));
+        assert!(s.take_changed().is_empty());
+        fs::write(&path, "# Trip\n\nNew plans.\n").unwrap();
+        s.rescan();
+        assert!(!s.is_unavailable(&path));
+        assert!(s.notes[0].markdown().contains("New plans."));
+    }
+
+    #[test]
+    fn integrity_unseen_truncation_during_sync_is_protected_and_retried_once() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        let original = "# Trip\n\nLeave at six. Bring a map.\n";
+        fs::write(&path, original).unwrap();
+        let mut s = Store::open(dir.clone()).unwrap();
+        let key = s.notes[0].key.unwrap();
+        s.take_changed();
+        s.replica.as_mut().unwrap().doc(&key.to_string()).record(&format!("{original}\nBuy tickets.\n"), Origin::Save);
+        fs::write(&path, "").unwrap();
+        let blocked = path.with_extension("md.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(s.remote_changed(key).is_err());
+        assert!(s.take_changed().is_empty());
+        assert!(s.deferred.contains(&key));
+        fs::remove_dir(&blocked).unwrap();
+        s.remote_changed(key).unwrap();
+        assert_eq!(s.trashed().len(), 1);
+        assert_eq!(fs::read_to_string(&s.trashed()[0].path).unwrap(), original);
+        assert!(fs::read_to_string(&path).unwrap().contains("Buy tickets."));
+    }
+
+    #[test]
+    fn integrity_binary_replacement_cannot_join_a_note_or_overwrite_a_dirty_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        let original = "# Trip\n\nKeep these words.\n";
+        fs::write(&path, original).unwrap();
+        let mut s = Store::open(dir.clone()).unwrap();
+        let key = s.notes[0].key.unwrap();
+        s.take_changed();
+        fs::write(&path, [0; 8192]).unwrap();
+        s.rescan();
+        assert_eq!(s.replica.as_mut().unwrap().text(key), original);
+        assert!(s.take_changed().is_empty());
+        assert!(s.is_unavailable(&path));
+        s.notes[0].doc.push(Block::text("new edit"));
+        s.notes[0].touch();
+        assert!(s.save(0, true).is_err());
+        assert!(s.notes[0].dirty);
+        assert_eq!(fs::read(&path).unwrap(), vec![0; 8192]);
+        fs::write(&path, original).unwrap();
+        s.save(0, true).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("new edit"));
+    }
+
+    #[test]
+    fn interrupted_save_on_full_disk_frees_only_its_own_partial_write() {
+        let dir = temp_dir("interrupted-full");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Trip.md");
+        let tmp = target.with_extension("md.tmp");
+        fs::write(&target, "Original").unwrap();
+        fs::write(&tmp, "Previous interrupted save").unwrap();
+        let failure = write_staged(&target, tmp.clone(), rename_retrying, |file, _| {
+            file.write_all(b"Partial")?;
+            Err(io::ErrorKind::StorageFull.into())
+        });
+        assert_eq!(failure.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "Original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        write_atomic(&target, "Retried").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "Retried");
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "Previous interrupted save");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_save_recovers_only_complete_idle_notes_once() {
+        let dir = temp_dir("interrupted-save");
+        let folder = dir.join("Work");
+        fs::create_dir_all(&folder).unwrap();
+        let stage = |name: &str, text: &str| {
+            folder.join(format!(".carnet-save-{:016x}-{name}.md.tmp", carnet_sync::text_hash(text)))
+        };
+        let draft = "# Trip\n\nNew words";
+        let pending = stage("Trip", draft);
+        let partial = stage("Partial", "Never finished");
+        let active = stage("Active", "Still writing");
+        fs::write(folder.join("Trip.md"), "Original").unwrap();
+        fs::write(folder.join("Trip (recovered).md"), "Other recovery").unwrap();
+        fs::write(&pending, draft).unwrap();
+        fs::write(&partial, "Never").unwrap();
+        fs::write(&active, "Still writing").unwrap();
+        let writer = fs::File::options().write(true).open(&active).unwrap();
+        writer.try_lock().unwrap();
+        for _ in 0..2 {
+            let store = Store::open_with(dir.clone(), None).unwrap();
+            assert_eq!(store.notes.len(), 3);
+            assert_eq!(fs::read_to_string(folder.join("Trip.md")).unwrap(), "Original");
+            assert_eq!(fs::read_to_string(folder.join("Trip (recovered).md")).unwrap(), "Other recovery");
+            assert_eq!(fs::read_to_string(folder.join("Trip (recovered) 2.md")).unwrap(), draft);
+            assert!(partial.exists() && active.exists() && !pending.exists());
+        }
+        drop(writer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_save_never_truncates_an_existing_sidecar() {
+        let dir = temp_dir("interrupted-legacy");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Trip.md");
+        let sidecar = target.with_extension("md.tmp");
+        fs::write(&sidecar, "Unpublished words").unwrap();
+        write_made(&target, "A later edit", Some(SystemTime::now())).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "A later edit");
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), "Unpublished words");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_autosave_survives_a_crash_before_teardown() {
+        let dir = temp_dir("autosave-crash");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let original = store.notes[0].path.clone().unwrap();
+        let before = fs::read_to_string(&original).unwrap();
+        store.incomplete.push(dir.clone());
+        for line in ["First line", "More before the crash"] {
+            store.notes[0].doc.push(Block::text(line));
+            store.notes[0].touch();
+            assert!(store.save(0, false).is_err());
+        }
+        assert!(store.recover_drafts().is_empty(), "a live editor still owns its draft");
+        drop(store); // No save_all or rescue on a crash.
+        let store = Store::open(dir.clone()).unwrap();
+        assert_eq!(fs::read_to_string(&original).unwrap(), before);
+        assert_eq!(store.notes.len(), 2);
+        assert!(store.notes.iter().any(|n| n.markdown().contains("More before the crash")));
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(dir.with_extension("replica")).unwrap();
+    }
+
+    #[test]
+    fn a_successful_retry_retires_the_crash_copy() {
+        let dir = temp_dir("autosave-retry");
+        let mut store = Store::open(dir.clone()).unwrap();
+        store.notes[0].doc.push(Block::text("Only once"));
+        store.notes[0].touch();
+        store.incomplete.push(dir.clone());
+        assert!(store.save(0, false).is_err());
+        store.incomplete.clear();
+        store.save(0, false).unwrap();
+        drop(store);
+        let store = Store::open(dir.clone()).unwrap();
+        assert_eq!(store.notes.len(), 1);
+        assert!(store.notes[0].markdown().contains("Only once"));
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(dir.with_extension("replica")).unwrap();
+    }
 
     #[test]
     fn unavailable_vault_keeps_unsaved_edits_outside_documents_until_recovery() {
@@ -4156,6 +4910,32 @@ mod tests {
         let hour = now.strftime("%Y-%m-%d-%H").to_string();
         let hour_before = now.checked_sub(jiff::Span::new().minutes(1)).unwrap().strftime("%Y-%m-%d-%H").to_string();
         assert!(src.contains(&format!("pasted-{hour}")) || src.contains(&format!("pasted-{hour_before}")), "{src} at {now}");
+    }
+
+    #[test]
+    fn an_unreadable_pin_list_does_not_interrupt_link_repairs() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::write(dir.join("Index.md"), "[Details](Trip.md)\n").unwrap();
+        fs::write(dir.join("Trip.md"), "# Trip\n").unwrap();
+        let mut s = Store::open_with(dir.to_owned(), None).unwrap();
+        let i = s.notes.iter().position(|n| n.title == "Trip").unwrap();
+        s.notes[i].pinned = true;
+        fs::write(dir.join(".pinned"), [0xff]).unwrap();
+        s.notes[i].title = "Plans".into();
+        s.notes[i].renamable = true;
+        s.notes[i].touch();
+        s.save(i, true).unwrap();
+        s.create_folder("", "Work").unwrap();
+        s.move_note(i, "Work").unwrap();
+        s.rename_folder("Work", "Travel").unwrap();
+        assert!(s.pins_unsaved);
+        assert_eq!(fs::read_to_string(dir.join("Index.md")).unwrap(), "[Details](Travel/Plans.md)\n");
+        assert_eq!(fs::read(dir.join(".pinned")).unwrap(), [0xff]);
+        fs::remove_file(dir.join(".pinned")).unwrap();
+        s.save_pins().unwrap();
+        assert!(!s.pins_unsaved);
+        assert!(fs::read_to_string(dir.join(".pinned")).unwrap().contains("travel/plans.md"));
     }
 
     #[test]
@@ -4434,6 +5214,74 @@ mod tests {
     }
 
     #[test]
+    fn refresh_and_save_keep_an_external_edit_with_the_same_length_and_time() {
+        for history in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("Trip.md");
+            fs::write(&path, "# Trip\n\nMeet at noon.\n").unwrap();
+            let replica = history.then(|| root.path().join(".replica"));
+            let mut s = Store::open_with(root.path().to_owned(), replica).unwrap();
+            let mut reader = Store::open_with(root.path().to_owned(), None).unwrap();
+            s.notes[0].doc.push(Block::text("Bring the map."));
+            s.notes[0].touch();
+
+            // A sync client can preserve the timestamp while changing a word.
+            let before = fs::metadata(&path).unwrap().modified().unwrap();
+            let outside = "# Trip\n\nMeet at dawn.\n";
+            fs::write(&path, outside).unwrap();
+            fs::File::options().write(true).open(&path).unwrap().set_modified(before).unwrap();
+            assert_eq!(stamp(&path), s.notes[0].disk);
+            assert!(reader.refresh(0));
+            assert_eq!(reader.notes[0].markdown(), outside);
+
+            let saved = s.save(0, true).unwrap();
+            let file = fs::read_to_string(&path).unwrap();
+            assert!(file.contains("Meet at dawn."), "{file}");
+            if history {
+                assert_eq!(saved, Saved::Merged);
+                assert!(file.contains("Bring the map."));
+            } else {
+                assert_eq!(file, outside);
+                let Saved::Conflict(i) = saved else { panic!("no conflict") };
+                let copy = s.notes[i].path.as_ref().unwrap();
+                assert!(fs::read_to_string(copy).unwrap().contains("Bring the map."));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_disk_merge_leaves_history_untouched_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        let original = "# Trip\n\nCentral\n";
+        fs::write(&path, original).unwrap();
+        let mut s = Store::open_with(dir, Some(root.path().join("replica"))).unwrap();
+        let key = s.notes[0].key.unwrap();
+        let before = s.history(0).len();
+        s.notes[0].doc.block_mut(0).text_mut().unwrap().push_str(" station");
+        s.notes[0].touch();
+        let outside = "# Trip\n\nTo Central\n";
+        fs::write(&path, outside).unwrap();
+        let blocked = path.with_extension("md.tmp");
+        fs::create_dir(&blocked).unwrap();
+        for _ in 0..2 {
+            assert!(s.save(0, false).is_err());
+            assert!(s.notes[0].dirty);
+            assert_eq!(fs::read_to_string(&path).unwrap(), outside);
+            assert_eq!(s.replica.as_mut().unwrap().text(key), original);
+            assert_eq!(s.history(0).len(), before);
+        }
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(s.save(0, false).unwrap(), Saved::Merged);
+        let merged = "# Trip\n\nTo Central station\n";
+        assert_eq!(s.notes[0].markdown(), merged);
+        assert_eq!(fs::read_to_string(&path).unwrap(), merged);
+        assert_eq!(s.replica.as_mut().unwrap().text(key), merged);
+    }
+
+    #[test]
     fn an_edit_made_elsewhere_is_never_overwritten() {
         let dir = temp_dir("conflict");
         let mut s = Store::open(dir.clone()).unwrap();
@@ -4475,8 +5323,8 @@ mod tests {
             let s = if replica {
                 Store::open(dir.clone()).unwrap()
             } else {
-                let mut s = Store { dir: dir.clone(), notes: Vec::new(), skipped: Vec::new(), unavailable: Vec::new(), incomplete: Vec::new(), catalog: HashMap::new(), deferred: BTreeSet::new(), folders: Vec::new(), picture_folders: Vec::new(), files: doc::Files::default(), gather_seen: HashSet::new(), replica: None, replica_refused: None, changed: Vec::new(), vault_changed: false, from_remote: HashSet::new(), forgotten: Forgotten::default(), before_remote: HashMap::new(), vault_read: None };
-                for (path, _) in s.note_files().unwrap() {
+                let mut s = Store { external_backup: false, blocked_edits: HashSet::new(), trashed_attachments: HashMap::new(), crash_copies: HashMap::new(), dir: dir.clone(), notes: Vec::new(), pins_unsaved: false, skipped: Vec::new(), unavailable: Vec::new(), incomplete: Vec::new(), catalog: HashMap::new(), deferred: BTreeSet::new(), folders: Vec::new(), picture_folders: Vec::new(), files: doc::Files::default(), gather_seen: HashSet::new(), replica: None, replica_refused: None, changed: Vec::new(), vault_changed: false, from_remote: HashSet::new(), forgotten: Forgotten::default(), before_remote: HashMap::new(), vault_read: None };
+                for (path, _) in s.note_files(false).unwrap() {
                     s.notes.push(Note::load(&path).unwrap());
                 }
                 s
@@ -4488,6 +5336,221 @@ mod tests {
         time("next open", true);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(dir.with_extension("replica"));
+    }
+
+    #[test]
+    fn recovery_a_blocked_restore_leaves_history_and_the_file_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Store::open_with(root.path().join("notes"), Some(root.path().join("replica"))).unwrap();
+        let path = s.notes[0].path.clone().unwrap();
+        let key = s.notes[0].key.unwrap();
+        let first = s.history(0)[0].version.clone();
+        s.notes[0].doc = Doc::new(vec![Block::text("Recent work")]);
+        s.notes[0].touch();
+        s.save(0, false).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        let head = s.history(0)[0].version.clone();
+        let block = path.with_extension("md.tmp");
+        fs::create_dir(&block).unwrap();
+        assert!(s.restore_version(0, &first).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(s.replica.as_mut().unwrap().text(key), before);
+        assert_eq!(s.history(0)[0].version, head);
+        fs::remove_dir(block).unwrap();
+        s.restore_version(0, &first).unwrap();
+        assert_eq!(s.history(0)[0].origin, Some(Origin::Restore));
+        assert_eq!(s.text_at(0, &head).unwrap(), before);
+    }
+
+    #[test]
+    fn recovery_unreadable_trash_stays_in_deleted_with_its_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Store::open_with(root.path().join("notes"), Some(root.path().join("replica"))).unwrap();
+        let path = s.notes[0].path.clone().unwrap();
+        let gone = s.trash(0).unwrap().unwrap();
+        fs::write(&gone, [0xff, 0xfe]).unwrap();
+        assert!(s.restore(&gone, &file_name(&path), "").is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&gone).unwrap(), [0xff, 0xfe]);
+        assert!(s.origins().contains_key(&file_name(&gone)));
+    }
+
+    #[test]
+    fn recovery_edited_trash_keeps_its_identity_when_a_replacement_took_its_name() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Store::open_with(root.path().join("notes"), Some(root.path().join("replica"))).unwrap();
+        let path = s.notes[0].path.clone().unwrap();
+        let key = s.notes[0].key;
+        let old = s.history(0)[0].version.clone();
+        let original = fs::read_to_string(&path).unwrap();
+        let gone = s.trash(0).unwrap().unwrap();
+        fs::write(&path, "New note").unwrap();
+        fs::write(&gone, "An edit while deleted").unwrap();
+        s.rescan();
+        let back = s.restore(&gone, &file_name(&path), "").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "New note");
+        assert_eq!(s.notes[back].key, key);
+        assert_eq!(s.text_at(back, &old).unwrap(), original);
+    }
+
+    #[test]
+    fn recovery_permanent_delete_keeps_a_photo_reusing_a_historical_link() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir_all(dir.join("attachments")).unwrap();
+        let photo = dir.join("attachments/owl.jpg");
+        fs::write(&photo, b"first").unwrap();
+        fs::write(dir.join("Trip.md"), "![](attachments/owl.jpg)").unwrap();
+        let mut s = Store::open_with(dir.clone(), Some(root.path().join("replica"))).unwrap();
+        fs::write(dir.join("Trip.md"), "Removed the picture").unwrap();
+        s.rescan();
+        assert!(s.history(0).len() >= 2);
+        s.trash(0).unwrap();
+        fs::write(&photo, b"other").unwrap();
+        let t = s.trashed().pop().unwrap();
+        s.delete_forever(&t).unwrap();
+        assert_eq!(fs::read(photo).unwrap(), b"other");
+    }
+
+    #[test]
+    fn recovery_permanent_delete_keeps_a_photo_replaced_after_trashing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir_all(dir.join("attachments")).unwrap();
+        let photo = dir.join("attachments/owl.jpg");
+        fs::write(&photo, b"first").unwrap();
+        fs::write(dir.join("Trip.md"), "![](attachments/owl.jpg)").unwrap();
+        let mut s = Store::open_with(dir, Some(root.path().join("replica"))).unwrap();
+        s.trash(0).unwrap();
+        let t = s.trashed().pop().unwrap();
+        fs::write(&photo, b"other").unwrap();
+        s.delete_forever(&t).unwrap();
+        assert_eq!(fs::read(photo).unwrap(), b"other");
+    }
+
+    #[test]
+    fn recovery_duplicate_notes_keep_their_own_history_when_a_folder_is_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir_all(dir.join("Trip")).unwrap();
+        for name in ["A.md", "B.md"] {
+            fs::write(dir.join("Trip").join(name), "Identical text").unwrap();
+        }
+        let mut s = Store::open_with(dir, Some(root.path().join("replica"))).unwrap();
+        let ids = |s: &Store| s.notes.iter().map(|n| (n.rel_path().unwrap(), n.key.unwrap())).collect::<HashMap<_, _>>();
+        let keys = ids(&s);
+        let gone = s.trash_folder("Trip").unwrap();
+        s.restore_folder(&gone, "Trip").unwrap();
+        assert_eq!(ids(&s), keys);
+    }
+
+    #[test]
+    fn recovery_a_remote_deletion_cannot_erase_an_unseen_external_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Store::open_with(root.path().join("notes"), Some(root.path().join("replica"))).unwrap();
+        let key = s.notes[0].key.unwrap();
+        let path = s.notes[0].path.clone().unwrap();
+        let known = s.layout(&Layout::default());
+        s.replica.as_ref().unwrap().vault().set_gone(key);
+        fs::write(&path, "Unsynced outside change").unwrap();
+        s.forget_gone(&known).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Unsynced outside change");
+        assert_eq!(s.notes.len(), 1);
+        assert_ne!(s.notes[0].key, Some(key));
+        assert!(s.notes[0].markdown().contains("Unsynced outside change"));
+    }
+
+    #[test]
+    fn recovery_a_remote_deletion_preserves_an_edited_file_in_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Store::open_with(root.path().join("notes"), Some(root.path().join("replica"))).unwrap();
+        let key = s.notes[0].key.unwrap();
+        let path = s.trash(0).unwrap().unwrap();
+        let known = s.layout(&Layout::default());
+        s.replica.as_ref().unwrap().vault().set_gone(key);
+        fs::write(&path, "This is new").unwrap();
+        s.forget_gone(&known).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "This is new");
+        assert!(s.origins().contains_key(&file_name(&path)));
+        assert!(s.replica.as_ref().unwrap().entry(key).is_none());
+    }
+
+    #[test]
+    fn recovery_restores_a_closed_vault_with_its_trash_history_and_attachments() {
+        fn copy(from: &Path, to: &Path) {
+            fs::create_dir(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let dest = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &dest);
+                } else {
+                    fs::copy(entry.path(), dest).unwrap();
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("live");
+        let notes = live.join("notes");
+        let replica = live.join("replica");
+        let backup = root.path().join("backup");
+        let open = || Store::open_with(notes.clone(), Some(replica.clone())).unwrap();
+        let first = "# Trip\n\n[Receipt](attachments/receipt.pdf)\n";
+        fs::create_dir_all(notes.join("attachments")).unwrap();
+        fs::write(notes.join("attachments/receipt.pdf"), [0, 128, 254]).unwrap();
+        fs::write(notes.join("Trip.md"), first).unwrap();
+        fs::write(notes.join("Other.md"), "Keep me").unwrap();
+        let mut s = open();
+        let i = s.notes.iter().position(|n| n.title == "Trip").unwrap();
+        let key = s.notes[i].key;
+        let old = s.history(i)[0].version.clone();
+        s.notes[i].doc = Doc::new(vec![Block::text("Edited since")]);
+        s.notes[i].touch();
+        s.save(i, false).unwrap();
+        s.trash(i).unwrap();
+        drop(s);
+        copy(&live, &backup);
+
+        fs::write(replica.join("vault.loro"), "damaged").unwrap();
+        fs::remove_file(notes.join("attachments/receipt.pdf")).unwrap();
+        assert!(open().replica_refused.is_some());
+        fs::rename(&live, root.path().join("damaged")).unwrap();
+        copy(&backup, &live);
+        let mut s = open();
+        let gone = s.trashed().into_iter().find(|t| t.name == "Trip.md").unwrap();
+        let restored = s.restore_trashed(&gone).unwrap().unwrap();
+        assert_eq!(s.notes[restored].key, key);
+        assert!(s.notes[restored].markdown().contains("Edited since"));
+        s.restore_version(restored, &old).unwrap();
+        assert_eq!(fs::read_to_string(notes.join("Trip.md")).unwrap(), first);
+        assert_eq!(fs::read(notes.join("attachments/receipt.pdf")).unwrap(), [0, 128, 254]);
+        assert_eq!(fs::read_to_string(root.path().join("damaged/replica/vault.loro")).unwrap(), "damaged");
+    }
+
+    #[test]
+    fn recovery_a_corrupt_vault_opens_markdown_without_overwriting_history() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        let replica = root.path().join("replica");
+        drop(Store::open_with(dir.clone(), Some(replica.clone())).unwrap());
+        let path = replica.join("vault.loro");
+        fs::write(&path, b"incomplete vault").unwrap();
+        let s = Store::open_with(dir, Some(replica)).unwrap();
+        assert_eq!(s.notes.len(), 1);
+        assert!(s.replica.is_none());
+        assert!(s.replica_refused.as_ref().is_some_and(|why| why.contains("history")));
+        assert_eq!(fs::read(path).unwrap(), b"incomplete vault");
+    }
+
+    #[test]
+    fn restoring_history_never_overwrites_an_unreadable_external_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = Store::open_with(root.path().join("notes"), Some(root.path().join("replica"))).unwrap();
+        let path = s.notes[0].path.clone().unwrap();
+        let history = s.history(0);
+        fs::write(&path, [0xff, 1]).unwrap();
+        assert!(s.restore_version(0, &history[0].version).is_err());
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 1]);
     }
 
     #[test]
@@ -4881,6 +5944,22 @@ mod tests {
     }
 
     #[test]
+    fn gathering_leaves_files_named_only_in_examples_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Archive");
+        let files = dir.join("Attachments");
+        fs::create_dir_all(&files).unwrap();
+        for name in ["sample.png", "real.png"] { fs::write(files.join(name), name).unwrap(); }
+        let text = "# Guide\n\n```md\n![](Attachments/sample.png)\n```\n\n![](Attachments/real.png)\n";
+        let path = dir.join("Guide.md");
+        fs::write(&path, text).unwrap();
+        let mut s = Store::open_with(root.path().to_owned(), None).unwrap();
+        assert_eq!(s.gather_pictures().files, 1);
+        assert!(files.join("sample.png").exists());
+        assert_eq!(fs::read_to_string(path).unwrap(), text.replace("Attachments/real", "../attachments/real"));
+    }
+
+    #[test]
     fn an_exports_attachments_are_pictures_not_a_folder_and_gather_once() {
         let dir = temp_dir("gather");
         let mut s = Store::open(dir.clone()).unwrap();
@@ -4984,6 +6063,32 @@ mod tests {
         assert_eq!(s.notes.len(), before + 2);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn import_leaves_attachment_examples_and_front_matter_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        let mut s = Store::open_with(dir.clone(), None).unwrap();
+        let source = root.path().join("Guide.md");
+        let text = concat!(
+            "---\r\nexample: '[[sample.pdf]]'\r\n---\r\n\r\n# Guide 📝\r\n\r\n",
+            "Try `![x](sample.pdf)` or ``![[sample.pdf|200]]`` and [open](real.pdf).\r\n\r\n",
+            "~~~~md\r\n<img src=\"sample.pdf\">\r\n~~~\r\n[demo](real.pdf)\r\n~~~~\r\n\r\n",
+            "```md\r\n![[sample.pdf]]\r\n```\r\n\r\n[[real.pdf|Read]]\r\n",
+        );
+        fs::write(&source, text).unwrap();
+        fs::write(root.path().join("sample.pdf"), "example").unwrap();
+        fs::write(root.path().join("real.pdf"), "document").unwrap();
+
+        let i = s.import_note("Work", &source).unwrap();
+        let expected = text.replace("[open](real.pdf)", "[open](../attachments/real.pdf)")
+            .replace("[[real.pdf|Read]]", "[[attachments/real.pdf|Read]]");
+        assert_eq!(fs::read_to_string(s.notes[i].path.as_ref().unwrap()).unwrap(), expected);
+        assert_eq!(s.notes[i].markdown(), expected);
+        assert_eq!(fs::read_to_string(&source).unwrap(), text);
+        assert_eq!(fs::read_to_string(dir.join(ATTACHMENTS).join("real.pdf")).unwrap(), "document");
+        assert!(!dir.join(ATTACHMENTS).join("sample.pdf").exists());
     }
 
     /// An Obsidian vault's embeds, `![[photo.png]]`: the pictures they find

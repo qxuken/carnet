@@ -280,17 +280,19 @@ impl Carnet {
                 |ui, i| {
                     if i >= order.len() {
                         let (path, title) = &unavailable[i - order.len()];
+                        let blocked = self.store.blocked_edits.contains(path);
+                        let status = if blocked { "Check file before syncing" } else { "Not available locally" };
                         ui.with_keyed(path.to_string_lossy().as_ref(), NodeSpec::column().grow_width().grow_height()
                             .pad_xy(14.0, 4.0).gap(3.0).radius(radius::CARD).main_align(Align::Center)
                             .bg(if unavailable_selected.as_ref() == Some(path) { t.accent_soft } else { Color::TRANSPARENT })
                             .selected(unavailable_selected.as_ref() == Some(path)).role(Role::ListItem)
                             .hover_bg(t.hover).on_click(Msg::OpenUnavailable { path: path.to_string_lossy().into_owned() })
-                            .label(title.as_str()).description("Not available locally"), |ui| {
+                            .label(title.as_str()).description(status), |ui| {
                                 ui.with(NodeSpec::row().gap(8.0).cross_align(Align::Center), |ui| {
-                                    icon(ui, Icon::Cloud, t.muted, 16.0, false);
+                                    if !blocked { icon(ui, Icon::Cloud, t.muted, 16.0, false); }
                                     ui.text(title, TextStyle::new(Type::UI.size).color(t.fg).ellipsis());
                                 });
-                                ui.text("Not available locally", TextStyle::new(Type::SMALL.size).color(t.muted));
+                                ui.text(status, TextStyle::new(Type::SMALL.size).color(t.muted));
                             });
                         return;
                     }

@@ -19,23 +19,30 @@
   import { carriesFiles, isMarkdownName } from './lib/files';
   import { stepKey, stepNote } from './lib/order';
   import { apple } from './lib/editor/links';
-  import { readRoute, type Route } from './lib/routes';
+  import { readRoute, recoveredAddress } from './lib/routes';
 
-  let route = $state<Route>({ kind: 'list' });
+  let hash = $state('');
+  const address = $derived(recoveredAddress(hash, sync.recovered, (key) => !!sync.source(key)));
+  const route = $derived(readRoute(address));
   let wide = $state(true);
   const current = $derived(route.kind === 'note' || route.kind === 'history' ? route.key : null);
 
-  function read(): Route {
-    return readRoute(location.hash);
-  }
+  // Keep the recovered note's address across the next reload, without
+  // adding an extra step to Back.
+  $effect(() => {
+    if (address !== hash && location.hash === hash) {
+      history.replaceState(history.state, '', address);
+      hash = address;
+    }
+  });
 
   onMount(() => {
     void sync.start();
     const mq = matchMedia('(min-width: 760px)');
     wide = mq.matches;
     mq.onchange = () => (wide = mq.matches);
-    route = read();
-    addEventListener('hashchange', () => (route = read()));
+    hash = location.hash;
+    addEventListener('hashchange', () => (hash = location.hash));
     addEventListener('keydown', stepKeys, true);
   });
 
@@ -179,6 +186,7 @@
   /// Removed with notes or files not sent: what they are, said plainly.
   const unsentWords = $derived.by(() => {
     const { notes, files } = sync.unsentCounts;
+    if (!notes && !files) return 'Check your other Carnet tabs for unsent changes before forgetting this browser.';
     const count = (n: number, one: string) => (n === 1 ? `1 ${one}` : `${n} ${one}s`);
     const what = [notes ? count(notes, 'note') : '', files ? count(files, 'file') : ''].filter(Boolean).join(' and ');
     const one = notes + files === 1;
@@ -239,7 +247,7 @@
     if (sync.phase !== 'setup') return;
     untrack(() => {
       if (location.hash) history.replaceState(null, '', location.pathname + location.search);
-      route = { kind: 'list' };
+      hash = '';
     });
   });
 </script>
@@ -262,7 +270,9 @@
     <div class="stopped">
       <p class="error" role="alert"><Icon name="warning" size={16} /> {sync.removed}</p>
       <p class="said">{unsentWords}</p>
-      <button onclick={() => void sync.downloadUnsent()}>Download what wasn’t sent</button>
+      {#if sync.unsentCounts.notes || sync.unsentCounts.files}
+        <button onclick={() => void sync.downloadUnsent()}>Download what wasn’t sent</button>
+      {/if}
       <button class="quiet" onclick={() => sync.forgetRemoved()}>Forget this browser</button>
     </div>
   </div>
@@ -272,7 +282,7 @@
       <div class="side" style:--side-w={wide ? `${sideW}px` : null}>
         <Library open={(key) => go(`note/${key}`)} {current} {create} bind:folder={shownFolder} bind:order />
         <footer>
-          <span class="status" class:ok={status.ok} role="status">
+          <span class="status" class:ok={status.ok} role="status" data-pending={sync.waiting + sync.filesWaiting}>
             <Icon name={status.icon} size={14} /> {status.text}
           </span>
           <button class:on={route.kind === 'settings'} onclick={() => go('settings')} aria-label="Settings" title="Settings"><Icon name="settings" size={18} /></button>
@@ -306,7 +316,10 @@
     {/if}
     {#if route.kind === 'note'}
       {@const key = route.key}
-      <main>
+      <main class="note-page">
+        {#if !wide && sync.error}
+          <p class="error" role="alert">{sync.error}</p>
+        {/if}
         {#key key}
           <Reader
             {key}
@@ -368,6 +381,8 @@
   .shell.resizing { cursor: ew-resize; user-select: none; }
   .side :global(aside) { flex: 1; min-height: 0; }
   main { flex: 1; min-width: 0; height: 100%; }
+  .note-page { display: flex; flex-direction: column; }
+  .note-page .error { padding-top: max(10px, env(safe-area-inset-top)); }
   main.none { display: grid; place-items: center; color: var(--faint); }
   footer { display: flex; align-items: center; justify-content: space-between; padding: 10px 18px; padding-bottom: max(10px, env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }
   footer button { display: inline-flex; padding: 6px; border: 0; background: none; color: var(--muted); border-radius: var(--radius); cursor: pointer; }

@@ -256,6 +256,10 @@ pub struct Notes {
     /// in. Such a note reaches the vault (and the other devices) with its
     /// first words; left blank, it's dropped.
     fresh: HashMap<String, String>,
+    /// Only a matching file id observed when this browser trashed the
+    /// note is eligible for immediate deletion. After a reload or a
+    /// remote deletion the regular desktop sweep can check it later.
+    trashed_files: HashMap<String, BTreeMap<String, String>>,
     /// Files put in here and not yet on the server, by id: every path
     /// each goes at (`attachments/…`; the same file put in twice is
     /// sent once and named at both) and its bytes. Offered once logged
@@ -305,26 +309,19 @@ impl Notes {
     /// With `state` as [`Notes::save`] left it (or none, the first time),
     /// brought up to this build's [`STATE`]. A newer build's is refused,
     /// for the page to say so rather than start again over it.
-    pub fn open(origin: &str, me: Me, name: &str, state: &[u8], peer: u64) -> Result<Notes, Newer> {
+    pub fn open(origin: &str, me: Me, name: &str, state: &[u8], peer: u64) -> Result<Notes, StateError> {
         let body = state_body(state)?;
         let mut rooms = Rooms { peer, docs: BTreeMap::new(), author: me.device.clone() };
         let mut kept = HashMap::new();
-        let mut cursor = 0;
-        let mut forgotten = String::new();
-        let mut b = body.as_deref().unwrap_or(&[]);
-        if let Some(c) = take(&mut b) {
-            cursor = c.try_into().map(u64::from_be_bytes).unwrap_or(0);
-            while let (Some(room), Some(bytes)) = (take(&mut b), take(&mut b)) {
-                if room == FORGOTTEN.as_bytes() {
-                    forgotten = String::from_utf8_lossy(bytes).into_owned();
-                    continue;
-                }
-                if let (Ok(room), Ok(doc)) = (std::str::from_utf8(room), NoteDoc::load(bytes, peer)) {
-                    doc.set_author(Some(&me.device));
-                    kept.insert(room.to_string(), (doc.version(), bytes.to_vec()));
-                    rooms.docs.insert(room.to_string(), doc);
-                }
-            }
+        let mut snapshot = Snapshot::default();
+        if let Some(body) = &body {
+            snapshot = read_snapshot(body, |room, bytes| {
+                let doc = NoteDoc::load(bytes, peer).ok()?;
+                doc.set_author(Some(&me.device));
+                kept.insert(room.to_string(), (doc.version(), bytes.to_vec()));
+                rooms.docs.insert(room.to_string(), doc);
+                Some(())
+            }).ok_or(StateError::Damaged)?;
         }
         let id = Identity {
             origin: origin.to_string(),
@@ -334,23 +331,80 @@ impl Notes {
             ring: me.ring.clone(),
             name: name.to_string(),
         };
-        let mut notes = Notes { session: Session::new(id, cursor), me, rooms, changed: BTreeSet::new(), vault_moved: false, layout: RefCell::new(None), vault_reads: Cell::new(0), files: Vec::new(), missing: Vec::new(), errors: Vec::new(), said: Vec::new(), summaries: RefCell::new(HashMap::new()), kept: RefCell::new(kept), fresh: HashMap::new(), uploads: HashMap::new(), offered: HashSet::new(), sending: HashSet::new(), reviving: HashMap::new(), held: None };
+        let mut notes = Notes { session: Session::new(id, snapshot.cursor), me, rooms, changed: BTreeSet::new(), vault_moved: false, layout: RefCell::new(None), vault_reads: Cell::new(0), files: Vec::new(), missing: Vec::new(), errors: Vec::new(), said: Vec::new(), summaries: RefCell::new(HashMap::new()), kept: RefCell::new(kept), fresh: HashMap::new(), trashed_files: HashMap::new(), uploads: HashMap::new(), offered: HashSet::new(), sending: HashSet::new(), reviving: HashMap::new(), held: None };
+        notes.restore_pending(snapshot.fresh, snapshot.forgotten);
+        notes.forget_gone();
+        Ok(notes)
+    }
+
+    fn restore_pending(&mut self, mut fresh: &[u8], forgotten: &str) {
+        // The first words may be waiting for replay. Only an unplaced
+        // draft can still be discarded when its editor closes.
+        while let (Some(key), Some(folder)) = (take(&mut fresh), take(&mut fresh)) {
+            let (Ok(key), Ok(folder)) = (std::str::from_utf8(key), std::str::from_utf8(folder)) else { continue };
+            if Key::parse(key).is_some()
+                && self.place(key).is_none()
+                && self.rooms.docs.get(key).is_some_and(|d| blank_draft(&d.text()))
+            {
+                self.fresh.insert(key.to_string(), folder.to_string());
+            }
+        }
         // Deleted forever, and files dropped, the server hasn't said
         // done: said again once in (`picture <id>`, as kept since only
         // pictures synced).
         for line in forgotten.lines() {
             match line.split_once(' ') {
-                Some(("room", room)) => notes.session.remove_room(room),
+                Some(("room", room)) => self.session.remove_room(room),
                 Some(("picture", id)) => {
                     if let Some(id) = unhex(id).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
-                        notes.session.drop_blobs(&[id]);
+                        self.session.drop_blobs(&[id]);
                     }
                 }
                 _ => {}
             }
         }
-        notes.forget_gone();
-        Ok(notes)
+    }
+
+    /// Merge another tab's durable edits without adopting its socket
+    /// cursor or its peer id. Stage only changed rooms, and reject the
+    /// entire snapshot if even the last room doesn't read.
+    pub fn merge_saved(&mut self, state: &[u8], rng: &mut impl Random) -> bool {
+        let Ok(Some(body)) = state_body(state) else { return false };
+        let mut incoming = BTreeMap::new();
+        let Some(snapshot) = read_snapshot(&body, |room, bytes| {
+            if self.kept.borrow().get(room).is_some_and(|(_, old)| old == bytes) { return Some(()); }
+            let doc = NoteDoc::load(bytes, self.rooms.peer).ok()?;
+            if let Some(local) = self.rooms.docs.get(room) {
+                if local.version() == doc.version() { return Some(()); }
+                doc.import(&local.updates()).ok()?;
+                if local.version() == doc.version() { return Some(()); }
+            }
+            doc.set_author(Some(&self.me.device));
+            incoming.insert(room.to_string(), doc);
+            Some(())
+        }) else { return false };
+        let mut changed: Vec<_> = incoming.keys().cloned().collect();
+        changed.sort_by_key(|room| room != vault::ROOM);
+        self.rooms.docs.append(&mut incoming);
+        self.restore_pending(snapshot.fresh, snapshot.forgotten);
+        self.forget_gone();
+        for room in changed {
+            if !self.rooms.docs.contains_key(&room) { continue; }
+            if self.place(&room).is_some() { self.fresh.remove(&room); }
+            if !self.fresh.contains_key(&room) {
+                self.session.saved(&room, &mut self.rooms, rng);
+                self.changed.insert(room);
+            }
+        }
+        true
+    }
+
+    /// A crash can leave a draft beside its saved edit. Another tab may
+    /// since have changed the current text, so consult the exact version.
+    pub fn has_edit(&self, key: &str, version: &str, text: &str) -> bool {
+        let Some(doc) = self.rooms.docs.get(key) else { return false };
+        let Some(v) = unhex(version).and_then(|b| Version::from_bytes(&b)) else { return false };
+        doc.text_at(&v).is_ok_and(|at| at == text)
     }
 
     /// Up to `most` docs changed since last kept made ready for
@@ -380,6 +434,7 @@ impl Notes {
         let mut out = header(STATE).to_vec();
         put(&mut out, &self.session.cursor().to_be_bytes());
         let mut kept = self.kept.borrow_mut();
+        let mut fresh = Vec::new();
         for (room, doc) in &self.rooms.docs {
             let v = doc.version();
             if kept.get(room).is_none_or(|(at, _)| *at != v) {
@@ -387,6 +442,14 @@ impl Notes {
             }
             put(&mut out, room.as_bytes());
             put(&mut out, &kept[room].1);
+            if let Some(folder) = self.fresh.get(room) {
+                put(&mut fresh, room.as_bytes());
+                put(&mut fresh, folder.as_bytes());
+            }
+        }
+        if !fresh.is_empty() {
+            put(&mut out, FRESH.as_bytes());
+            put(&mut out, &fresh);
         }
         let (rooms, ids) = self.session.pending_removals();
         if !rooms.is_empty() || !ids.is_empty() {
@@ -411,8 +474,13 @@ impl Notes {
     /// and the status, [`UNREACHABLE`], or anything else, as the page has
     /// it). A put that won't go however often it's tried says why.
     pub fn transferred(&mut self, id: BlobId, put: bool, result: Result<Vec<u8>, String>, rng: &mut impl Random) {
-        if put && let Err(e) = &result {
-            self.held = lasting(e).or(self.held);
+        if put {
+            // The HTTP request outlives the socket that gave its link.
+            // Only its own answer (or failure) ends it.
+            self.sending.remove(&id);
+            if let Err(e) = &result {
+                self.held = lasting(e).or(self.held);
+            }
         }
         self.session.transferred(id, put, result);
         self.take_events(rng);
@@ -516,12 +584,13 @@ impl Notes {
                 Event::LoggedIn => {
                     self.held = None;
                     self.offered.clear();
-                    self.sending.clear();
                     self.offer_again();
                 }
                 Event::BlobWanted(id) => {
                     self.offered.remove(&id);
+                    // A retry can leave two links on their way here.
                     if let Some((_, bytes)) = self.uploads.get(&id)
+                        && !self.sending.contains(&id)
                         && self.session.put_blob(bytes, rng)
                     {
                         self.sending.insert(id);
@@ -529,7 +598,6 @@ impl Notes {
                 }
                 Event::BlobStored(id) => {
                     self.offered.remove(&id);
-                    self.sending.remove(&id);
                     if let Some((paths, _)) = self.uploads.remove(&id) {
                         self.held = None;
                         let vault = self.rooms.doc(vault::ROOM);
@@ -553,7 +621,6 @@ impl Notes {
                 // once there's room; one asked for, the page is told of.
                 Event::BlobFailed(id) if self.uploads.contains_key(&id) => {
                     self.offered.remove(&id);
-                    self.sending.remove(&id);
                 }
                 Event::BlobFailed(id) => {
                     self.reviving.remove(&id);
@@ -722,11 +789,12 @@ impl Notes {
         let mut rooms: Vec<String> = self.session.waiting_rooms().map(str::to_string).collect();
         for room in before {
             let kept = self.rooms.docs.get(room).is_none_or(|d| self.session.is_kept(room, d));
-            if !kept && !rooms.contains(room) {
+            if !kept {
                 rooms.push(room.clone());
             }
         }
-        rooms.sort();
+        rooms.sort_unstable();
+        rooms.dedup();
         rooms
     }
 
@@ -877,7 +945,7 @@ impl Notes {
             }
             Some(_) => false,
             // Words, not a bare `# ` a new note starts with.
-            None if !merged.trim().trim_start_matches('#').trim().is_empty() => match self.fresh.remove(key) {
+            None if !blank_draft(&merged) => match self.fresh.remove(key) {
                 Some(folder) => vault.set_place(k, &Place { folder, name: wanted, pinned: false, trashed: false }),
                 None => false,
             },
@@ -906,6 +974,12 @@ impl Notes {
         key
     }
 
+    /// Where a new note will go with its first words, before it has a
+    /// place in the vault.
+    pub fn draft_folder(&self, key: &str) -> Option<String> {
+        self.fresh.get(key).cloned()
+    }
+
     /// A note made here and never written, dropped. False for any other.
     pub fn discard(&mut self, key: &str) -> bool {
         if self.fresh.remove(key).is_none() {
@@ -924,6 +998,7 @@ impl Notes {
                 self.summaries.borrow_mut().remove(&room);
                 self.kept.borrow_mut().remove(&room);
                 self.fresh.remove(&room);
+                self.trashed_files.remove(&room);
                 self.session.remove_room(&room);
                 self.changed.insert(room);
             }
@@ -945,49 +1020,61 @@ impl Notes {
         used
     }
 
-    /// Of `paths`, the files some version of a note here shows or links
-    /// to: one restored would again. Only notes whose history may hold
-    /// the file's name are read version by version.
-    fn shown_in_history(&self, paths: &std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
-        let mut shown = std::collections::BTreeSet::new();
-        if paths.is_empty() {
-            return shown;
+    /// Check actual versions before dropping the last reference. A
+    /// serialized CRDT need not contain a filename literally (compression,
+    /// separate edits and percent escapes). If a note hasn't arrived yet
+    /// or a version is unreadable, we cannot prove a file is unused.
+    fn shown_in_history(&self, paths: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut shown = BTreeSet::new();
+        if paths.is_empty() { return shown; }
+        let placed = self.placed();
+        if placed.notes.keys().any(|key| !self.rooms.docs.contains_key(&key.to_string())) {
+            return paths.clone();
         }
-        let names: Vec<&str> = paths.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
         let files = self.vault_files();
         for (room, d) in &self.rooms.docs {
-            if Key::parse(room).is_none() {
-                continue;
-            }
-            let bytes = d.to_bytes();
-            if !names.iter().any(|n| bytes.windows(n.len()).any(|w| w == n.as_bytes())) {
-                continue;
-            }
+            if Key::parse(room).is_none() { continue; }
             let folder = self.place(room).map(|p| p.folder).unwrap_or_default();
             for r in d.history() {
-                if let Ok(text) = d.text_at(&r.version) {
-                    shown.extend(doc::file_paths(&folder, &text, &files).into_iter().filter(|p| paths.contains(p)));
+                let Ok(text) = d.text_at(&r.version) else { return paths.clone() };
+                if !text.contains("](") && !text.contains("[[") { continue; }
+                let mut linked = doc::file_paths(&folder, &text, &files);
+                // Earlier versions can predate a folder move. Keep a
+                // possible root attachment even if the relative link
+                // would resolve elsewhere from the current folder.
+                if !folder.is_empty() || text.contains("../") {
+                    linked.extend(doc::file_paths("", &text.replace("../", ""), &files));
                 }
+                for path in linked {
+                    if let Some(original) = files.get(&path).filter(|p| paths.contains(*p)) {
+                        shown.insert(original.to_string());
+                    }
+                }
+                if shown.len() == paths.len() { return shown; }
             }
         }
         shown
     }
 
-    /// A note in Deleted, deleted forever: its history, here and on every
-    /// device, and its room on the server. The files it showed or linked
-    /// to, in any version, that no other note does now are dropped, for
-    /// the server to drop. False for a note not in Deleted.
+    fn linked_files(&self, key: &str, folder: &str) -> BTreeMap<String, String> {
+        let Some(d) = self.rooms.docs.get(key) else { return BTreeMap::new() };
+        let Some(vault) = self.rooms.docs.get(vault::ROOM) else { return BTreeMap::new() };
+        let mut ids = vault.files();
+        let files = doc::Files::new(ids.keys().cloned().collect::<Vec<_>>());
+        let paths = doc::file_paths(folder, &d.text(), &files);
+        ids.retain(|p, _| paths.contains(p));
+        ids
+    }
+
+    /// Delete a trashed note and its history on every device. A path in
+    /// an old revision alone cannot identify the file at that path now.
     pub fn delete_forever(&mut self, key: &str, rng: &mut impl Random) -> bool {
         let Some(k) = Key::parse(key) else { return false };
         let Some(place) = self.place(key).filter(|p| p.trashed) else { return false };
-        let mut shown = std::collections::BTreeSet::new();
-        let files = self.vault_files();
-        if let Some(d) = self.rooms.docs.get(key) {
-            shown.extend(doc::file_paths(&place.folder, &d.text(), &files));
-            for r in d.history() {
-                if let Ok(old) = d.text_at(&r.version) {
-                    shown.extend(doc::file_paths(&place.folder, &old, &files));
-                }
+        let mut shown = BTreeSet::new();
+        if let Some(before) = self.trashed_files.remove(key).filter(|m| !m.is_empty()) {
+            for (path, id) in self.linked_files(key, &place.folder) {
+                if before.get(&path) == Some(&id) { shown.insert(path); }
             }
         }
         self.rooms.doc(vault::ROOM).set_gone(k);
@@ -1028,6 +1115,12 @@ impl Notes {
         if !trashed && !p.folder.is_empty() && !vault.folders().contains(&p.folder) {
             let (parent, name) = (vault::parent_of(&p.folder), vault::leaf_of(&p.folder));
             let _ = vault.make_folder(parent, name);
+        }
+        if trashed {
+            let files = self.linked_files(key, &p.folder);
+            self.trashed_files.insert(key.to_string(), files);
+        } else {
+            self.trashed_files.remove(key);
         }
         self.session.saved(vault::ROOM, &mut self.rooms, rng);
         true
@@ -1188,28 +1281,28 @@ impl Notes {
     /// A name for a note in `folder`: `stem`, or `stem 2` and on, past
     /// the names its other notes have, case aside, as the desktop finds a
     /// free file name (`free_path`).
-    fn note_name_free(&self, folder: &str, stem: &str) -> String {
-        self.note_name_free_except(folder, stem, None)
+    fn note_name_free_except(&self, folder: &str, stem: &str, except: Option<Key>) -> String {
+        Self::free_name(stem, &self.taken_names(folder, except))
     }
 
-    fn note_name_free_except(&self, folder: &str, stem: &str, except: Option<Key>) -> String {
+    fn taken_names(&self, folder: &str, except: Option<Key>) -> HashSet<String> {
         let placed = self.placed();
-        let taken: HashSet<String> =
-            placed.notes.iter().filter(|(k, p)| Some(**k) != except && !p.trashed && p.folder == folder && !placed.gone.contains(*k)).map(|(_, p)| p.name.to_lowercase()).collect();
+        placed.notes.iter().filter(|(k, p)| Some(**k) != except && !p.trashed && p.folder == folder && !placed.gone.contains(*k)).map(|(_, p)| p.name.to_lowercase()).collect()
+    }
+
+    fn free_name(stem: &str, taken: &HashSet<String>) -> String {
         (1..).map(|n| if n == 1 { stem.to_string() } else { format!("{stem} {n}") }).find(|n| !taken.contains(&n.to_lowercase())).expect("a free name")
     }
 
-    /// A note with `text`, put in `folder` under `name` (or the next one
-    /// free there), on every device: the vault first, so the others learn
+    /// A note with `text`, put in `folder` under a free `name`, on every device: the vault first, so the others learn
     /// where it goes before its words come. Its key.
-    fn place_new(&mut self, folder: &str, name: &str, text: &str, origin: Origin, rng: &mut impl Random) -> String {
+    fn place_new(&mut self, folder: &str, name: String, text: &str, origin: Origin, rng: &mut impl Random) -> String {
         self.gone_now();
         let key = Key::random();
         let room = key.to_string();
         let d = self.rooms.made();
         d.record(text, origin);
         self.rooms.docs.insert(room.clone(), d);
-        let name = self.note_name_free(folder, name);
         let vault = self.rooms.doc(vault::ROOM);
         // Its folder gone meanwhile (on another device): made again, as a
         // note put back into one is.
@@ -1230,17 +1323,29 @@ impl Notes {
     /// one's name and the path it was put at), rewritten to find them
     /// ([`crate::import::brought`]). Its key; or why not, in words.
     pub fn import_note(&mut self, folder: &str, file: &str, text: &str, brought: &[(String, String)], rng: &mut impl Random) -> Result<String, String> {
-        if text.is_empty() {
-            return Err("there's nothing in it".into());
-        }
-        if text.len() as u64 > IMPORT_MOST {
-            return Err("it's too big to be a note".into());
-        }
-        let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
-        let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
-        let stem = if name::is_plain_name(stem) { stem.to_string() } else { name::slug(stem) };
-        let text = crate::import::brought(text, folder, brought);
-        Ok(self.place_new(folder, &stem, &text, Origin::Import, rng))
+        self.import_notes(folder, [(file, text)], brought, rng).pop().expect("one file")
+    }
+
+    /// Reserve names as the drop is processed, reading the folder once.
+    /// Keep the result for each file in order, including refusals.
+    pub fn import_notes<'a>(&mut self, folder: &str, files: impl IntoIterator<Item = (&'a str, &'a str)>, brought: &[(String, String)], rng: &mut impl Random) -> Vec<Result<String, String>> {
+        self.gone_now();
+        let mut taken = self.taken_names(folder, None);
+        files.into_iter().map(|(file, text)| {
+            if text.is_empty() {
+                return Err("there's nothing in it".into());
+            }
+            if text.len() as u64 > IMPORT_MOST {
+                return Err("it's too big to be a note".into());
+            }
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+            let stem = if name::is_plain_name(stem) { stem.to_string() } else { name::slug(stem) };
+            let name = Self::free_name(&stem, &taken);
+            taken.insert(name.to_lowercase());
+            let text = crate::import::brought(text, folder, brought);
+            Ok(self.place_new(folder, name, &text, Origin::Import, rng))
+        }).collect()
     }
 
     /// The welcome note asked for again (Settings' "Add the getting-started
@@ -1259,7 +1364,8 @@ impl Notes {
             return room.clone();
         }
         drop(placed);
-        self.place_new("", carnet_core::welcome::TITLE, md, Origin::Save, rng)
+        let name = self.note_name_free_except("", carnet_core::welcome::TITLE, None);
+        self.place_new("", name, md, Origin::Save, rng)
     }
 
     /// A file put in here at `path`, to go to the server and then the
@@ -1547,32 +1653,69 @@ fn header(layout: u32) -> [u8; 4] {
     [b'C', b'R', b'S', b'0' + layout as u8]
 }
 
-/// Saved state from a newer build than this one, with a layout this one
-/// doesn't know: not opened, so not saved over either.
+/// Never silently start over a browser's only copy of offline work.
 #[derive(Debug, PartialEq)]
-pub struct Newer(pub u32);
+pub enum StateError {
+    Newer(u32),
+    Damaged,
+}
 
-impl std::fmt::Display for Newer {
+impl std::fmt::Display for StateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // As web/src/lib/db.ts says it of the database.
-        f.write_str("The notes kept in this browser were saved by a newer Carnet. Reload the page to get it.")
+        f.write_str(match self {
+            Self::Newer(_) => "The notes kept in this browser were saved by a newer Carnet. Reload the page to get it.",
+            Self::Damaged => "Carnet couldn’t read this browser’s notes. The saved copy has been left untouched.",
+        })
     }
 }
 
-/// What follows `state`'s header, in this build's layout: `None` for none
-/// (the first time) or bytes that don't read, which start again.
-pub fn state_body(state: &[u8]) -> Result<Option<Vec<u8>>, Newer> {
-    let Some((&[b'C', b'R', b'S', n], body)) = state.split_first_chunk::<4>() else { return Ok(None) };
-    let Some(layout) = n.checked_sub(b'0').map(u32::from).filter(|l| *l >= 1) else { return Ok(None) };
+/// What follows the header. Only a first start has no state.
+pub fn state_body(state: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+    if state.is_empty() { return Ok(None); }
+    let Some((&[b'C', b'R', b'S', n], body)) = state.split_first_chunk::<4>() else { return Err(StateError::Damaged) };
+    let layout = n.checked_sub(b'0').map(u32::from).filter(|l| *l >= 1).ok_or(StateError::Damaged)?;
     if layout > STATE {
-        return Err(Newer(layout));
+        return Err(StateError::Newer(layout));
     }
-    Ok(STATE_UPGRADES[layout as usize - 1..].iter().try_fold(body.to_vec(), |b, step| step(b)))
+    let bytes = STATE_UPGRADES[layout as usize - 1..].iter()
+        .try_fold(body.to_vec(), |b, step| step(b)).ok_or(StateError::Damaged)?;
+    Ok(Some(bytes))
+}
+
+#[derive(Default)]
+struct Snapshot<'a> {
+    cursor: u64,
+    fresh: &'a [u8],
+    forgotten: &'a str,
+}
+
+/// Opening and merging both require complete records all the way to EOF.
+fn read_snapshot(mut body: &[u8], mut room: impl FnMut(&str, &[u8]) -> Option<()>) -> Option<Snapshot<'_>> {
+    let cursor = u64::from_be_bytes(take(&mut body)?.try_into().ok()?);
+    let mut snapshot = Snapshot { cursor, ..Snapshot::default() };
+    while !body.is_empty() {
+        let key = std::str::from_utf8(take(&mut body)?).ok()?;
+        let bytes = take(&mut body)?;
+        match key {
+            FRESH => snapshot.fresh = bytes,
+            FORGOTTEN => snapshot.forgotten = std::str::from_utf8(bytes).ok()?,
+            _ => room(key, bytes)?,
+        }
+    }
+    Some(snapshot)
 }
 
 /// Where [`Notes::save`] keeps what the server is still to be told of
 /// things gone: beside the docs, under a name no room has.
 const FORGOTTEN: &str = "~forgotten";
+
+/// Optional room and folder pairs for drafts. As with `~forgotten`, an
+/// older reader skips this record because its bytes aren't a Loro doc.
+const FRESH: &str = "~fresh";
+
+fn blank_draft(text: &str) -> bool {
+    text.trim().trim_start_matches('#').trim().is_empty()
+}
 
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()

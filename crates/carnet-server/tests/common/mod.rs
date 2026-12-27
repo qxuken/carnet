@@ -366,7 +366,10 @@ pub fn bucket(name: &str) -> Option<(carnet_server::s3::S3Blobs, carnet_server::
     };
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("CARNET_TEST_S3 needs {k}"));
     let base = S3Config { url: url.clone(), region: "us-east-1".into(), key: env("CARNET_S3_ACCESS_KEY"), secret: env("CARNET_S3_SECRET_KEY"), virtual_host: false, ca: None };
-    S3Blobs::new(&base).unwrap().make_bucket().unwrap();
+    // Concurrent initial creation can leave the first LIST on a new
+    // bucket racing its setup. Only provision once per test binary.
+    static READY: std::sync::Once = std::sync::Once::new();
+    READY.call_once(|| S3Blobs::new(&base).unwrap().make_bucket().unwrap());
     let config = S3Config { url: format!("{}/{name}-{}", url.trim_end_matches('/'), std::process::id()), ..base };
     let s3 = S3Blobs::new(&config).unwrap();
     empty(&s3, &config);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { noteAddress, readRoute } from './routes';
+import { noteAddress, readRoute, recoveredAddress } from './routes';
 
 describe('note links in the app address', () => {
   it('opens a note with its encoded section intact, including on reload or Back', () => {
@@ -16,5 +16,16 @@ describe('note links in the app address', () => {
     expect(readRoute('#settings')).toEqual({ kind: 'settings' });
     expect(readRoute('#')).toEqual({ kind: 'list' });
     expect(readRoute('#not-an-app-route')).toEqual({ kind: 'list' });
+  });
+
+  it('follows the recovered note on Back without redirecting other pages', () => {
+    const recovered = new Map([['ab', 'c0de']]);
+    for (const suffix of ['', '/edit', '/history', '?section=a%2Bb']) {
+      expect(recoveredAddress(`#note/ab${suffix}`, recovered, () => false)).toBe(`#note/c0de${suffix}`);
+      expect(recoveredAddress(`#note/ab${suffix}`, recovered, () => true)).toBe(`#note/ab${suffix}`);
+    }
+    for (const hash of ['#note/abcd/new', '#note/c0de/edit', '#settings', '#']) {
+      expect(recoveredAddress(hash, recovered, () => false)).toBe(hash);
+    }
   });
 });

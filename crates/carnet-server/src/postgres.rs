@@ -301,6 +301,16 @@ fn uint(n: i64) -> u64 {
 struct Conn {
     client: Client,
     prepared: HashMap<&'static str, Statement>,
+    role: Role,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Target,
+    /// This connection owns a session lock. Reconnecting would let it
+    /// write after a different migration has already taken over.
+    Migrating,
+    Serving,
 }
 
 impl Conn {
@@ -401,8 +411,25 @@ impl Postgres {
             Some(_) => false,
         };
         if gone {
-            let client = self.config.connect(self.tls.clone()).map_err(failed)?;
-            *c = Some(Conn { client, prepared: HashMap::new() });
+            let role = c.as_ref().map_or(Role::Target, |c| c.role);
+            if role == Role::Migrating {
+                return Err(Failed("postgres: lost migration connection. Restart the migration".into()));
+            }
+            let mut client = self.config.connect(self.tls.clone()).map_err(failed)?;
+            if role == Role::Serving {
+                let mut tx = client.transaction().map_err(failed)?;
+                let ready = tx.query_one(
+                    "SELECT version = $1 AND EXISTS (SELECT FROM opened WHERE what = 'server')
+                         AND NOT EXISTS (SELECT FROM opened WHERE what = 'migrating')
+                     FROM carnet_schema WHERE one = 1", &[&(SCHEMA.len() as i32)]
+                ).map_err(failed)?.get::<_, bool>(0);
+                if !ready {
+                    return Err(Failed("postgres: database changed during disconnect. Check the restore and restart the server".into()));
+                }
+                Self::check_schema(&mut tx)?;
+                tx.commit().map_err(failed)?;
+            }
+            *c = Some(Conn { client, prepared: HashMap::new(), role });
         }
         Ok(RefMut::map(c, |c| c.as_mut().expect("just made")))
     }
@@ -421,19 +448,95 @@ impl Postgres {
         .map_err(failed)?;
         let v: i32 = tx.query_one("SELECT version FROM carnet_schema WHERE one = 1", &[]).map_err(failed)?.get(0);
         let known = SCHEMA.len() as i32;
+        if v < 0 {
+            return Err(Failed(format!("postgres: invalid schema version {v}")));
+        }
         if v > known {
             return Err(Failed(format!("a database from a newer carnet-server (schema {v}, this reads {known})")));
         }
         for step in &SCHEMA[v as usize..] {
             tx.batch_execute(step).map_err(failed)?;
         }
+        Self::check_schema(&mut tx)?;
         tx.execute("UPDATE carnet_schema SET version = $1 WHERE one = 1", &[&known]).map_err(failed)?;
         tx.commit().map_err(failed)
     }
 
+    fn check_schema(tx: &mut Transaction<'_>) -> Result<(), Failed> {
+        // A restore can stop after loading the version and data, before
+        // installing the triggers. Check the tables and enabled counters
+        // in the catalog, without scanning any account's records.
+        tx.batch_execute(
+            "SELECT 'accounts'::regclass, 'invites'::regclass, 'devices'::regclass, 'rekeys'::regclass,
+                    'removed'::regclass, 'log'::regclass, 'recovery'::regclass, 'passwords'::regclass,
+                    'passkeys'::regclass, 'opened'::regclass",
+        ).map_err(failed)?;
+        let counters: i64 = tx.query_one(
+            "SELECT COUNT(*) FROM pg_trigger WHERE tgenabled IN ('O', 'A') AND (
+                (tgrelid = 'records'::regclass AND tgname IN ('records_in', 'records_out', 'records_moved')) OR
+                (tgrelid = 'bases'::regclass AND tgname IN ('bases_in', 'bases_out', 'bases_moved')) OR
+                (tgrelid = 'rooms'::regclass AND tgname = 'rooms_kept'))", &[]
+        ).map_err(failed)?.get(0);
+        if counters != 7 {
+            return Err(Failed("postgres: missing or disabled room counters. Finish restoring the database before starting".into()));
+        }
+        Ok(())
+    }
+
     fn opened(&self, what: &str) -> Result<(), Failed> {
         let mut c = self.conn()?;
-        c.client.execute("INSERT INTO opened (at, what) VALUES ($1, $2)", &[&int(now()), &what]).map(|_| ()).map_err(failed)
+        let mut tx = c.client.transaction().map_err(failed)?;
+        // Serialize the check and the marker with begin_migration.
+        tx.query_one("SELECT version FROM carnet_schema WHERE one = 1 FOR UPDATE", &[]).map_err(failed)?;
+        if tx.query_one("SELECT EXISTS (SELECT FROM opened WHERE what = 'migrating')", &[]).map_err(failed)?.get(0) {
+            return Err(Failed("postgres: incomplete migration. Run migrate again before starting the server".into()));
+        }
+        tx.execute("INSERT INTO opened (at, what) VALUES ($1, $2)", &[&int(now()), &what]).map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        c.role = Role::Serving;
+        Ok(())
+    }
+
+    /// Keep a durable marker across the individual account commits and
+    /// file verification. The advisory lock is per schema and disappears
+    /// on disconnect, so another run can safely resume after a crash.
+    pub fn begin_migration(&self) -> Result<(), Failed> {
+        let mut c = self.conn()?;
+        if c.role == Role::Migrating {
+            return Err(Failed("postgres: migration in progress".into()));
+        }
+        let mut tx = c.client.transaction().map_err(failed)?;
+        tx.query_one("SELECT version FROM carnet_schema WHERE one = 1 FOR UPDATE", &[]).map_err(failed)?;
+        if tx.query_one("SELECT EXISTS (SELECT FROM opened WHERE what = 'server')", &[]).map_err(failed)?.get(0) {
+            return Err(Failed("a server has run on this database. Migrate into an empty database".into()));
+        }
+        if !tx.query_one("SELECT pg_try_advisory_lock(4381002, 'carnet_schema'::regclass::oid::int)", &[]).map_err(failed)?.get::<_, bool>(0) {
+            return Err(Failed("postgres: migration in progress".into()));
+        }
+        tx.execute(
+            "INSERT INTO opened (at, what) SELECT $1, 'migrating' WHERE NOT EXISTS (SELECT FROM opened WHERE what = 'migrating')",
+            &[&int(now())],
+        ).map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        c.role = Role::Migrating;
+        Ok(())
+    }
+
+    /// Only the original connection can clear the marker after a
+    /// successful verification. Closing it also releases the session lock.
+    pub fn finish_migration(&self) -> Result<(), Failed> {
+        let mut c = self.conn()?;
+        if c.role != Role::Migrating {
+            return Err(Failed("postgres: no migration held by this connection".into()));
+        }
+        let mut tx = c.client.transaction().map_err(failed)?;
+        if tx.execute("DELETE FROM opened WHERE what = 'migrating'", &[]).map_err(failed)? != 1 {
+            return Err(Failed("postgres: missing or duplicate migration marker".into()));
+        }
+        tx.commit().map_err(failed)?;
+        drop(c);
+        self.conn.borrow_mut().take();
+        Ok(())
     }
 
     /// Whether a server has opened it to serve: what it holds is newer
@@ -666,6 +769,17 @@ impl Postgres {
         tx.commit().map_err(failed)
     }
 
+    /// A failed read or malformed row must fail verification even when
+    /// the source had no invitations.
+    pub fn checked_invites(&self) -> Result<Vec<InviteRow>, Failed> {
+        let mut c = self.conn()?;
+        let st = c.st("SELECT hash, owner, expires FROM invites ORDER BY expires, hash")?;
+        c.client.query(&st, &[]).map_err(failed)?.iter().map(|r| {
+            let hash = r.get::<_, Vec<u8>>(0).try_into().map_err(|_| Failed("postgres: invalid invitation hash".into()))?;
+            Ok((hash, r.get(1), uint(r.get(2))))
+        }).collect()
+    }
+
     fn account_known(tx: &mut Transaction<'_>, st: &Statement, account: &[u8]) -> Result<(), Failed> {
         match tx.query_opt(st, &[&account]).map_err(failed)? {
             Some(_) => Ok(()),
@@ -702,6 +816,10 @@ impl Drop for Postgres {
 /// The account's `seq` one more, in `tx`: the new one.
 const NEXT_SEQ: &str = "UPDATE accounts SET seq = seq + 1 WHERE id = $1 RETURNING seq";
 const ACCOUNT: &str = "SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE";
+const CHANGED: &str = "SELECT room, MAX(seq) AS newest FROM (
+                     SELECT room, seq FROM records WHERE account = $1 AND shelved_by = 0
+                     UNION ALL SELECT room, seq FROM bases WHERE account = $1 AND shelved_by = 0) AS live
+                 GROUP BY room HAVING MAX(seq) > $2 ORDER BY newest, room";
 
 fn next_seq(tx: &mut Transaction<'_>, st: &Statement, account: &[u8]) -> Result<i64, Failed> {
     tx.query_opt(st, &[&account]).map_err(failed)?.map(|r| r.get(0)).ok_or_else(|| Failed("no such account".into()))
@@ -709,14 +827,29 @@ fn next_seq(tx: &mut Transaction<'_>, st: &Statement, account: &[u8]) -> Result<
 
 impl Storage for Postgres {
     fn device(&self, account: &[u8], device: &[u8]) -> Option<Device> {
-        self.read(None, |c| {
-            let st = c.st("SELECT public, revoked, card, seen FROM devices WHERE account = $1 AND id = $2")?;
-            let row = c.client.query_opt(&st, &[&account, &device]).map_err(failed)?;
-            Ok(row.and_then(|r| {
-                let public: Vec<u8> = r.get(0);
-                Some(Device { public: public.try_into().ok()?, revoked: r.get(1), card: r.get(2), seen: uint(r.get(3)) })
-            }))
-        })
+        self.checked_device(account, device).unwrap_or(None)
+    }
+
+    fn checked_device(&self, account: &[u8], device: &[u8]) -> Result<Option<Device>, Failed> {
+        let mut c = self.conn()?;
+        let st = c.st("SELECT public, revoked, card, seen FROM devices WHERE account = $1 AND id = $2")?;
+        let Some(r) = c.client.query_opt(&st, &[&account, &device]).map_err(failed)? else { return Ok(None) };
+        let public = r.get::<_, Vec<u8>>(0).try_into().map_err(|_| Failed("postgres: invalid device key".into()))?;
+        Ok(Some(Device { public, revoked: r.get(1), card: r.get(2), seen: uint(r.get(3)) }))
+    }
+
+    fn login_feed(&self, account: &[u8], device: &[u8], since: u64) -> Result<crate::storage::LoginFeed, Failed> {
+        let mut c = self.conn()?;
+        let feed = c.st(
+            "SELECT seq, ARRAY(SELECT sealed FROM rekeys WHERE account = $1 AND device = $2 ORDER BY epoch)
+             FROM accounts WHERE id = $1"
+        )?;
+        let changes = c.st(CHANGED)?;
+        let mut tx = c.client.build_transaction().read_only(true).isolation_level(postgres::IsolationLevel::RepeatableRead).start().map_err(failed)?;
+        let row = tx.query_one(&feed, &[&account, &device]).map_err(failed)?;
+        let changed = tx.query(&changes, &[&account, &int(since)]).map_err(failed)?.iter().map(|r| (r.get(0), uint(r.get(1)))).collect();
+        tx.commit().map_err(failed)?;
+        Ok(crate::storage::LoginFeed { seq: uint(row.get(0)), changed, rekeys: row.get(1) })
     }
 
     fn devices(&self, account: &[u8]) -> Vec<(Vec<u8>, Device)> {
@@ -913,12 +1046,7 @@ impl Storage for Postgres {
 
     fn changed_since(&self, account: &[u8], seq: u64) -> Vec<(String, u64)> {
         self.read(Vec::new(), |c| {
-            let st = c.st(
-                "SELECT room, MAX(seq) AS newest FROM (
-                     SELECT room, seq FROM records WHERE account = $1 AND shelved_by = 0
-                     UNION ALL SELECT room, seq FROM bases WHERE account = $1 AND shelved_by = 0) AS live
-                 GROUP BY room HAVING MAX(seq) > $2 ORDER BY newest, room",
-            )?;
+            let st = c.st(CHANGED)?;
             Ok(c.client.query(&st, &[&account, &int(seq)]).map_err(failed)?.iter().map(|r| (r.get(0), uint(r.get(1)))).collect())
         })
     }
@@ -964,20 +1092,21 @@ impl Storage for Postgres {
     }
 
     fn roll_back(&mut self, account: &[u8], room: &str) -> Result<bool, Failed> {
-        let Some(b) = self.base(account, room).filter(|b| b.undoable) else { return Ok(false) };
         self.write(
             &[
                 // The account first, as every write to its rooms takes it:
                 // the room's count after, in that order, never the other.
                 ACCOUNT,
-                "DELETE FROM bases WHERE account = $1 AND seq = $2",
+                // Purge may have expired the shelf while we waited for
+                // the account. Test undoability on the row we remove.
+                "DELETE FROM bases WHERE account = $1 AND room = $2 AND shelved_by = 0 AND undoable RETURNING seq",
                 "UPDATE bases SET shelved_by = 0, shelved_at = 0 WHERE account = $1 AND shelved_by = $2 AND room = $3",
                 "UPDATE records SET shelved_by = 0, shelved_at = 0 WHERE account = $1 AND shelved_by = $2 AND room = $3",
             ],
             |tx, st| {
-                let seq = int(b.seq);
                 Self::account_known(tx, &st[0], account)?;
-                tx.execute(&st[1], &[&account, &seq]).map_err(failed)?;
+                let Some(row) = tx.query_opt(&st[1], &[&account, &room]).map_err(failed)? else { return Ok(false) };
+                let seq: i64 = row.get(0);
                 tx.execute(&st[2], &[&account, &seq, &room]).map_err(failed)?;
                 tx.execute(&st[3], &[&account, &seq, &room]).map_err(failed)?;
                 Ok(true)
@@ -1087,10 +1216,18 @@ impl Storage for Postgres {
     }
 
     fn accounts(&self) -> usize {
-        self.read(0, |c| {
-            let st = c.st("SELECT COUNT(*) FROM accounts")?;
-            Ok(c.client.query_one(&st, &[]).map_err(failed)?.get::<_, i64>(0) as usize)
-        })
+        self.checked_accounts().unwrap_or_default()
+    }
+
+    fn checked_accounts(&self) -> Result<usize, Failed> {
+        let mut c = self.conn()?;
+        let st = c.st("SELECT COUNT(*) FROM accounts")?;
+        Ok(c.client.query_one(&st, &[]).map_err(failed)?.get::<_, i64>(0) as usize)
+    }
+
+    fn has_passwords(&self) -> Result<bool, Failed> {
+        let mut c = self.conn()?;
+        Ok(c.client.query_one("SELECT EXISTS (SELECT FROM passwords)", &[]).map_err(failed)?.get(0))
     }
 
     fn add_account(&mut self, account: &[u8], owner: bool) -> Result<(), Failed> {
@@ -1116,15 +1253,7 @@ impl Storage for Postgres {
     }
 
     fn invites(&self) -> Vec<([u8; 32], bool, u64)> {
-        self.read(Vec::new(), |c| {
-            let st = c.st("SELECT hash, owner, expires FROM invites ORDER BY expires, hash")?;
-            Ok(c.client
-                .query(&st, &[])
-                .map_err(failed)?
-                .iter()
-                .filter_map(|r| Some((<[u8; 32]>::try_from(r.get::<_, Vec<u8>>(0)).ok()?, r.get(1), uint(r.get(2)))))
-                .collect())
-        })
+        self.checked_invites().unwrap_or_default()
     }
 
     fn find_invite(&self, hash: [u8; 32]) -> Option<(bool, u64)> {

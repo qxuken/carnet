@@ -34,7 +34,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use carnet_sync::wire::{decode_vv, encode_vv};
 
 use crate::rows::{AccountRows, BaseRow, DeviceRow, InviteRow, PasskeyRow, PasswordRow, RecordRow, RecoveryRow, RekeyRow};
-use crate::storage::{Base, Device, Failed, Live, Logged, PasskeySlot, PasswordSlot, Shelf, Span, Storage, covers};
+use crate::storage::{Base, Device, Failed, Live, Logged, LoginFeed, PasskeySlot, PasswordSlot, Shelf, Span, Storage, covers};
 
 /// A file as a database kept it: its id, its sealed bytes.
 pub type Kept = ([u8; 32], Vec<u8>);
@@ -347,11 +347,24 @@ pub struct Sharded {
 impl Sharded {
     /// The databases in `data`: the directory made if it is not there.
     pub fn open(data: &Path) -> Result<Self, Failed> {
+        Self::open_for(data, None)
+    }
+
+    /// The server knows which attachment store it is about to use.
+    pub fn open_for(data: &Path, bucket: Option<bool>) -> Result<Self, Failed> {
+        crate::backup::activate(data, bucket)?;
         // Its own user's alone (`private.rs`): the folders, and each
         // database before its WAL is made.
         crate::private::data_dir(data).map_err(|e| Failed(e.to_string()))?;
         crate::private::dir(&data.join("accounts")).map_err(|e| Failed(e.to_string()))?;
         let path = Self::directory_path(data);
+        if !path.try_exists().map_err(io_failed)? || std::fs::metadata(&path).map_err(io_failed)?.len() == 0 {
+            for entry in std::fs::read_dir(data.join("accounts")).map_err(io_failed)? {
+                if entry.map_err(io_failed)?.path().extension().is_some_and(|ext| ext == "db") {
+                    return Err(Failed("missing or empty carnet.db beside existing accounts. Restore the matching catalog".into()));
+                }
+            }
+        }
         let directory = Connection::open(&path).map_err(failed)?;
         crate::private::file(&path).map_err(|e| Failed(e.to_string()))?;
         prepare(&directory, DIRECTORY)?;
@@ -371,17 +384,7 @@ impl Sharded {
     /// The files still kept in `account`'s database, taken out: they
     /// live as files now (`blobs::BlobFiles`), and are moved there once.
     pub fn take_blobs(&self, account: &[u8]) -> Result<Vec<Kept>, Failed> {
-        self.with(account, |db| -> Result<Vec<Kept>, Failed> {
-            let mut q = db.prepare("SELECT id, bytes FROM blobs").map_err(failed)?;
-            let rows = q
-                .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))
-                .map_err(failed)?
-                .flatten()
-                .filter_map(|(id, b)| Some((<[u8; 32]>::try_from(id).ok()?, b)))
-                .collect();
-            Ok(rows)
-        })?
-        .unwrap_or(Ok(Vec::new()))
+        self.with(account, legacy_files)?.unwrap_or(Ok(Vec::new())).map_err(failed)
     }
 
     /// Those files gone from the database, once they're on disk.
@@ -398,16 +401,20 @@ impl Sharded {
         Some(data.join("accounts").join(file_name(account)?))
     }
 
-    fn known(&self, account: &[u8]) -> bool {
+    fn known(&self, account: &[u8]) -> Result<bool, Failed> {
         self.directory
             .query_row("SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ?1)", params![account], |r| r.get(0))
-            .unwrap_or(false)
+            .map_err(failed)
     }
 
     /// `f` on `account`'s database, opened (and cached) if it is not.
     /// `None` for an account the directory does not have: then nothing is
     /// opened, and nothing made.
     fn with<T>(&self, account: &[u8], f: impl FnOnce(&Connection) -> T) -> Result<Option<T>, Failed> {
+        self.access(account, false, f)
+    }
+
+    fn access<T>(&self, account: &[u8], creating: bool, f: impl FnOnce(&Connection) -> T) -> Result<Option<T>, Failed> {
         let now = self.clock.get() + 1;
         self.clock.set(now);
         let mut open = self.open.borrow_mut();
@@ -415,13 +422,23 @@ impl Sharded {
             entry.1 = now;
             return Ok(Some(f(&entry.0)));
         }
-        if !self.known(account) {
+        if !self.known(account)? {
             return Ok(None);
         }
         let db = match &self.place {
             Place::Disk(data) => {
                 let path = Self::account_path(data, account).ok_or_else(|| Failed("an account id past 64 bytes".into()))?;
-                let db = Connection::open(&path).map_err(failed)?;
+                let db = if creating {
+                    Connection::open(&path).map_err(failed)?
+                } else {
+                    // A partial restore can have a catalog but no account
+                    // file. Never manufacture a blank history in its place.
+                    let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                        .map_err(|e| Failed(format!("{}: {e}", path.display())))?;
+                    db.query_row("SELECT seq FROM meta WHERE one = 1", [], |r| r.get::<_, i64>(0))
+                        .map_err(|e| Failed(format!("{}: {e}", path.display())))?;
+                    db
+                };
                 crate::private::file(&path).map_err(|e| Failed(e.to_string()))?;
                 db
             }
@@ -467,7 +484,7 @@ impl Sharded {
     }
 
     /// Every database copied into the folder `to`, laid out as the data
-    /// folder is (`VACUUM INTO`: consistent while the server runs).
+    /// folder is. Each `VACUUM INTO` snapshots one database independently.
     /// Returns how many accounts went. What it makes is the server's
     /// user's alone, as the data folder is (`private.rs`): the folders
     /// `0700`, each file `0600`, made so before anything is written to it.
@@ -480,40 +497,116 @@ impl Sharded {
     /// means (a folder of them, if any, is from before, and left out).
     pub fn backup_with(&self, to: &Path, files: bool) -> Result<usize, Failed> {
         let Place::Disk(data) = &self.place else { return Err(Failed("nothing on disk to back up".into())) };
-        let io = |e: std::io::Error| Failed(e.to_string());
-        crate::private::dir(&to.join("accounts")).map_err(io)?;
-        let into = |db: &Connection, path: PathBuf| -> Result<(), Failed> {
-            // Made empty, its user's alone, for `VACUUM INTO` to fill (it
-            // takes an empty file): never there for a moment as SQLite
-            // would make it, open to whoever the umask lets.
-            match crate::private::create().truncate(false).create_new(true).open(&path) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Failed(format!("{} is there already", path.display()))),
-                Err(e) => return Err(io(e)),
-            }
-            let name = path.to_str().ok_or_else(|| Failed("a backup path that is not UTF-8".into()))?.to_string();
-            db.execute("VACUUM INTO ?1", params![name]).map(|_| ()).map_err(failed)?;
-            crate::private::file(&path).map_err(io)
+        Self::backup_disk(data, to, files)
+    }
+
+    /// Unlike a server start, a backup never initializes a missing source
+    /// or upgrades its schema. A mistyped path must fail.
+    pub fn backup_disk(data: &Path, to: &Path, files: bool) -> Result<usize, Failed> {
+        if crate::backup::check_source(data)?.is_some_and(|v| v.bucket && files) {
+            return Err(Failed("records-only backup requires its separate bucket backup".into()));
+        }
+        let source = Self::directory_path(data);
+        let directory = read_database(&source)?;
+        crate::private::dir(to).map_err(io_failed)?;
+        if std::fs::read_dir(to).map_err(io_failed)?.next().transpose().map_err(io_failed)?.is_some() {
+            return Err(Failed(format!("{} is there already and isn't empty", to.display())));
+        }
+        let blobs = data.join("blobs");
+        if files && blobs.try_exists().map_err(io_failed)?
+            && to.canonicalize().map_err(io_failed)?.starts_with(blobs.canonicalize().map_err(io_failed)?)
+        {
+            return Err(Failed("Choose a backup folder outside the files being copied".into()));
+        }
+        // Make an interrupted backup unmistakable, including after a
+        // process crash. Never restore, migrate or back up a partial copy.
+        let marker = to.join(INCOMPLETE);
+        crate::private::create().create_new(true).open(&marker).and_then(|f| f.sync_all()).map_err(io_failed)?;
+        crate::blobs::sync_dir(to).map_err(io_failed)?;
+        crate::private::dir(&to.join("accounts")).map_err(io_failed)?;
+        let mut inventory = crate::backup::Inventory::new(!files);
+        let catalog = copy_database(&directory, &Self::directory_path(to))?;
+        // Enumerate exactly the accounts in the copy. The live catalog
+        // may already have changed by the time the first VACUUM finishes.
+        let ids = {
+            let mut q = catalog.prepare("SELECT id FROM accounts").map_err(failed)?;
+            q.query_map([], |r| r.get::<_, Vec<u8>>(0)).map_err(failed)?
+                .collect::<Result<Vec<_>, _>>().map_err(failed)?
         };
-        into(&self.directory, Self::directory_path(to))?;
-        let ids: Vec<Vec<u8>> = {
-            let mut q = self.directory.prepare("SELECT id FROM accounts").map_err(failed)?;
-            q.query_map([], |r| r.get(0)).map_err(failed)?.flatten().collect()
-        };
+        drop(catalog);
+        check_accounts(data, &ids)?;
+        inventory.database(to, "carnet.db".into())?;
         for id in &ids {
-            let (Some(from), Some(dest)) = (Self::account_path(data, id), Self::account_path(to, id)) else { continue };
-            if from.exists() {
-                let db = Connection::open_with_flags(&from, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(failed)?;
-                into(&db, dest)?;
-            }
+            let name = file_name(id).ok_or_else(|| Failed("invalid account in backup".into()))?;
+            let from = data.join("accounts").join(&name);
+            let db = read_database(&from)?;
+            let copied = copy_database(&db, &to.join("accounts").join(&name))?;
+            copied.query_row("SELECT seq FROM meta WHERE one = 1", [], |r| r.get::<_, i64>(0)).map_err(failed)?;
+            drop(copied);
+            inventory.database(to, format!("accounts/{name}"))?;
         }
-        // The files, on disk beside the databases: each written whole
-        // and never changed, so a copy while the server runs is whole too.
-        if files {
-            copy_tree(&data.join("blobs"), &to.join("blobs")).map_err(|e| Failed(e.to_string()))?;
+        crate::blobs::sync_dir(&to.join("accounts")).map_err(io_failed)?;
+        if files && (!ids.is_empty() || blobs.try_exists().map_err(io_failed)?) {
+            inventory.copy_tree(&blobs, to, "blobs").map_err(|e| Failed(format!("{}: {e}", blobs.display())))?;
         }
+        crate::blobs::sync_dir(to).map_err(io_failed)?;
+        inventory.finish(to)?;
+        std::fs::remove_file(marker).map_err(io_failed)?;
+        crate::blobs::sync_dir(to).map_err(io_failed)?;
         Ok(ids.len())
     }
+}
+
+/// A partial catalog can make an existing account look deliberately
+/// deleted. Never propagate that deletion to the only complete copy.
+pub(crate) fn check_accounts(data: &Path, accounts: &[Vec<u8>]) -> Result<(), Failed> {
+    let expected: std::collections::BTreeSet<_> = accounts.iter().filter_map(|a| Sharded::account_path(data, a)).collect();
+    let dir = data.join("accounts");
+    let failed = |e| Failed(format!("listing {}: {e}", dir.display()));
+    for entry in std::fs::read_dir(&dir).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        if path.extension().is_some_and(|ext| ext == "db") && !expected.contains(&path) {
+            return Err(Failed(format!("{} has no entry in carnet.db. Check the source catalog before copying", path.display())));
+        }
+    }
+    Ok(())
+}
+
+const INCOMPLETE: &str = "INCOMPLETE-BACKUP";
+
+fn io_failed(e: std::io::Error) -> Failed {
+    Failed(e.to_string())
+}
+
+pub(crate) fn check_complete(data: &Path) -> Result<(), Failed> {
+    if data.join(INCOMPLETE).try_exists().map_err(io_failed)? {
+        return Err(Failed(format!("{} is an incomplete backup. Restore a completed copy instead.", data.display())));
+    }
+    Ok(())
+}
+
+fn read_database(path: &Path) -> Result<Connection, Failed> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| Failed(format!("{}: {e}", path.display())))?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(failed)?;
+    if version > VERSION {
+        return Err(Failed(format!("{} is from a newer carnet-server", path.display())));
+    }
+    Ok(db)
+}
+
+/// Open the finished database to check it before declaring success.
+fn copy_database(db: &Connection, path: &Path) -> Result<Connection, Failed> {
+    let name = path.to_str().ok_or_else(|| Failed("a backup path that is not UTF-8".into()))?;
+    let file = crate::private::create().create_new(true).open(path).map_err(io_failed)?;
+    db.execute("VACUUM INTO ?1", params![name]).map_err(failed)?;
+    file.sync_all().map_err(io_failed)?;
+    let copy = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(failed)?;
+    let result: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(failed)?;
+    if result != "ok" {
+        return Err(Failed(format!("{} failed the SQLite check: {result}", path.display())));
+    }
+    Ok(copy)
 }
 
 /// The files as `migrate` reads them, with no server on them: each locked
@@ -548,6 +641,7 @@ fn lock(path: &Path) -> Result<Connection, Failed> {
 
 impl Locked {
     pub fn open(data: &Path) -> Result<Self, Failed> {
+        crate::backup::check_source(data)?;
         let directory = lock(&Sharded::directory_path(data))?;
         Ok(Locked { data: data.to_path_buf(), directory })
     }
@@ -659,31 +753,15 @@ impl Locked {
     /// server's start moves them out; one that never started since still
     /// has them).
     pub fn kept_blobs(&self, account: &[u8]) -> Result<Vec<Kept>, Failed> {
-        self.with_account(account, |db| {
-            let mut q = db.prepare("SELECT id, bytes FROM blobs ORDER BY id")?;
-            let rows = q.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-            Ok(rows.into_iter().filter_map(|(id, b)| Some((<[u8; 32]>::try_from(id).ok()?, b))).collect())
-        })
+        self.with_account(account, legacy_files)
     }
 }
 
-/// Every file under `from`, copied to the same place under `to`.
-/// The folder `from` copied into `to`, every folder of it `0700` and
-/// every file `0600`, whatever the originals were.
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    let Ok(entries) = std::fs::read_dir(from) else { return Ok(()) };
-    crate::private::dir(to)?;
-    for e in entries {
-        let e = e?;
-        if e.file_type()?.is_dir() {
-            copy_tree(&e.path(), &to.join(e.file_name()))?;
-        } else {
-            let dest = to.join(e.file_name());
-            std::io::copy(&mut std::fs::File::open(e.path())?, &mut crate::private::create().open(&dest)?)?;
-            crate::private::file(&dest)?;
-        }
-    }
-    Ok(())
+/// Startup clears the old table after moving its files. Refuse the
+/// whole migration if even one row or attachment id cannot be read.
+fn legacy_files(db: &Connection) -> rusqlite::Result<Vec<Kept>> {
+    let mut q = db.prepare("SELECT id, bytes FROM blobs ORDER BY id")?;
+    q.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
 }
 
 /// A device's row: public, revoked, card, seen (the first four columns);
@@ -694,19 +772,45 @@ fn device_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Device>> {
     Ok(public.try_into().ok().map(|public| Device { public, revoked, card, seen: uint(seen) }))
 }
 
+fn device_rekeys(db: &Connection, device: &[u8]) -> rusqlite::Result<Vec<Vec<u8>>> {
+    let mut q = db.prepare("SELECT sealed FROM rekeys WHERE device = ?1 ORDER BY epoch")?;
+    q.query_map(params![device], |r| r.get(0))?.collect()
+}
+
+fn changes(db: &Connection, seq: u64) -> rusqlite::Result<Vec<(String, u64)>> {
+    let mut q = db.prepare_cached(
+        "SELECT room, MAX(seq) AS newest FROM (
+             SELECT room, seq FROM records WHERE shelved_by = 0
+             UNION ALL SELECT room, seq FROM bases WHERE shelved_by = 0)
+         GROUP BY room HAVING newest > ?1 ORDER BY newest",
+    )?;
+    q.query_map(params![int(seq)], |r| Ok((r.get(0)?, uint(r.get(1)?))))?.collect()
+}
+
 impl Storage for Sharded {
     fn device(&self, account: &[u8], device: &[u8]) -> Option<Device> {
-        let row = self
-            .with(account, |db| {
-                db.query_row("SELECT public, revoked, card, seen FROM devices WHERE id = ?1", params![device], device_row)
-                    .optional()
-                    .ok()
-                    .flatten()
-            })
-            .ok()
-            .flatten()
-            .flatten();
-        row.flatten()
+        self.checked_device(account, device).ok().flatten()
+    }
+
+    fn checked_device(&self, account: &[u8], device: &[u8]) -> Result<Option<Device>, Failed> {
+        self.with(account, |db| {
+            match db.query_row("SELECT public, revoked, card, seen FROM devices WHERE id = ?1", params![device], device_row)
+                .optional().map_err(failed)? {
+                Some(None) => Err(Failed("damaged device record".into())),
+                row => Ok(row.flatten()),
+            }
+        })?.unwrap_or(Ok(None))
+    }
+
+    fn login_feed(&self, account: &[u8], device: &[u8], since: u64) -> Result<LoginFeed, Failed> {
+        self.with(account, |db| -> rusqlite::Result<LoginFeed> {
+            let tx = db.unchecked_transaction()?;
+            let seq = uint(tx.query_row("SELECT seq FROM meta WHERE one = 1", [], |r| r.get(0))?);
+            let changed = changes(&tx, since)?;
+            let rekeys = device_rekeys(&tx, device)?;
+            tx.commit()?;
+            Ok(LoginFeed { seq, changed, rekeys })
+        })?.ok_or_else(|| Failed("missing account during login".into()))?.map_err(failed)
     }
 
     fn devices(&self, account: &[u8]) -> Vec<(Vec<u8>, Device)> {
@@ -772,15 +876,7 @@ impl Storage for Sharded {
     }
 
     fn rekeys(&self, account: &[u8], device: &[u8]) -> Vec<Vec<u8>> {
-        self.with(account, |db| -> rusqlite::Result<Vec<Vec<u8>>> {
-            let mut q = db.prepare("SELECT sealed FROM rekeys WHERE device = ?1 ORDER BY epoch")?;
-            let rows = q.query_map(params![device], |r| r.get(0))?;
-            Ok(rows.flatten().collect())
-        })
-        .ok()
-        .flatten()
-        .and_then(Result::ok)
-        .unwrap_or_default()
+        self.with(account, |db| device_rekeys(db, device)).ok().flatten().and_then(Result::ok).unwrap_or_default()
     }
 
     fn add_device(&mut self, account: &[u8], device: &[u8], public: [u8; 32]) -> Result<(), Failed> {
@@ -906,24 +1002,7 @@ impl Storage for Sharded {
     }
 
     fn changed_since(&self, account: &[u8], seq: u64) -> Vec<(String, u64)> {
-        self.with(account, |db| {
-            let Ok(mut q) =
-                db.prepare_cached(
-                    "SELECT room, MAX(seq) AS newest FROM (
-                         SELECT room, seq FROM records WHERE shelved_by = 0
-                         UNION ALL SELECT room, seq FROM bases WHERE shelved_by = 0)
-                     GROUP BY room HAVING newest > ?1 ORDER BY newest",
-                )
-            else {
-                return Vec::new();
-            };
-            q.query_map(params![int(seq)], |r| Ok((r.get::<_, String>(0)?, uint(r.get(1)?))))
-                .map(|rows| rows.flatten().collect())
-                .unwrap_or_default()
-        })
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+        self.with(account, |db| changes(db, seq)).ok().flatten().and_then(Result::ok).unwrap_or_default()
     }
 
     fn base(&self, account: &[u8], room: &str) -> Option<Base> {
@@ -1128,18 +1207,32 @@ impl Storage for Sharded {
     }
 
     fn accounts(&self) -> usize {
-        self.directory.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0)).map_or(0, |n| n as usize)
+        self.checked_accounts().unwrap_or_default()
+    }
+
+    fn checked_accounts(&self) -> Result<usize, Failed> {
+        self.directory.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(failed)
+    }
+
+    fn has_passwords(&self) -> Result<bool, Failed> {
+        self.directory.query_row("SELECT EXISTS (SELECT 1 FROM passwords)", [], |r| r.get(0)).map_err(failed)
     }
 
     fn add_account(&mut self, account: &[u8], owner: bool) -> Result<(), Failed> {
         if file_name(account).is_none() {
             return Err(Failed("an account id is 1 to 64 bytes".into()));
         }
-        self.directory
+        // Publish the catalog entry only once the account file is ready.
+        let tx = self.directory.unchecked_transaction().map_err(failed)?;
+        let added = tx
             .execute("INSERT INTO accounts (id, owner) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING", params![account, owner])
             .map_err(failed)?;
-        // Its file made now, so the first read finds it.
-        self.with(account, |_| ()).map(|_| ())
+        self.access(account, added != 0, |_| ())?.ok_or_else(|| Failed("could not read account entry".into()))?;
+        if let Err(e) = tx.commit() {
+            self.open.borrow_mut().remove(account);
+            return Err(failed(e));
+        }
+        Ok(())
     }
 
     fn add_invite(&mut self, hash: [u8; 32], owner: bool, expires: u64) -> Result<(), Failed> {
@@ -1623,7 +1716,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 3, "the directory, the account and the file");
+        assert_eq!(seen, 5, "the directory, account, file, manifest and its checksum");
         // A file there already isn't written over.
         let again = s.backup(&copy).unwrap_err();
         assert!(again.to_string().contains("is there already"), "{again}");

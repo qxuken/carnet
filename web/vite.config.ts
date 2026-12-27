@@ -30,13 +30,35 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,css,html,wasm,woff2,svg,png}'],
         maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
-        // The app is one page at `/` (its screens are in the hash), so
-        // that's the only address the worker answers from its cache. Any
-        // other is the server's to answer: a hosted service's `/start`
-        // and `/status`, the API. Answering them all with the app's page
-        // made a signup link open the app again.
-        navigateFallbackAllowlist: [/^\/(index\.html)?(\?|$)/],
-        navigateFallbackDenylist: [/^\/v1\//],
+        // An unchanged index.html can have a new connect-src after a
+        // bucket migration. Fetch the current policy on navigation. A
+        // separate precache URL keeps the first offline reload working
+        // without allowing the precache route to intercept live visits.
+        navigateFallback: null,
+        manifestTransforms: [async (manifest) => ({
+          manifest: manifest.map(entry => entry.url === 'index.html'
+            ? { ...entry, url: 'index.html?offline' } : entry),
+        })],
+        runtimeCaching: [{
+          urlPattern: ({ url, request, sameOrigin }) => sameOrigin && request.mode === 'navigate'
+            && (url.pathname === '/' || url.pathname === '/index.html'),
+          handler: 'NetworkFirst',
+          options: {
+            cacheName: 'carnet-page',
+            networkTimeoutSeconds: 2,
+            plugins: [{
+              // A gateway outage still needs to open the offline editor.
+              fetchDidSucceed: async ({ response }) => {
+                if (response.status >= 500) throw new Error('Server unavailable');
+                return response;
+              },
+              // Never retain a separate page for each query string.
+              cacheKeyWillBeUsed: async () => new URL('/', self.location.origin).href,
+            }],
+            cacheableResponse: { statuses: [200] },
+            precacheFallback: { fallbackURL: 'index.html?offline' },
+          },
+        }],
       },
     }),
   ],

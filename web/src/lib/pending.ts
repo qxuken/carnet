@@ -26,6 +26,7 @@ export type Store = { put(key: string, e: Entry): Promise<void>; del(key: string
 export type Notes = {
   edit(key: string, base: string, md: string): unknown;
   source(key: string): unknown[] | undefined | null;
+  has_edit?(key: string, version: string, md: string): boolean;
   create(folder: string): string | null | undefined;
 };
 
@@ -35,7 +36,25 @@ export class Pending {
   private writing = new Map<string, Promise<void>>();
   private again = new Set<string>();
 
-  constructor(private store: Store) {}
+  constructor(private store: Store, private failed?: () => void) {}
+
+  /// An intervening merge may have advanced the vault past our sent
+  /// version. A snapshot still contains that edit.
+  checkpoint(source: (key: string) => string | undefined): [string, string | undefined][] {
+    return [...this.now].map(([key, entry]) => {
+      const version = source(key);
+      return [key, version && entry.sent ? entry.bases[0] : version];
+    });
+  }
+
+  /// Recheck as the transaction runs. An edit that arrived while the
+  /// snapshot was being sealed must keep its separate journal record.
+  included(versions: [string, string | undefined][]): string[] {
+    return versions.flatMap(([key, version]) => {
+      const e = this.now.get(key);
+      return version && e?.sent && e.bases[0] === version ? [key] : [];
+    });
+  }
 
   /// `md` typed in note `key` from version `base` (`folder`, for a new
   /// note): kept at once.
@@ -63,6 +82,18 @@ export class Pending {
   /// The notes with words kept here.
   keys(): string[] {
     return [...this.now.keys()];
+  }
+
+  /// Edits the editor has not yet handed to the vault.
+  drafts(): Entry[] {
+    return [...this.now.values()].filter((e) => !e.sent);
+  }
+
+  /// After this browser is explicitly forgotten, no edits from the
+  /// previous account may remain queued for the next one.
+  async forget() {
+    await this.settled();
+    this.now.clear();
   }
 
   /// The vault kept, each note as it was then (`versions`, taken as the
@@ -96,18 +127,19 @@ export class Pending {
       return;
     }
     const go = (async () => {
-      do {
-        this.again.delete(key);
-        const e = this.now.get(key);
-        try {
-          await (e ? this.store.put(key, { ...e, bases: [...e.bases] }) : this.store.del(key));
-        } catch {
-          // Storage refused (full, say): the next change tries again.
-        }
-      } while (this.again.has(key));
+      const e = this.now.get(key);
+      try {
+        await (e ? this.store.put(key, { ...e, bases: [...e.bases] }) : this.store.del(key));
+      } catch {
+        if (e) this.failed?.();
+      }
     })();
-    this.writing.set(key, go);
-    void go.finally(() => this.writing.delete(key));
+    this.writing.set(key, go.finally(() => {
+      // Check and release together. An edit can arrive between the
+      // write finishing and this promise's cleanup running.
+      this.writing.delete(key);
+      if (this.again.delete(key)) this.write(key);
+    }));
   }
 }
 
@@ -115,19 +147,51 @@ export class Pending {
 /// each from the newest of its versions the vault knows (an edit from a
 /// version it doesn't know is refused), so what was sent and kept is not
 /// made again, and what wasn't is. A new note the vault didn't keep is
-/// made again, in its folder. The keys of the notes they're in now.
-export function replay(entries: Entry[], notes: Notes): string[] {
-  const out: string[] = [];
+/// made again, in its folder. If no base survives, keep the words as a
+/// separate note. Return only entries accounted for, by their new keys.
+export function replay(entries: Entry[], notes: Notes): Map<string, string> {
+  const out = new Map<string, string>();
   for (const e of entries) {
-    if (!notes.source(e.key)) {
-      if (e.folder === null || !e.md.trim()) continue;
-      const key = notes.create(e.folder);
-      const base = key ? notes.source(key)?.[1] : undefined;
-      if (key && typeof base === 'string' && notes.edit(key, base, e.md)) out.push(key);
+    const source = notes.source(e.key);
+    if (source && (source[0] === e.md
+        || (e.sent && e.bases.length && notes.has_edit?.(e.key, e.bases[0], e.md))
+        || e.bases.some((b) => notes.edit(e.key, b, e.md)))) {
+      out.set(e.key, e.key);
       continue;
     }
-    if (notes.source(e.key)?.[0] === e.md) continue;
-    if (e.bases.some((b) => notes.edit(e.key, b, e.md))) out.push(e.key);
+    if (!e.md.trim()) continue;
+    const key = notes.create(e.folder ?? '');
+    const base = key ? notes.source(key)?.[1] : undefined;
+    if (key && typeof base === 'string' && notes.edit(key, base, e.md)) out.set(e.key, key);
   }
   return out;
+}
+
+/// On opening, drop only records included in a successful save or left
+/// blank. Unreadable and unplaced drafts stay for a later attempt.
+export async function recover(keys: string[], notes: Notes, storage: {
+  read(key: string): Promise<Uint8Array | null>;
+  save(done: string[]): Promise<boolean>;
+}): Promise<Map<string, string>> {
+  const entries: Entry[] = [];
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  for (const key of keys) {
+    const kept = await storage.read(key);
+    if (!kept) continue;
+    try {
+      const e = JSON.parse(decoder.decode(kept)) as Entry;
+      if (e.key === key && typeof e.md === 'string'
+          && (e.folder === null || typeof e.folder === 'string')
+          && Array.isArray(e.bases) && e.bases.every((v) => typeof v === 'string')) {
+        entries.push(e);
+      }
+    } catch {
+      // Leave a damaged record untouched.
+    }
+  }
+  if (!entries.length) return new Map();
+  const recovered = replay(entries, notes);
+  const done = entries.filter((e) => recovered.has(e.key) || !e.md.trim());
+  if (done.length && !await storage.save(done.map((e) => e.key))) return new Map();
+  return recovered;
 }

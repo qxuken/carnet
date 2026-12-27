@@ -4,6 +4,11 @@ import { footer, inviteSteps, joinedSaid, offlineStatus, recoveryShown, linkActi
 const base = { status: 'Up to date', changes: 0, files: 0, waitShown: false, allSent: false, readOnly: false };
 
 describe('footer', () => {
+  it('never shows a completed upload while a file is still going', () => {
+    for (const allSent of [true, false]) {
+      expect(footer({ ...base, files: 1, allSent })).toEqual({ ok: false, icon: 'clock', text: 'Sending…' });
+    }
+  });
   it('says offline and what waits as the online line does', () => {
     expect(footer({ ...base, status: 'Offline', changes: 1, waitShown: true }).text).toBe('Offline · Waiting to send 1 change');
     expect(footer({ ...base, changes: 1, waitShown: true }).text).toBe('Waiting to send 1 change');

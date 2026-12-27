@@ -16,10 +16,9 @@
 //! unless a note here shows it: then it's wanted, and offered again, which
 //! keeps it on the server.
 //!
-//! Hashing a file to know its id is done once: an index of path, size,
-//! modified time and id is kept beside the replica (`pictures.txt`,
-//! named from when only pictures synced: a new name would hash every
-//! file again).
+//! The index beside the replica (`pictures.txt`) caches file ids by
+//! path, size and modified time. An unchanged entry is checked again
+//! after reopening, one per tick. Cached ids never update the vault.
 //!
 //! A file's id is made under the account's vault key, and the notes
 //! folder (its replica, this index) outlives an account: set up anew, with
@@ -69,12 +68,7 @@ fn write_received(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp-carnet");
-    fs::write(&tmp, bytes)?;
-    quarantine(&tmp);
-    fs::rename(&tmp, path)?;
-    crate::store::mark_own(path);
-    Ok(())
+    crate::store::write_attachment(path, bytes, quarantine)
 }
 
 /// Marks a file as come from elsewhere (macOS's `com.apple.quarantine`,
@@ -152,11 +146,35 @@ struct Known {
     id: BlobId,
     /// The server has it.
     stored: bool,
+    /// Only remembered while running. A copied or restored index must
+    /// never count as evidence of the current bytes.
+    checked: Option<(i64, i64)>,
+}
+
+// A local write followed by restoring the old modification date still
+// changes ctime. Elsewhere check once on open and on modification.
+#[cfg(unix)]
+fn stamp(meta: &fs::Metadata) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.ctime(), meta.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn stamp(_: &fs::Metadata) -> (i64, i64) { (0, 0) }
+
+fn missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        && !crate::disk::needs_download(path)
 }
 
 #[derive(Default)]
 pub struct FileSync {
     index: BTreeMap<String, Known>,
+    /// A local replacement can supersede only the id it was based on.
+    replacing: HashMap<String, BlobId>,
+    /// Keep both copies when the vault and disk disagree unexpectedly.
+    conflicts: BTreeSet<String>,
+    problem: Option<String>,
     /// Whose ids the index holds: [`FileSync::mark`] of the session they
     /// were made in. `None` in an index from before it was kept.
     under: Option<String>,
@@ -178,6 +196,9 @@ pub struct FileSync {
     /// it, or what came isn't the file its id names. Asked again all
     /// the same, in case; forgotten once it comes.
     gone: HashSet<BlobId>,
+    /// A verified local copy returned after a failed download. Re-offer
+    /// it to repair an absent server copy, then check the download.
+    repairs: HashMap<BlobId, Instant>,
     /// A fetch's failure, as the transfer had it: whether it will last
     /// (a 4xx), until the session says the fetch failed.
     get_failed: HashMap<BlobId, bool>,
@@ -235,7 +256,7 @@ impl FileSync {
                     continue;
                 };
                 let (Ok(size), Ok(modified), Some(id)) = (size.parse(), modified.parse(), unhex(id)) else { continue };
-                p.index.insert(path.to_string(), Known { size, modified, id, stored: stored == "1" });
+                p.index.insert(path.to_string(), Known { size, modified, id, stored: stored == "1", checked: None });
             }
         }
         p
@@ -262,13 +283,13 @@ impl FileSync {
 
     /// The files in the attachments folder: their paths from the notes
     /// folder (`/` between parts), with their size and modified time.
-    fn scan(store: &Store) -> Vec<(String, PathBuf, u64, u64)> {
+    fn scan(store: &Store) -> Vec<(String, PathBuf, fs::Metadata)> {
         store
             .attachments()
             .into_iter()
             .filter_map(|(rel, path)| {
                 let meta = fs::metadata(&path).ok()?;
-                (syncs(&rel) && meta.len() as usize <= MAX_BLOB).then(|| (rel, path, meta.len(), meta.modified().map_or(0, millis)))
+                (syncs(&rel) && meta.len() <= MAX_BLOB as u64).then_some((rel, path, meta))
             })
             .collect()
     }
@@ -288,13 +309,15 @@ impl FileSync {
         ids.extend(&self.sending);
         ids.extend(self.held.keys());
         ids.extend(&self.failed);
-        ids.len()
+        ids.extend(self.missing.values().filter(|id| self.gone.contains(*id)));
+        ids.extend(self.repairs.keys());
+        ids.len() + self.conflicts.len()
     }
 
     /// Why the files waiting wait, when it's something that won't mend
     /// by itself, in words; none while none waits.
-    pub fn held_why(&self) -> Option<&'static str> {
-        self.held_why.filter(|_| self.waiting() > 0)
+    pub fn held_why(&self) -> Option<&str> {
+        self.problem.as_deref().or_else(|| self.held_why.filter(|_| self.waiting() > 0))
     }
 
     /// How a send or a fetch over HTTP went, before the session hears of
@@ -345,9 +368,10 @@ impl FileSync {
     /// The files being sent, held back, or wanted back: paths from the
     /// notes folder.
     pub fn busy_paths(&self) -> BTreeSet<String> {
-        let going = |id: &BlobId| self.offered.contains_key(id) || self.sending.contains(id) || self.held.contains_key(id) || self.failed.contains(id);
+        let going = |id: &BlobId| self.offered.contains_key(id) || self.sending.contains(id) || self.held.contains_key(id) || self.failed.contains(id) || self.repairs.contains_key(id);
         let mut out: BTreeSet<String> = self.index.iter().filter(|(_, k)| going(&k.id)).map(|(p, _)| p.clone()).collect();
         out.extend(self.reviving.values().flatten().cloned());
+        out.extend(self.conflicts.iter().cloned());
         out
     }
 
@@ -391,7 +415,13 @@ impl FileSync {
         if self.under.as_deref() == Some(mark.as_str()) {
             return;
         }
+        // When moving to another account, the old vault still holds
+        // its previous ids until the new account confirms the upload.
+        self.replacing = self.index.iter().filter(|(_, k)| k.stored).map(|(p, k)| (p.clone(), k.id)).collect();
         self.index.clear();
+        self.repairs.clear();
+        self.conflicts.clear();
+        self.problem = None;
         self.offered.clear();
         self.sending.clear();
         self.held.clear();
@@ -432,9 +462,17 @@ impl FileSync {
         // offered again.
         let mut here = Self::scan(store);
         if here.iter().any(|(rel, ..)| dropped.contains(rel)) {
-            let used = store.files_in_use();
+            let candidates = here.iter().filter(|(rel, ..)| dropped.contains(rel)).map(|(rel, ..)| rel.clone()).collect();
+            let unused = store.unused_attachments(&candidates).unwrap_or_default();
             here.retain(|(rel, path, ..)| {
-                if !dropped.contains(rel) || used.contains(rel) {
+                if !unused.contains(rel) { return true; }
+                // The drop identifies specific bytes. An offline edit
+                // or a new file with the old name must be offered again,
+                // even if it has exactly the same size and timestamp.
+                let Some(id) = store.replica.as_ref().and_then(|r| r.vault().dropped_id(rel)).and_then(|s| unhex(&s)) else { return true };
+                let Ok(bytes) = fs::read(path) else { return true };
+                if session.blob_id(&bytes) != id {
+                    self.index.remove(rel);
                     return true;
                 }
                 fs::remove_file(path).is_err()
@@ -451,15 +489,49 @@ impl FileSync {
         let before = self.index.len();
         self.index.retain(|p, _| present.contains(p.as_str()));
         changed_index |= self.index.len() != before;
-        for (rel, path, size, modified) in &here {
-            if self.index.get(rel).is_some_and(|k| k.size == *size && k.modified == *modified) {
+        self.replacing.retain(|p, old| present.contains(p.as_str()) && vault.get(p).and_then(|v| unhex(v)) == Some(*old));
+        self.conflicts.clear();
+        let mut checked_one = false;
+        for (rel, path, meta) in &here {
+            let size = meta.len();
+            let modified = meta.modified().map_or(0, millis);
+            let checked = Some(stamp(meta));
+            let known = self.index.get(rel);
+            let remote = || vault.get(rel).and_then(|v| unhex(v));
+            if let Some(k) = known.filter(|k| k.size == size && k.modified == modified) {
+                if k.checked == checked || (k.checked.is_none() && checked_one && remote() == Some(k.id)) {
+                    continue;
+                }
+                checked_one = true;
+            }
+            let Ok(bytes) = fs::read(path) else {
+                self.conflicts.insert(rel.clone());
+                continue;
+            };
+            if bytes.len() as u64 != size {
+                self.conflicts.insert(rel.clone());
                 continue;
             }
-            let Ok(bytes) = fs::read(path) else { continue };
             let id = session.blob_id(&bytes);
-            let stored = vault.get(rel).is_some_and(|v| *v == hex(&id));
-            self.index.insert(rel.clone(), Known { size: *size, modified: *modified, id, stored });
-            changed_index = true;
+            let remote = remote();
+            let stored = remote == Some(id);
+            // A changed timestamp on a known file is evidence of a local
+            // edit. Zeroing, bit rot with unchanged metadata, or a cache
+            // that disagrees with the vault are not permission to publish.
+            // A pending edit only explains its own bytes. A second change
+            // without a newer timestamp must not inherit permission to
+            // replace the last good copy while the first PUT is in flight.
+            if stored || size == 0 || known.is_some_and(|k| k.id != id && modified <= k.modified) {
+                self.replacing.remove(rel);
+            } else if let Some(old) = known
+                && old.stored && remote == Some(old.id) && modified > old.modified
+            {
+                self.replacing.insert(rel.clone(), old.id);
+            }
+            let mut entry = Known { size, modified, id, stored, checked: known.and_then(|k| k.checked) };
+            changed_index |= known != Some(&entry);
+            entry.checked = checked;
+            self.index.insert(rel.clone(), entry);
         }
 
         // Here and not (or not so) in the vault: in it if the server has
@@ -473,13 +545,20 @@ impl FileSync {
             self.failed.clear();
         }
         let mut offer = Vec::new();
+        self.repairs.retain(|id, _| self.gone.contains(id) && self.index.values().any(|k| k.id == *id));
         for (rel, k) in &self.index {
-            if vault.get(rel).is_some_and(|v| *v == hex(&k.id)) {
+            if self.conflicts.contains(rel) {
                 continue;
             }
-            if k.stored {
-                wrote |= store.set_file(rel, &hex(&k.id));
-            } else if !self.offered.contains_key(&k.id) && !self.sending.contains(&k.id) && !self.held.contains_key(&k.id) && !self.failed.contains(&k.id) && !offer.iter().any(|(id, _)| *id == k.id) {
+            if vault.get(rel).is_some_and(|v| *v == hex(&k.id)) {
+                if !self.gone.contains(&k.id) || k.checked.is_none() || !session.is_ready()
+                    || self.repairs.get(&k.id).is_some_and(|at| now.duration_since(*at) < RETRY) { continue; }
+                self.repairs.insert(k.id, now);
+            } else if vault.get(rel).is_some_and(|v| self.replacing.get(rel).is_none_or(|old| hex(old) != *v)) {
+                self.conflicts.insert(rel.clone());
+                continue;
+            }
+            if !self.offered.contains_key(&k.id) && !self.sending.contains(&k.id) && !self.held.contains_key(&k.id) && !self.failed.contains(&k.id) && !offer.iter().any(|(id, _)| *id == k.id) {
                 offer.push((k.id, k.size as usize));
             }
         }
@@ -497,7 +576,10 @@ impl FileSync {
             if present.contains(rel.as_str()) || !syncs(rel) {
                 continue;
             }
-            let Some(id) = unhex(id) else { continue };
+            let Some(id) = unhex(id).filter(|_| missing(&store.dir.join(rel))) else {
+                self.conflicts.insert(rel.clone());
+                continue;
+            };
             self.missing.insert(rel.clone(), id);
             if self.asked.get(&id).is_some_and(|at| now.duration_since(*at) < RETRY) {
                 continue;
@@ -505,6 +587,16 @@ impl FileSync {
             self.asked.insert(id, now);
             session.get_blob(id);
         }
+        self.problem = if let Some(path) = self.conflicts.first() {
+            Some(format!("Sync paused for {path}. Check the local copy. Move it outside attachments to retrieve the synced version."))
+        } else if !self.repairs.is_empty()
+            && let Some((path, _)) = self.index.iter().find(|(_, k)| self.repairs.contains_key(&k.id))
+        {
+            Some(format!("Couldn't verify the server copy of {path}. Keep the local file safe."))
+        } else {
+            self.missing.iter().find(|(_, id)| self.gone.contains(*id))
+                .map(|(path, _)| format!("Couldn't recover {path} from the server. Check another device or a backup."))
+        };
         if changed_index {
             self.keep();
         }
@@ -556,9 +648,28 @@ impl FileSync {
                 self.sending.remove(id);
                 self.held.remove(id);
                 self.put_went();
+                if self.repairs.contains_key(id) {
+                    self.asked.insert(*id, Instant::now());
+                    session.get_blob(*id);
+                }
                 let mut wrote = false;
                 let mut changed = false;
+                let vault = store.replica.as_ref().map(|r| r.vault().files()).unwrap_or_default();
                 for (rel, k) in self.index.iter_mut().filter(|(_, k)| k.id == *id) {
+                    // A late confirmation could belong to a different
+                    // path with identical bytes, or precede a remote edit.
+                    if k.stored || self.conflicts.contains(rel) || k.checked.is_none()
+                        || vault.get(rel).map(String::as_str) != self.replacing.get(rel).map(hex).as_deref()
+                    {
+                        continue;
+                    }
+                    let Ok(path) = store.inside(store.dir.join(rel)) else { continue };
+                    let Ok(bytes) = fs::read(path) else { continue };
+                    if session.blob_id(&bytes) != *id {
+                        k.checked = None;
+                        continue;
+                    }
+                    self.replacing.remove(rel);
                     k.stored = true;
                     changed = true;
                     wrote |= store.set_file(rel, &hex(id));
@@ -569,6 +680,7 @@ impl FileSync {
                 Ok(wrote)
             }
             Event::BlobGot(id, bytes) => {
+                self.repairs.remove(id);
                 self.asked.remove(id);
                 self.gone.remove(id);
                 self.get_failed.remove(id);
@@ -576,13 +688,15 @@ impl FileSync {
                 // Brought back: written where it was, and named again.
                 let mut wrote = false;
                 for rel in self.reviving.remove(id).unwrap_or_default().into_iter().filter(|p| syncs(p)) {
-                    let Ok(path) = store.inside(store.dir.join(&rel)) else { continue };
-                    if !path.exists() {
-                        write_received(&path, bytes)?;
-                        let meta = fs::metadata(&path)?;
-                        self.index.insert(rel.clone(), Known { size: meta.len(), modified: meta.modified().map_or(0, millis), id: *id, stored: true });
-                        self.arrived = true;
+                    if store.replica.as_ref().and_then(|r| r.vault().dropped_id(&rel)).and_then(|s| unhex(&s)) != Some(*id) {
+                        continue;
                     }
+                    let Ok(path) = store.inside(store.dir.join(&rel)) else { continue };
+                    if !missing(&path) { continue; }
+                    write_received(&path, bytes)?;
+                    let meta = fs::metadata(&path)?;
+                    self.index.insert(rel.clone(), Known { size: meta.len(), modified: meta.modified().map_or(0, millis), id: *id, stored: true, checked: Some(stamp(&meta)) });
+                    self.arrived = true;
                     wrote |= store.set_file(&rel, &hex(id));
                 }
 
@@ -591,12 +705,12 @@ impl FileSync {
                     // Its path checked twice over: plain (the vault reads
                     // no other), and in the notes folder once joined.
                     let Ok(path) = store.inside(store.dir.join(rel)) else { continue };
-                    if path.exists() {
+                    if !missing(&path) {
                         continue;
                     }
                     write_received(&path, bytes)?;
                     let meta = fs::metadata(&path)?;
-                    self.index.insert(rel.clone(), Known { size: meta.len(), modified: meta.modified().map_or(0, millis), id: *id, stored: true });
+                    self.index.insert(rel.clone(), Known { size: meta.len(), modified: meta.modified().map_or(0, millis), id: *id, stored: true, checked: Some(stamp(&meta)) });
                     self.arrived = true;
                 }
                 self.keep();
@@ -624,6 +738,30 @@ impl FileSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn received_file_leaves_an_existing_staging_file_and_its_other_name_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("Photo.jpg");
+        let target = dir.path().join("Trip.pdf");
+        let sidecar = target.with_extension("tmp-carnet");
+        fs::write(&original, b"Only copy").unwrap();
+        fs::hard_link(&original, &sidecar).unwrap();
+        write_received(&target, b"Received").unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"Only copy");
+        assert_eq!(fs::read(&sidecar).unwrap(), b"Only copy");
+        assert_eq!(fs::read(&target).unwrap(), b"Received");
+    }
+
+    #[test]
+    fn received_file_does_not_replace_a_file_that_appeared_during_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Trip.pdf");
+        fs::write(&target, b"Just saved").unwrap();
+        assert_eq!(write_received(&target, b"Received").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"Just saved");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     /// A 4xx from the file storage won't mend by itself; a timeout,
     /// "too many", a 5xx or no answer at all will.

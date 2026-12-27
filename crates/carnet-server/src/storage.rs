@@ -123,8 +123,22 @@ pub const DEVICE_TAKEN: &str = "that device id is the account's already";
 /// Why it refuses a recovery key another account's code has.
 pub const RECOVERY_TAKEN: &str = "that recovery key is another account's";
 
+/// The cursor is safe to offer only with all its changed rooms and keys.
+pub struct LoginFeed {
+    pub seq: u64,
+    pub changed: Vec<(String, u64)>,
+    pub rekeys: Vec<Vec<u8>>,
+}
+
 pub trait Storage {
     fn device(&self, account: &[u8], device: &[u8]) -> Option<Device>;
+    /// An absent device signs the app out. A failed lookup must not.
+    fn checked_device(&self, account: &[u8], device: &[u8]) -> Result<Option<Device>, Failed> {
+        Ok(self.device(account, device))
+    }
+    fn login_feed(&self, account: &[u8], device: &[u8], since: u64) -> Result<LoginFeed, Failed> {
+        Ok(LoginFeed { seq: self.seq(account), changed: self.changed_since(account, since), rekeys: self.rekeys(account, device) })
+    }
     /// A new device in the account. An id the account has had already is
     /// refused (removed or not: a removed device stays removed), unless
     /// it's the same device again, its key the same and not removed.
@@ -227,6 +241,14 @@ pub trait Storage {
     /// How many accounts there are: none, and the server prints an
     /// invite for the first (§6).
     fn accounts(&self) -> usize;
+    /// A failed catalog read must never turn into a new owner invite.
+    fn checked_accounts(&self) -> Result<usize, Failed> {
+        Ok(self.accounts())
+    }
+    /// A restored server with password records needs its original key.
+    fn has_passwords(&self) -> Result<bool, Failed> {
+        Ok(self.account_list().iter().any(|(id, _, _)| !self.password_card(id).is_empty()))
+    }
     fn add_account(&mut self, account: &[u8], owner: bool) -> Result<(), Failed>;
     /// An invite, by its code's hash, good until `expires` (seconds since
     /// 1970); `owner` for the first account's.
@@ -305,6 +327,12 @@ pub trait Storage {
 impl<T: Storage + ?Sized> Storage for Box<T> {
     fn device(&self, account: &[u8], device: &[u8]) -> Option<Device> {
         (**self).device(account, device)
+    }
+    fn checked_device(&self, account: &[u8], device: &[u8]) -> Result<Option<Device>, Failed> {
+        (**self).checked_device(account, device)
+    }
+    fn login_feed(&self, account: &[u8], device: &[u8], since: u64) -> Result<LoginFeed, Failed> {
+        (**self).login_feed(account, device, since)
     }
     fn add_device(&mut self, account: &[u8], device: &[u8], public: [u8; 32]) -> Result<(), Failed> {
         (**self).add_device(account, device, public)
@@ -396,6 +424,12 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
     }
     fn accounts(&self) -> usize {
         (**self).accounts()
+    }
+    fn checked_accounts(&self) -> Result<usize, Failed> {
+        (**self).checked_accounts()
+    }
+    fn has_passwords(&self) -> Result<bool, Failed> {
+        (**self).has_passwords()
     }
     fn add_account(&mut self, account: &[u8], owner: bool) -> Result<(), Failed> {
         (**self).add_account(account, owner)
@@ -905,6 +939,9 @@ impl Storage for Memory {
 
     fn accounts(&self) -> usize {
         self.accounts.len()
+    }
+    fn has_passwords(&self) -> Result<bool, Failed> {
+        Ok(!self.passwords.is_empty())
     }
 
     fn add_account(&mut self, account: &[u8], owner: bool) -> Result<(), Failed> {

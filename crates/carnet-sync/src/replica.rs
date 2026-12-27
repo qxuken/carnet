@@ -86,6 +86,30 @@ pub struct Entry {
     pub version: Version,
 }
 
+/// Local changes merged alongside a remote edit, held apart until the
+/// Markdown file is written. Dropping this leaves the replica untouched.
+pub struct PreparedMerge {
+    key: Key,
+    before: Version,
+    doc: NoteDoc,
+}
+
+impl PreparedMerge {
+    pub fn text(&self) -> String {
+        self.doc.text()
+    }
+
+    /// The file write succeeded. Keep the same history and peer that
+    /// produced the file, including the separate authors of its edits.
+    pub fn commit(self, replica: &mut Replica) -> io::Result<()> {
+        if replica.checked_doc(self.key)?.version() != self.before {
+            return Err(io::Error::other("The note changed during the merge"));
+        }
+        replica.cache.insert(self.key, self.doc);
+        replica.write_doc(self.key)
+    }
+}
+
 pub struct Replica {
     dir: PathBuf,
     /// This run's writer: a fresh one each time the app opens, so two
@@ -101,6 +125,9 @@ pub struct Replica {
     /// writer is done): a doc sync changed since is written before it
     /// leaves memory, not lost.
     clean: HashMap<Key, Version>,
+    /// Sync needs a doc even when disk access fails. Never write such
+    /// a placeholder over a history that could still be recovered.
+    unreadable: HashMap<Key, io::ErrorKind>,
     /// Rooms sync made a doc for that no file of the folder is yet: a note
     /// another device has, whose words haven't come or were empty. Each
     /// is a room this device joins on every login (the session's cursor
@@ -131,6 +158,11 @@ impl Replica {
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
         };
+        // A partial last path can otherwise look like a valid one, and
+        // the next append would join two different notes into one line.
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "incomplete history index"));
+        }
         let mut entries = HashMap::new();
         let mut lines = 0;
         for line in text.lines() {
@@ -139,6 +171,41 @@ impl Replica {
                 entries.insert(key, entry);
             } else if let Some(key) = parse_gone(line) {
                 entries.remove(&key);
+            } else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "damaged history index"));
+            }
+        }
+        // Validate the other metadata before rewriting even a healthy
+        // index. Only a missing file is a first start.
+        let peer = random_u64();
+        let vault = match fs::read(dir.join(VAULT)) {
+            Ok(bytes) => NoteDoc::load(&bytes, peer).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => NoteDoc::new(peer),
+            Err(e) => return Err(e),
+        };
+        // A note and the vault may share the same run's peer and
+        // counters, but the vault never contains Markdown.
+        if !vault.text().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "expected vault metadata, found a note"));
+        }
+        let applied = match fs::read(dir.join(APPLIED)) {
+            Ok(bytes) => Version::from_bytes(&bytes)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "damaged vault version"))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Version::default(),
+            Err(e) => return Err(e),
+        };
+        // A partial restore can mix two valid files. Applying an unknown
+        // frontier would silently compare the local layout to an empty one.
+        if applied != vault.version() && vault.loro().frontiers_to_vv(applied.frontiers()).is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "vault history is missing its applied version"));
+        }
+        let mut known = BTreeSet::new();
+        for item in fs::read_dir(dir.join(NOTES))? {
+            let name = item?.file_name();
+            if let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".loro")).and_then(Key::parse)
+                && !entries.contains_key(&key)
+            {
+                known.insert(key);
             }
         }
         if lines > 2 * entries.len() + 64 {
@@ -155,18 +222,6 @@ impl Replica {
             .map(|(k, e)| (e.path.to_lowercase(), *k))
             .collect();
         let log = OpenOptions::new().create(true).append(true).open(&index)?;
-        // Docs with no entry: rooms sync was told of, kept for it.
-        let known = fs::read_dir(dir.join(NOTES))
-            .map(|d| {
-                d.filter_map(|e| e.ok())
-                    .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".loro")).and_then(Key::parse))
-                    .filter(|k| !entries.contains_key(k))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let peer = random_u64();
-        let vault = fs::read(dir.join(VAULT)).ok().and_then(|b| NoteDoc::load(&b, peer).ok()).unwrap_or_else(|| NoteDoc::new(peer));
-        let applied = fs::read(dir.join(APPLIED)).ok().and_then(|b| Version::from_bytes(&b)).unwrap_or_default();
         Ok(Replica {
             dir: dir.to_path_buf(),
             peer,
@@ -175,6 +230,7 @@ impl Replica {
             log,
             cache: HashMap::new(),
             clean: HashMap::new(),
+            unreadable: HashMap::new(),
             known,
             writer: Writer::start(dir.join(NOTES)),
             strays: HashMap::new(),
@@ -196,7 +252,9 @@ impl Replica {
 
     /// The vault doc kept: after a change here, or from another device.
     pub fn persist_vault(&self) -> io::Result<()> {
-        write_atomic(&self.dir.join(VAULT), &self.vault.to_bytes())
+        let bytes = self.vault.to_bytes();
+        check_snapshot(&bytes)?;
+        write_atomic(&self.dir.join(VAULT), &bytes)
     }
 
     /// The vault's version as last applied to the files.
@@ -207,8 +265,10 @@ impl Replica {
     /// The files now are as the vault is: its version now is the one last
     /// applied.
     pub fn set_applied(&mut self) -> io::Result<()> {
-        self.applied = self.vault.version();
-        write_atomic(&self.dir.join(APPLIED), &self.applied.to_bytes())
+        let applied = self.vault.version();
+        write_atomic(&self.dir.join(APPLIED), &applied.to_bytes())?;
+        self.applied = applied;
+        Ok(())
     }
 
     pub fn key_at_path(&self, path: &str) -> Option<Key> {
@@ -257,7 +317,9 @@ impl Replica {
         {
             return if e.path == path { Ok(()) } else { self.moved(key, path) };
         }
-        let doc = self.doc(key);
+        self.load_doc(key, true);
+        self.readable(key)?;
+        let doc = &self.cache[&key];
         let origin = if doc.text().is_empty() { Origin::Import } else { origin };
         if doc.record(text, origin) {
             self.write_doc(key)?;
@@ -282,7 +344,7 @@ impl Replica {
         let Some(base) = self.entries.get(&key).map(|e| e.version.clone()) else {
             return Ok(None);
         };
-        let doc = self.doc(key);
+        let doc = self.checked_doc(key)?;
         let merged = doc.merge(&base, theirs, ours).map_err(io::Error::other)?;
         self.write_doc(key)?;
         Ok(Some(merged))
@@ -301,6 +363,7 @@ impl Replica {
         }
         self.cache.remove(&key);
         self.clean.remove(&key);
+        self.unreadable.remove(&key);
         self.known.remove(&key);
         self.writer.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         match fs::remove_file(self.doc_path(key)) {
@@ -317,12 +380,45 @@ impl Replica {
     /// The note's text as its doc has it now: what sync brought in, past
     /// what its file holds.
     pub fn text(&mut self, key: Key) -> String {
-        self.doc(key).text()
+        self.checked_text(key).unwrap_or_default()
+    }
+
+    /// A placeholder is never a request to clear a Markdown file.
+    pub fn checked_text(&mut self, key: Key) -> io::Result<String> {
+        Ok(self.checked_doc(key)?.text())
     }
 
     /// Changes sync brought in, kept: the doc written as it is now.
     pub fn persist(&mut self, key: Key) -> io::Result<()> {
         if self.cache.contains_key(&key) { self.write_doc(key) } else { Ok(()) }
+    }
+
+    /// Apply each local edit from the same file version, in a private
+    /// copy. A retry after a failed file write must not add the same edit
+    /// to the live doc a second time.
+    pub fn prepare_merge(&mut self, key: Key, edits: &[(&str, Origin)]) -> io::Result<Option<PreparedMerge>> {
+        let Some(base) = self.entries.get(&key).map(|e| e.version.clone()) else { return Ok(None) };
+        let staged = self.prepare_change(key)?;
+        for &(text, origin) in edits {
+            staged.doc.apply_from(&base, text, origin).map_err(io::Error::other)?;
+        }
+        Ok(Some(staged))
+    }
+
+    fn prepare_change(&mut self, key: Key) -> io::Result<PreparedMerge> {
+        let original = self.checked_doc(key)?;
+        let before = original.version();
+        let doc = NoteDoc::load(&original.to_bytes(), original.peer()).map_err(io::Error::other)?;
+        doc.set_author(self.author.as_deref());
+        Ok(PreparedMerge { key, before, doc })
+    }
+
+    /// Create the restore on a private copy until its file is safely
+    /// written. A failed restore must never enter the live sync history.
+    pub fn prepare_restore(&mut self, key: Key, version: &Version) -> io::Result<PreparedMerge> {
+        let staged = self.prepare_change(key)?;
+        staged.doc.restore(version).map_err(io::Error::other)?;
+        Ok(staged)
     }
 
     /// The editor's unsaved `text` for a note another device changed
@@ -337,7 +433,7 @@ impl Replica {
     /// from: another app's, for a file changed outside before it was read.
     pub fn absorb_as(&mut self, key: Key, text: &str, origin: Origin) -> io::Result<Option<String>> {
         let Some(base) = self.entries.get(&key).map(|e| e.version.clone()) else { return Ok(None) };
-        let merged = self.doc(key).apply_from(&base, text, origin).map_err(io::Error::other)?;
+        let merged = self.checked_doc(key)?.apply_from(&base, text, origin).map_err(io::Error::other)?;
         self.write_doc(key)?;
         Ok(Some(merged))
     }
@@ -366,19 +462,19 @@ impl Replica {
         if !self.entries.contains_key(&key) {
             return Vec::new();
         }
-        self.doc(key).history()
+        self.checked_doc(key).map(NoteDoc::history).unwrap_or_default()
     }
 
     /// The note's text at `version`.
     pub fn text_at(&mut self, key: Key, version: &Version) -> io::Result<String> {
-        self.doc(key).text_at(version).map_err(io::Error::other)
+        self.checked_doc(key)?.text_at(version).map_err(io::Error::other)
     }
 
     /// The note becomes what it was at `version`, as a new version, and
     /// its text comes back, to be written and then
     /// [`record`](Replica::record)ed.
     pub fn restore(&mut self, key: Key, version: &Version) -> io::Result<String> {
-        let doc = self.doc(key);
+        let doc = self.checked_doc(key)?;
         let changed = doc.restore(version).map_err(io::Error::other)?;
         let text = doc.text();
         if changed {
@@ -387,27 +483,78 @@ impl Replica {
         Ok(text)
     }
 
-    /// The note's doc: in memory, else from its file, else a new one. A
-    /// file that does not decode is set aside, not lost.
+    /// The sync trait needs a doc even on failure, but local operations
+    /// must never edit its placeholder. That would send a new history to
+    /// other devices even though the eventual disk write is refused.
+    fn checked_doc(&mut self, key: Key) -> io::Result<&NoteDoc> {
+        self.doc(key);
+        self.readable(key)?;
+        Ok(&self.cache[&key])
+    }
+
+    fn readable(&self, key: Key) -> io::Result<()> {
+        if let Some(&kind) = self.unreadable.get(&key) {
+            return Err(io::Error::new(kind, "could not read this note’s history"));
+        }
+        Ok(())
+    }
+
+    /// The note's doc: in memory, else from its file, else a new one.
     fn doc(&mut self, key: Key) -> &NoteDoc {
+        self.load_doc(key, false);
+        &self.cache[&key]
+    }
+
+    /// Only recording actual Markdown can rebuild a corrupt snapshot
+    /// from scratch. A history read or a sync retry has no such text.
+    fn load_doc(&mut self, key: Key, from_markdown: bool) {
         if !self.cache.contains_key(&key) {
             if self.cache.len() >= CACHED {
                 self.unload();
             }
             let path = self.doc_path(key);
-            let waiting = self.writer.waiting(key);
-            let doc = match waiting.map_or_else(|| fs::read(&path), Ok) {
-                Ok(bytes) => NoteDoc::load(&bytes, self.peer).unwrap_or_else(|_| {
-                    let _ = fs::rename(&path, path.with_extension("loro.bad"));
-                    NoteDoc::new(self.peer)
-                }),
-                Err(_) => NoteDoc::new(self.peer),
+            let loaded = if let Some(bytes) = self.writer.waiting(key) {
+                // A pending snapshot is different from the file on disk.
+                NoteDoc::load(&bytes, self.peer).map_err(io::Error::other)
+            } else {
+                match fs::read(&path) {
+                    Ok(bytes) => match NoteDoc::load(&bytes, self.peer) {
+                        Ok(doc) => self.check_doc(key, doc),
+                        Err(_) if from_markdown => set_aside(&path, &bytes).map(|()| NoteDoc::new(self.peer)),
+                        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+                    },
+                    // A new, untouched blank note may not have a file.
+                    // Any indexed version must still be recoverable.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => self.check_doc(key, NoteDoc::new(self.peer)),
+                    Err(e) => Err(e),
+                }
             };
+            let doc = loaded.unwrap_or_else(|error| {
+                self.unreadable.insert(key, error.kind());
+                NoteDoc::new(self.peer)
+            });
             doc.set_author(self.author.as_deref());
             self.clean.insert(key, doc.version());
             self.cache.insert(key, doc);
         }
-        &self.cache[&key]
+    }
+
+    /// Check a snapshot only when first loading it. Equal frontiers alone
+    /// cannot distinguish two notes written by this peer in the same run.
+    /// Incoming changes can already be ahead of the Markdown file, so in
+    /// that case validate the indexed version, not the newest text.
+    fn check_doc(&self, key: Key, doc: NoteDoc) -> io::Result<NoteDoc> {
+        if let Some(entry) = self.entries.get(&key) {
+            let text = if doc.version() == entry.version {
+                doc.text()
+            } else {
+                doc.text_at(&entry.version).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            };
+            if text_hash(&text) != entry.hash {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "note history does not match its index"));
+            }
+        }
+        Ok(doc)
     }
 
     /// The device writing here from now on (sync on), named in each change
@@ -427,11 +574,12 @@ impl Replica {
     /// writes one) goes to disk first, not lost.
     fn unload(&mut self) {
         for (k, doc) in self.cache.drain() {
-            if self.clean.get(&k) != Some(&doc.version()) {
-                self.writer.write(k, doc.to_bytes());
+            if !self.unreadable.contains_key(&k) && self.clean.get(&k) != Some(&doc.version()) {
+                let _ = self.writer.write(k, doc.to_bytes());
             }
         }
         self.clean.clear();
+        self.unreadable.clear();
     }
 
     fn doc_path(&self, key: Key) -> PathBuf {
@@ -439,8 +587,9 @@ impl Replica {
     }
 
     fn write_doc(&mut self, key: Key) -> io::Result<()> {
+        self.readable(key)?;
         let doc = &self.cache[&key];
-        self.writer.write(key, doc.to_bytes());
+        self.writer.write(key, doc.to_bytes())?;
         self.clean.insert(key, doc.version());
         Ok(())
     }
@@ -491,6 +640,7 @@ impl Docs for Replica {
 /// The thread that writes docs. Only the newest bytes for a doc are kept
 /// while it waits, so a burst of saves to one note is one write.
 struct Writer {
+    dir: PathBuf,
     waiting: Arc<Mutex<HashMap<Key, Vec<u8>>>>,
     tx: Option<mpsc::Sender<Key>>,
     thread: Option<JoinHandle<()>>,
@@ -501,6 +651,7 @@ impl Writer {
         let waiting: Arc<Mutex<HashMap<Key, Vec<u8>>>> = Arc::default();
         let (tx, rx) = mpsc::channel::<Key>();
         let shared = waiting.clone();
+        let notes = dir.clone();
         let thread = std::thread::Builder::new()
             .name("carnet-replica".into())
             .spawn(move || {
@@ -508,11 +659,10 @@ impl Writer {
                     let Some(bytes) = shared.lock().map_or(None, |w| w.get(&key).cloned()) else {
                         continue;
                     };
-                    let path = dir.join(format!("{key}.loro"));
-                    let tmp = path.with_extension("loro.tmp");
-                    // A write that fails leaves the replica behind, not
-                    // wrong: the files are the truth.
-                    let _ = fs::write(&tmp, &bytes).and_then(|()| fs::rename(&tmp, &path));
+                    let path = notes.join(format!("{key}.loro"));
+                    // A failed write must not evict the newest copy. It
+                    // may include edits still waiting to reach Markdown.
+                    if write_note(&path, &bytes).is_err() { continue; }
                     // Done, unless newer bytes came while it was written;
                     // and taken off again if the note was forgotten
                     // meanwhile (`forget` found no file to remove yet).
@@ -530,16 +680,21 @@ impl Writer {
                 }
             })
             .ok();
-        Writer { waiting, tx: thread.is_some().then_some(tx), thread }
+        Writer { dir, waiting, tx: thread.is_some().then_some(tx), thread }
     }
 
-    fn write(&self, key: Key, bytes: Vec<u8>) {
+    fn write(&self, key: Key, bytes: Vec<u8>) -> io::Result<()> {
+        check_snapshot(&bytes)?;
+        if self.tx.is_none() {
+            return write_note(&self.dir.join(format!("{key}.loro")), &bytes);
+        }
         if let Ok(mut w) = self.waiting.lock() {
             w.insert(key, bytes);
         }
         if let Some(tx) = &self.tx {
             let _ = tx.send(key);
         }
+        Ok(())
     }
 
     /// A doc handed over and not on disk yet.
@@ -561,7 +716,17 @@ impl Drop for Writer {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // One final retry after transient failures, with no racing writer.
+        for (key, bytes) in self.waiting.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            let _ = write_note(&self.dir.join(format!("{key}.loro")), &bytes);
+        }
     }
+}
+
+fn write_note(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("loro.tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(tmp, path)
 }
 
 /// FNV-1a over the text's bytes: stable across runs and Rust versions,
@@ -638,6 +803,33 @@ fn set_stamp(dir: &Path, layout: u32) -> io::Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// NoteDoc::to_bytes returns an empty vector if the snapshot export
+/// failed. Even a blank note has a nonempty Loro snapshot.
+fn check_snapshot(bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "failed to export history"));
+    }
+    Ok(())
+}
+
+/// Preserve every damaged snapshot, including a previous recovery
+/// copy. On a full disk the original stays in place and remains protected.
+fn set_aside(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut backup = path.with_extension("loro.bad");
+    let mut file = loop {
+        match File::create_new(&backup) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                backup = path.with_extension(format!("loro.{:016x}.bad", random_u64()));
+            }
+            result => break result?,
+        }
+    };
+    file.write_all(bytes).and_then(|()| file.sync_all()).inspect_err(|_| {
+        let _ = fs::remove_file(&backup);
+    })?;
+    fs::remove_file(path)
 }
 
 /// `bytes` at `path`, whole or not at all: written beside it, then moved.
@@ -798,6 +990,244 @@ mod tests {
         assert_eq!(r.doc(k).text(), "rebuilt\n");
         assert!(dir.join(NOTES).join(format!("{k}.loro.bad")).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexed_history_must_belong_to_the_note_even_when_versions_match() {
+        let dir = temp("mixed-snapshots");
+        let (a, b) = (Key::random(), Key::random());
+        let mut r = Replica::open(&dir).unwrap();
+        r.record(a, "One.md", "one", Origin::Save).unwrap();
+        r.record(b, "Two.md", "two", Origin::Save).unwrap();
+        // A single run uses one peer. These two documents have exactly
+        // the same frontiers, even though their words differ.
+        assert_eq!(r.entry(a).unwrap().version, r.entry(b).unwrap().version);
+        let (pa, pb) = (r.doc_path(a), r.doc_path(b));
+        drop(r);
+        fs::copy(&pb, &pa).unwrap();
+        let before = snapshot(&dir);
+        let mut r = Replica::open(&dir).unwrap();
+        assert!(Docs::doc(&mut r, &a.to_string()).version_vector().is_empty(), "no foreign updates sent");
+        assert!(r.record(a, "One.md", "edited", Origin::Save).is_err());
+        assert!(Docs::doc(&mut r, &a.to_string()).version_vector().is_empty(), "the placeholder must stay empty");
+        assert!(r.persist(a).is_err());
+        assert_eq!(r.text(b), "two");
+        drop(r);
+        assert_eq!(snapshot(&dir), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn indexed_history_missing_after_a_partial_restore_is_not_a_blank_doc() {
+        let dir = temp("missing-history");
+        let key = Key::random();
+        let mut r = Replica::open(&dir).unwrap();
+        r.record(key, "One.md", "only copy", Origin::Save).unwrap();
+        r.record(key, "One.md", "", Origin::Save).unwrap();
+        let path = r.doc_path(key);
+        drop(r);
+        fs::remove_file(&path).unwrap();
+        let mut r = Replica::open(&dir).unwrap();
+        assert!(r.record(key, "One.md", "new text", Origin::Save).is_err());
+        assert!(r.persist(key).is_err());
+        drop(r);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_bytes_cannot_be_applied_as_a_remote_clear() {
+        let dir = temp("failed-decode");
+        let key = Key::random();
+        let mut r = Replica::open(&dir).unwrap();
+        r.record(key, "One.md", "keep these words", Origin::Save).unwrap();
+        let path = r.doc_path(key);
+        drop(r);
+        fs::write(&path, b"corrupt history").unwrap();
+        let mut r = Replica::open(&dir).unwrap();
+        assert!(r.checked_text(key).is_err());
+        assert!(r.persist(key).is_err());
+        drop(r);
+        assert!(snapshot(&dir).iter().any(|(_, bytes)| bytes == b"corrupt history"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_remote_changes_still_open_with_an_older_file_version() {
+        let dir = temp("remote-ahead");
+        let key = Key::random();
+        let blank = Key::random();
+        let mut r = Replica::open(&dir).unwrap();
+        r.record(key, "One.md", "before", Origin::Save).unwrap();
+        r.record(blank, "Blank.md", "", Origin::Import).unwrap();
+        let indexed = r.entry(key).unwrap().version.clone();
+        let remote = NoteDoc::load(&r.doc(key).to_bytes(), 77).unwrap();
+        remote.record("after", Origin::Save);
+        r.doc(key).import(&remote.updates()).unwrap();
+        r.persist(key).unwrap();
+        r.vault().set_folder("Trips", true);
+        r.persist_vault().unwrap();
+        r.set_applied().unwrap();
+        r.vault().set_folder("New", true);
+        r.persist_vault().unwrap();
+        drop(r);
+        let mut r = Replica::open(&dir).unwrap();
+        assert_eq!(r.checked_text(key).unwrap(), "after");
+        assert_eq!(r.text_at(key, &indexed).unwrap(), "before");
+        assert_eq!(r.checked_text(blank).unwrap(), "");
+        assert!(r.vault().folders().contains("New"));
+        assert!(!r.vault().layout_at(r.applied()).folders.contains("New"));
+        drop(r);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_valid_note_snapshot_cannot_be_used_as_the_vault() {
+        let dir = temp("note-as-vault");
+        let mut r = Replica::open(&dir).unwrap();
+        r.vault().set_folder("Trips", true);
+        r.persist_vault().unwrap();
+        r.set_applied().unwrap();
+        let key = Key::random();
+        r.record(key, "Plan.md", "private words", Origin::Save).unwrap();
+        let path = r.doc_path(key);
+        drop(r);
+        fs::copy(path, dir.join(VAULT)).unwrap();
+        assert!(Replica::open(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_applied_version_needs_its_actual_vault() {
+        let dir = temp("mismatched-vault");
+        let mut r = Replica::open(&dir).unwrap();
+        r.vault().set_folder("Trips", true);
+        r.persist_vault().unwrap();
+        r.set_applied().unwrap();
+        drop(r);
+        let path = dir.join(VAULT);
+        fs::remove_file(&path).unwrap();
+        assert!(Replica::open(&dir).is_err());
+        let other = NoteDoc::new(42);
+        other.set_folder("Other", true);
+        fs::write(&path, other.to_bytes()).unwrap();
+        assert!(Replica::open(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_background_write_still_serves_the_newest_history() {
+        let dir = temp("failed-writer");
+        let key = Key::random();
+        let mut r = Replica::open(&dir).unwrap();
+        r.record(key, "One.md", "before", Origin::Save).unwrap();
+        let path = r.doc_path(key);
+        drop(r);
+        let mut r = Replica::open(&dir).unwrap();
+        let tmp = path.with_extension("loro.tmp");
+        fs::create_dir(&tmp).unwrap();
+        r.record(key, "One.md", "after", Origin::Save).unwrap();
+        r.unload();
+        r.writer.tx = None;
+        r.writer.thread.take().unwrap().join().unwrap();
+        fs::remove_dir(tmp).unwrap();
+        assert_eq!(r.text(key), "after");
+        drop(r);
+        assert_eq!(Replica::open(&dir).unwrap().text(key), "after");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_vault_metadata_never_opens_as_an_empty_vault() {
+        for name in [VAULT, APPLIED] {
+            let dir = temp(name);
+            {
+                let mut r = Replica::open(&dir).unwrap();
+                r.vault().set_folder("Trips", true);
+                r.persist_vault().unwrap();
+                r.set_applied().unwrap();
+                r.record(Key::random(), "Trips/Plan.md", "Only copy", Origin::Save).unwrap();
+            }
+            fs::write(dir.join(name), b"not a snapshot").unwrap();
+            let before = snapshot(&dir);
+            assert!(Replica::open(&dir).is_err(), "opened a damaged {name}");
+            assert_eq!(snapshot(&dir), before);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn damaged_index_is_never_compacted_or_appended_to() {
+        let dir = temp("damaged-index");
+        let key = Key::random();
+        {
+            let mut r = Replica::open(&dir).unwrap();
+            for i in 0..80 {
+                r.record(key, "Trip.md", &format!("revision {i}"), Origin::Save).unwrap();
+            }
+        }
+        let original = fs::read_to_string(dir.join(INDEX)).unwrap();
+        for text in [format!("{original}damaged line\n"), original.trim_end().to_string()] {
+            fs::write(dir.join(INDEX), &text).unwrap();
+            assert!(Replica::open(&dir).is_err());
+            assert_eq!(fs::read_to_string(dir.join(INDEX)).unwrap(), text);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_damaged_doc_never_replaces_an_earlier_recovery_copy() {
+        let dir = temp("second-damage");
+        let key = Key::random();
+        let mut r = Replica::open(&dir).unwrap();
+        let path = r.doc_path(key);
+        let previous = path.with_extension("loro.bad");
+        fs::write(&previous, b"first recovery").unwrap();
+        fs::write(&path, b"second recovery").unwrap();
+        r.record(key, "Trip.md", "Markdown restored", Origin::Save).unwrap();
+        drop(r);
+        assert_eq!(fs::read(previous).unwrap(), b"first recovery");
+        assert!(snapshot(&dir).iter().any(|(_, bytes)| bytes == b"second recovery"));
+        assert_eq!(Replica::open(&dir).unwrap().text(key), "Markdown restored");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_transient_history_read_error_cannot_replace_the_original_doc() {
+        let dir = temp("transient-history");
+        let key = Key::random();
+        let mut r = Replica::open(&dir).unwrap();
+        let path = r.doc_path(key);
+        let original = NoteDoc::new(23);
+        original.record("An older version", Origin::Import);
+        original.record("Current text", Origin::Save);
+        let bytes = original.to_bytes();
+        fs::create_dir(&path).unwrap();
+        // A failed read returned no history. The file then becomes
+        // readable before the next save, while a placeholder is cached.
+        let _ = r.text(key);
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(r.record(key, "Trip.md", "New edit", Origin::Save).is_err());
+        drop(r);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_snapshot_export_never_empties_existing_history() {
+        let dir = temp("empty-export");
+        let key = Key::random();
+        let r = Replica::open(&dir).unwrap();
+        let path = r.doc_path(key);
+        let original = NoteDoc::new(15);
+        original.record("Existing version", Origin::Save);
+        let bytes = original.to_bytes();
+        fs::write(&path, &bytes).unwrap();
+        assert!(r.writer.write(key, Vec::new()).is_err());
+        drop(r);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Every file under `dir`, and what it holds.

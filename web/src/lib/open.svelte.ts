@@ -28,6 +28,12 @@ class Opener {
       return true;
     }
     const path = sync.linkedFile(folder, href);
+    // A note may arrive before the upload and its vault entry. Following
+    // this relative URL would navigate away from the note.
+    if (!path && /^(?:\.\.?\/)*attachments\//i.test(href)) {
+      sync.say('This attachment isn’t available yet. Try again after it syncs.');
+      return true;
+    }
     if (!path) return false;
     if (could_run(fileName(path))) this.asking = path;
     else void this.open(path);

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { type Entry, Uploads } from './uploads';
+import { describe, expect, it, vi } from 'vitest';
+import { type Entry, putFile, Uploads } from './uploads';
 
 /// A list kept as the browser's database keeps it: each read and write
 /// a moment later, as IndexedDB's are.
@@ -22,6 +22,23 @@ function kept(start: Entry[] = []) {
 }
 
 describe('Uploads', () => {
+  it('ends a stuck PUT so it can be offered again after reconnecting', async () => {
+    vi.useFakeTimers();
+    const request = vi.fn((_url: string, options: RequestInit) => new Promise<Response>((_, reject) => {
+      options.signal?.addEventListener('abort', () => reject(options.signal?.reason));
+    }));
+    vi.stubGlobal('fetch', request);
+    try {
+      const result = expect(putFile('/file', new Uint8Array([1]))).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await result;
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps a file said sent at once as sent, not waiting', async () => {
     // A fast server: its "sent" comes while the file is still being
     // kept here. Asked in that order, the list ends empty.
@@ -97,4 +114,33 @@ describe('Uploads', () => {
     void up.sent('b');
     expect(await up.going('attachments/b.png')).toBeUndefined();
   });
+});
+
+it('serializes changes across tabs and keeps a second path for the same bytes until saved', async () => {
+  let last = Promise.resolve<unknown>(null);
+  const request = vi.fn((_key: string, work: () => Promise<unknown>) => last = last.then(work));
+  vi.stubGlobal('navigator', { locks: { request } });
+  try {
+    const k = kept();
+    const first = new Uploads(k.keep);
+    const second = new Uploads(k.keep);
+    await Promise.all([first.add('a', 'id'), second.add('b', 'id')]);
+    expect(k.now()).toEqual([['a', 'id'], ['b', 'id']]);
+    await first.sent('id', (path) => path === 'a');
+    expect(k.now()).toEqual([['b', 'id']]);
+    expect(request).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps unreadable files through cleanup and retries them on the next reload', async () => {
+  const k = kept([['a', 'id'], ['b', 'gone']]);
+  const up = new Uploads(k.keep);
+  const offer = vi.fn(() => 'id');
+  await up.resume(async (id) => id === 'id' ? undefined : null, offer, () => []);
+  expect(k.now()).toEqual([['a', 'id']]);
+  expect(offer).not.toHaveBeenCalled();
+  await up.resume(async () => new Uint8Array([1]), offer, () => ['id']);
+  expect(offer).toHaveBeenCalledWith('a', new Uint8Array([1]));
 });

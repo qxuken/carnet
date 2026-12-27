@@ -386,8 +386,6 @@ pub struct Session {
     /// Rooms new to this device the server has named since the login
     /// (`Changed`): at most [`MAX_NEW_ROOMS`].
     announced: usize,
-    /// Said [`TOO_MANY_NEW`] this login.
-    too_many: bool,
     /// Said [`FILES_UNREACHABLE`] this login.
     unreachable: bool,
     /// Of those, the ones whose join isn't answered yet, and how many came
@@ -399,6 +397,8 @@ pub struct Session {
     /// mostly with words, the next login brings the rest
     /// ([`Event::MoreToCome`]).
     more_later: bool,
+    /// Already requested the next login or said [`TOO_MANY_NEW`].
+    said_more: bool,
 }
 
 /// The most rooms new to this device a server may name in one login
@@ -418,14 +418,13 @@ impl Session {
     /// names would, it's said, and the rest wait for a login of the
     /// person's own making.
     fn more_or_not(&mut self) {
-        if !self.more_later || !self.fresh.is_empty() {
+        if !self.more_later || self.said_more || !self.fresh.is_empty() {
             return;
         }
-        self.more_later = false;
+        self.said_more = true;
         if self.fresh_empty * 10 <= self.announced {
             self.events.push(Event::MoreToCome);
-        } else if !self.too_many {
-            self.too_many = true;
+        } else {
             self.events.push(Event::Failed(TOO_MANY_NEW.into()));
         }
     }
@@ -493,7 +492,7 @@ impl Session {
             fresh: HashSet::new(),
             fresh_empty: 0,
             more_later: false,
-            too_many: false,
+            said_more: false,
             unreachable: false,
         }
     }
@@ -1098,6 +1097,10 @@ impl Session {
     /// lost: what the server lacks is worked out again on the next join.
     pub fn disconnected(&mut self) {
         self.state = State::Offline;
+        // The driver may still be holding back a send until a local
+        // save finishes. Never flush those frames ahead of the next
+        // socket's Hello. Rejoining sends whatever is still missing.
+        self.out.clear();
         if self.pairing.take().is_some() {
             self.events.push(Event::PairFailed("the connection dropped".into()));
         }
@@ -1167,7 +1170,7 @@ impl Session {
                 self.read_only.clear();
                 self.full.clear();
                 self.announced = 0;
-                self.too_many = false;
+                self.said_more = false;
                 self.unreachable = false;
                 self.fresh.clear();
                 self.fresh_empty = 0;
@@ -1239,7 +1242,9 @@ impl Session {
                     // that login comes at once is for the joins to say.
                     self.more_later = true;
                     self.more_or_not();
-                } else {
+                } else if !self.more_later {
+                    // Live changes may arrive before the next login.
+                    // Never advance past an earlier room we deferred.
                     self.cursor = newest;
                 }
             }

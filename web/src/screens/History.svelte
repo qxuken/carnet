@@ -12,10 +12,25 @@
 
   let { key, back, wide }: { key: string; back: () => void; wide: boolean } = $props();
   const list = $derived((sync.version, sync.history(key)));
-  let shown = $state(0);
+  // Another device can prepend history while a version is being read.
+  // Hold its identity, and confirm against the current note at that time.
+  let selected = $state<string | null>(null);
+  const shown = $derived(selected === null ? 0 : list.findIndex((p) => p.version === selected));
   /// On a phone: a version open, or the list.
   let reading = $state(false);
-  let restoring = $state(false);
+  let restoring = $state<string | null>(null);
+  $effect(() => {
+    void sync.version;
+    if (restoring && sync.source(key)?.[1] !== restoring) {
+      restoring = null;
+      sync.say('The note changed. Review it before restoring.');
+    }
+    if (shown < 0) {
+      selected = null;
+      restoring = null;
+      reading = false;
+    }
+  });
   let box: HTMLElement | undefined = $state();
   const past = $derived(list[shown]);
   const html = $derived(past ? sync.pastHtml(key, past.version) : '');
@@ -47,14 +62,15 @@
   const detail = (i: number) => (i === 0 ? `The note as it is · ${words(list[i])}` : `${ago(list[i].time)} · ${words(list[i])}`);
 
   function pick(i: number) {
-    shown = i;
-    restoring = false;
+    selected = i === 0 ? null : list[i].version;
+    restoring = null;
     reading = true;
   }
 
   function restore() {
-    const when = ago(list[shown].time);
-    if (sync.restore(key, list[shown].version)) {
+    if (!past || !restoring || sync.source(key)?.[1] !== restoring) return;
+    const when = ago(past.time);
+    if (sync.restore(key, past.version)) {
       sync.say(`Restored the version from ${when}`);
       back();
     }
@@ -89,14 +105,14 @@
         {/if}
         <span class="meta">{shown === 0 ? 'The note as it is' : `The version from ${ago(past.time)}`} · {made(past).replace(/^./, (c) => c.toLowerCase())}</span>
         {#if shown !== 0 && !restoring}
-          <button class="pill" onclick={() => (restoring = true)}><Icon name="undo" size={16} /> Restore</button>
+          <button class="pill" onclick={() => (restoring = sync.source(key)?.[1] ?? null)}><Icon name="undo" size={16} /> Restore</button>
         {/if}
       </header>
       {#if restoring}
         <div class="confirm">
           <p>The note becomes this version again, on every device. What it is now stays in its history, to restore in turn.</p>
           <div class="buttons">
-            <button class="pill" onclick={() => (restoring = false)}>Cancel</button>
+            <button class="pill" onclick={() => (restoring = null)}>Cancel</button>
             <button class="pill primary" onclick={restore}>Yes, restore</button>
           </div>
         </div>

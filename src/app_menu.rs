@@ -78,11 +78,11 @@ impl Carnet {
                 key("Open Note in New Window", keys::NEW_WINDOW).enabled(main && self.peek.is_none()),
                 MenuItem::separator(),
                 key("Save", keys::SAVE),
-                act("Copy Note as Markdown", "copy-note"),
+                act("Copy Note as Markdown", "copy-note").enabled(self.unavailable_target().is_none()),
                 act(reveal_label(), "reveal-note"),
                 MenuItem::separator(),
-                key(if note.pinned { "Unpin Note" } else { "Pin Note" }, keys::PIN),
-                key("Move Note to Deleted", keys::TRASH),
+                key(if note.pinned { "Unpin Note" } else { "Pin Note" }, keys::PIN).enabled(!self.reading()),
+                key("Move Note to Deleted", keys::TRASH).enabled(!self.reading()),
                 MenuItem::separator(),
                 act("Close Window", "close").accel("mod+w"),
             ],
@@ -195,7 +195,7 @@ impl Carnet {
             "history" if self.unavailable_target().is_some() => {},
             "history" => self.show_history(),
             "reveal-note" => {
-                if let Some(p) = self.unavailable_target().or_else(|| self.store.notes[self.current].path.clone())
+                if let Some(p) = self.unavailable_target().or_else(|| self.peek.as_ref().map(|p| p.path.clone())).or_else(|| self.store.notes[self.current].path.clone())
                     && let Err(e) = store::reveal(&p)
                 {
                     self.error = Some(format!("Couldn't open the folder: {e}"));

@@ -326,7 +326,14 @@ impl Carnet {
         if let Some((done, all)) = self.todos {
             meta.push_str(&format!("  ·  {done} of {all} done"));
         }
-        let error = self.error.clone();
+        // Leave Undo reachable while a move notice is on screen.
+        let error = self.error.clone().or_else(|| {
+            self.failed_saves.get(&self.store.notes[self.current].id)
+                .or_else(|| self.failed_saves.values().next())
+                .map(|save| save.warning.clone())
+        }).or_else(|| {
+            (self.store.pins_unsaved && self.notice.is_none()).then(|| "Couldn't save pins".into())
+        });
         let notice = self.notice.as_ref().map(|n| (n.text.clone(), n.undo.is_some()));
         // Reading a deleted note: when it went, and the ways out.
         let peek = self.peek.as_ref().map(|p| (p.what.clone(), p.armed, p.is_folder));
@@ -3647,6 +3654,8 @@ impl Carnet {
             KeyCode::Left | KeyCode::Right if m.super_key => {
                 self.line_edge(core, code == KeyCode::Left, shift);
             }
+            // The note shortcut comes before deleting a word or selection.
+            KeyCode::Backspace if chord && shift && !m.alt => self.on_plain(Msg::DeleteNote),
             // Cmd+Backspace: to the start of the line.
             KeyCode::Backspace if m.super_key && !shift => {
                 self.line_edge(core, true, true);

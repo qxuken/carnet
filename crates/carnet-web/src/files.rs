@@ -32,6 +32,18 @@ impl Vault {
         self.notes.import_note(folder, file, text, &brought, &mut WebRandom).map_err(|e| JsError::new(&e))
     }
 
+    /// A drop in order. Each file gets a [key, error] pair.
+    pub fn import_notes(&mut self, folder: &str, files: Vec<String>, texts: Vec<String>, names: Vec<String>, paths: Vec<String>) -> js_sys::Array {
+        let brought: Vec<_> = names.into_iter().zip(paths).collect();
+        let files = files.iter().zip(&texts).map(|(f, t)| (f.as_str(), t.as_str()));
+        self.notes.import_notes(folder, files, &brought, &mut WebRandom).into_iter().map(|result| {
+            match result {
+                Ok(key) => js_sys::Array::of2(&key.into(), &JsValue::NULL),
+                Err(why) => js_sys::Array::of2(&JsValue::NULL, &why.into()),
+            }
+        }).collect()
+    }
+
     /// The welcome note, its shortcuts as this browser's system writes
     /// them (`mac`): the one nobody has written in, or a new one. Its key.
     pub fn add_welcome(&mut self, mac: bool) -> String {

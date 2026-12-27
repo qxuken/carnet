@@ -154,7 +154,7 @@ fn now() -> u64 {
 /// A new invite, kept by its hash. With no account yet, it makes the
 /// owner's, good for a day ([`OWNER_INVITE_DAYS`]); else, for a week.
 pub fn new_invite(store: &mut impl Storage) -> Result<InviteCode, Failed> {
-    let owner = store.accounts() == 0;
+    let owner = store.checked_accounts()? == 0;
     invite(store, owner)
 }
 
@@ -205,21 +205,24 @@ type Seams = (Arc<dyn Quota>, Arc<dyn Admission>, Option<carnet_sync::password::
 /// The server's OPAQUE key, made the first time and kept in `data`
 /// (`opaque.key`, readable by the server alone): a new one would make
 /// every password set with the old one fail.
-fn opaque_key(data: &std::path::Path) -> std::io::Result<carnet_sync::password::Server> {
+fn opaque_key(data: &std::path::Path, store: &dyn Storage) -> std::io::Result<carnet_sync::password::Server> {
     use carnet_sync::password::Server;
     let path = data.join("opaque.key");
     match std::fs::read(&path) {
         Ok(b) => Server::from_bytes(&b).ok_or_else(|| std::io::Error::other(format!("{}: not an OPAQUE key", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let server = Server::generate(&mut OsRandom);
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, server.to_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            if store.has_passwords().map_err(std::io::Error::other)? {
+                return Err(std::io::Error::other(format!(
+                    "Password records exist. Restore the original {} before starting with passwords enabled.", path.display()
+                )));
             }
-            std::fs::rename(&tmp, &path)?;
+            let server = Server::generate(&mut OsRandom);
+            // A concurrent first start must never replace an existing key.
+            let mut tmp = tempfile::NamedTempFile::new_in(data)?;
+            std::io::Write::write_all(&mut tmp, &server.to_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&path)?;
+            crate::blobs::sync_dir(data)?;
             Ok(server)
         }
         Err(e) => Err(e),
@@ -691,10 +694,10 @@ pub async fn serve_started(
 ) -> std::io::Result<()> {
     let started = now();
     // Its own user's alone, before anything is made in it.
+    crate::sqlite::check_complete(&config.data).map_err(std::io::Error::other)?;
     crate::private::data_dir(&config.data)?;
     let Host { routes, quota, admission, signup, passwords, password_emails, first_invite, store: hosted_store, blobs: hosted_blobs, ready } = host;
-    let passwords = if passwords { Some(opaque_key(&config.data)?) } else { None };
-    let takes_passwords = passwords.is_some();
+    let takes_passwords = passwords;
     let takes_signups = signup.is_some();
     // Files: on disk beside the databases, reached by signed links,
     // unless the host keeps them elsewhere.
@@ -705,19 +708,21 @@ pub async fn serve_started(
     // The store made ready off the async threads: a database's client
     // blocks (as the hub does, on its own thread, from then on).
     let (data, kept) = (config.data.clone(), files.clone());
-    let (store, blobs) = tokio::task::spawn_blocking(move || -> std::io::Result<(Store, Box<dyn Blobs>)> {
+    let (store, blobs, passwords) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         let mut blobs = blobs;
         let mut store: Store = match hosted_store {
             Some(store) => store,
             None => {
                 // Those a server before kept in its databases are moved out
                 // into files, once.
-                let store = Sharded::open(&data).map_err(std::io::Error::other)?;
+                let store = Sharded::open_for(&data, Some(in_bucket)).map_err(std::io::Error::other)?;
                 let mut moved = 0;
                 for (account, _, _) in store.account_list() {
                     let blobs = store.take_blobs(&account).map_err(std::io::Error::other)?;
                     for (id, sealed) in &blobs {
-                        kept.keep(&account, id, sealed)?;
+                        if !kept.keep(&account, id, sealed)? && std::fs::read(kept.path(&account, id))? != *sealed {
+                            return Err(std::io::Error::other("attachment differs between disk and SQLite. Both copies have been retained"));
+                        }
                     }
                     if !blobs.is_empty() {
                         store.drop_blobs(&account).map_err(std::io::Error::other)?;
@@ -730,8 +735,9 @@ pub async fn serve_started(
                 Box::new(store)
             }
         };
-        if store.accounts() == 0 && !start.keep_untracked_files {
-            let strangers = crate::blobs::strangers(blobs.as_mut(), |a| store.has_account(a));
+        let empty = store.checked_accounts().map_err(std::io::Error::other)? == 0;
+        if empty && !start.keep_untracked_files {
+            let strangers = crate::blobs::strangers(blobs.as_mut(), |a| store.has_account(a)).map_err(std::io::Error::other)?;
             if !strangers.is_empty() {
                 let (place, other) = if in_bucket { ("The bucket", "another bucket (or another folder in it)") } else { ("The data folder", "another data folder") };
                 return Err(std::io::Error::other(format!(
@@ -740,12 +746,13 @@ pub async fn serve_started(
                 )));
             }
         }
-        if first_invite && store.accounts() == 0 {
+        let passwords = passwords.then(|| opaque_key(&data, store.as_ref())).transpose()?;
+        if first_invite && empty {
             let code = new_invite(&mut store).map_err(std::io::Error::other)?;
             println!("carnet-server: no accounts yet. Invite code for the first account (owner):");
             println!("    {}   ({OWNER_INVITE_NOTE})", code.text());
         }
-        Ok((store, blobs))
+        Ok((store, blobs, passwords))
     })
     .await
     .map_err(std::io::Error::other)??;
@@ -1391,10 +1398,13 @@ async fn blob_put(
     let (file, tmp) = staged.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     let mut got = 0u64;
+    use sha2::{Digest, Sha256};
+    let mut checksum = Sha256::new();
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else { return failed(StatusCode::BAD_REQUEST) };
         got += chunk.len() as u64;
+        checksum.update(&chunk);
         if got > len {
             return failed(StatusCode::BAD_REQUEST);
         }
@@ -1414,8 +1424,8 @@ async fn blob_put(
     let files = l.files.clone();
     let kept = tokio::task::spawn_blocking(move || {
         let (account, id) = &upload.key;
-        let new = files.publish(account, id, tmp)?;
-        files.unmark(account, id);
+        let new = files.publish(account, id, tmp, &crate::blobs::hex(&checksum.finalize()))?;
+        files.try_unmark(account, id)?;
         Ok::<_, std::io::Error>(new)
     }).await;
     match kept {

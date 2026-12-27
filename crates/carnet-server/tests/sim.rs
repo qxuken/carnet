@@ -519,6 +519,38 @@ fn run(seed: u64, devices: usize, steps: usize) -> Stats {
     }
 }
 
+/// The web editor holds outgoing frames while it saves to IndexedDB.
+/// The connection can drop before the driver takes those frames.
+#[test]
+fn a_disconnect_before_flush_rejoins_and_sends_the_edit_once() {
+    let mut w = World::with(14, 2, Box::<Memory>::default());
+    let room = ROOMS[0];
+    w.devices[0].notes.doc(room).record("List\n", Origin::Save);
+    w.settle();
+    assert_eq!(w.devices[1].notes.doc(room).text(), "List\n");
+
+    let a = &mut w.devices[0];
+    a.notes.doc(room).record("List\nTent\n", Origin::Save);
+    a.session.saved(room, &mut a.notes, &mut w.rng);
+    assert_eq!(a.session.waiting(), 1);
+    w.disconnect(0);
+
+    let b = &mut w.devices[1];
+    b.notes.doc(room).record("Trip\nList\n", Origin::Save);
+    b.session.saved(room, &mut b.notes, &mut w.rng);
+    w.flush(1);
+    while w.deliver_one() {}
+
+    // The local save finishes as the new connection opens. The next
+    // flush must begin with this socket's reply to the greeting.
+    w.connect(0);
+    w.settle();
+    for d in &mut w.devices {
+        assert_eq!(d.notes.doc(room).text(), "Trip\nList\nTent\n");
+        assert_eq!(d.session.waiting(), 0);
+    }
+}
+
 #[test]
 fn devices_converge_and_the_server_reads_nothing() {
     let seeds: u64 = std::env::var("SIM_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);

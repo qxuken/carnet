@@ -119,6 +119,28 @@ fn page_focused(app: &Carnet, d: &Drive) -> bool {
 use std::rc::Rc;
 use carnet_core::doc::Float;
 
+#[test]
+fn integrity_a_damaged_known_note_can_be_recovered_offline_without_replacing_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("notes");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("Trip.md");
+    std::fs::write(&file, "# Trip\n\nSave the receipt.\n").unwrap();
+    drop(Store::open(dir.clone()).unwrap());
+    std::fs::write(&file, [0; 2048]).unwrap();
+    let mut app = Carnet::new(Store::open(dir).unwrap());
+    let mut d = Drive::new(Core::new(), 1100.0, 740.0).framing();
+    d.frame(&mut app);
+    assert!(drawn(&mut d, &mut app, "Check file before syncing"));
+    assert!(drawn(&mut d, &mut app, "Recover a separate copy"));
+    assert!(!drawn(&mut d, &mut app, "Download"));
+    app.on_plain(Msg::RecoverSyncedCopy);
+    d.frame(&mut app);
+    assert!(app.store.notes[app.current].markdown().contains("Save the receipt."));
+    assert_ne!(app.store.notes[app.current].path.as_ref(), Some(&file));
+    assert_eq!(std::fs::read(&file).unwrap(), vec![0; 2048]);
+}
+
 #[cfg(unix)]
 #[test]
 fn unavailable_notes_have_a_read_only_page_and_retry_opens_the_real_note() {
@@ -1193,6 +1215,24 @@ fn the_library_menu_deletes_the_note_it_was_opened_on() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn switching_clean_notes_in_a_large_library() {
+    let (mut app, _d, dir) = plans("switch-many");
+    for i in 2..10_000 {
+        let mut n = Note::new("Other", Doc::default());
+        n.path = Some(dir.join(format!("Other {i}.md")));
+        n.dirty = false;
+        app.store.notes.push(n);
+    }
+    let start = Instant::now();
+    for i in 0..20 {
+        app.open(i % 2);
+    }
+    println!("10k library, time per note switch {:?}", start.elapsed() / 20);
+    assert_eq!(app.store.notes[app.current].title, "Plans");
+    remove_test_dir(dir);
+}
+
 /// Not a pass/fail bound: prints what a frame costs on a big note, run with
 /// `cargo test --release big_note -- --nocapture`.
 #[test]
@@ -1468,6 +1508,9 @@ fn markdown_files_dropped_on_the_window_come_in_as_notes() {
     drop(&mut app, &mut d, vec![write("Bad.md", &[0xff, 0xfe, b'x'])], page);
     assert_eq!(app.error.as_deref(), Some("Couldn't import \u{201c}Bad.md\u{201d}: it isn't text Carnet can read (not UTF-8)"));
     assert!(!dir.join("Work/Bad.md").exists());
+    drop(&mut app, &mut d, vec![write("Zero.md", b"# Title\n\0\0")], page);
+    assert!(app.error.as_deref().is_some_and(|e| e.contains("binary data")));
+    assert!(!dir.join("Work/Zero.md").exists());
     assert_eq!(title(&app), "Trip");
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(outside);
@@ -4002,6 +4045,60 @@ fn hidden_marks_at_line_edges_in_cells_and_other_scripts() {
 }
 
 #[test]
+fn the_trash_shortcut_in_the_editor_moves_the_whole_note_with_its_latest_words() {
+    let (mut app, mut d, dir) = plans("page-trash");
+    type_in(&mut app, &mut d, " for July");
+    assert!(page_focused(&app, &d));
+    key_with(&mut app, &mut d, "backspace", if cfg!(target_os = "macos") { CMD_SHIFT } else { CTRL_SHIFT });
+    assert!(std::fs::read_to_string(dir.join(".trash/Plans.md")).unwrap().contains("draft for July"));
+    key_with(&mut app, &mut d, "z", CTRL);
+    assert_eq!(texts(&app)[0], "draft for July");
+    remove_test_dir(dir);
+}
+
+#[test]
+fn a_pinned_note_can_be_undone_even_if_the_pin_list_is_unreadable() {
+    let (mut app, mut d, dir) = plans("trash-note-pins");
+    app.pin(app.current);
+    let pins = dir.join(".pinned");
+    std::fs::write(&pins, [0xff]).unwrap();
+    app.on_plain(Msg::DeleteNote);
+    d.frame(&mut app);
+    assert!(dir.join(".trash/Plans.md").exists());
+    let undo = d.key_of("undo").expect("the note moved, so offer Undo");
+    d.click_key(&mut app, undo);
+    d.frame(&mut app);
+    assert_eq!(app.store.notes[app.current].title, "Plans");
+    assert!(app.store.notes[app.current].pinned);
+    assert!(std::fs::read_to_string(dir.join("Plans.md")).unwrap().contains("draft"));
+    assert_eq!(std::fs::read(&pins).unwrap(), [0xff]);
+    remove_test_dir(dir);
+}
+
+#[test]
+fn a_folder_move_to_deleted_can_be_undone_even_if_the_pin_list_is_unreadable() {
+    let (mut app, mut d, dir) = fresh("trash-folder-pins");
+    let folder = app.store.create_folder("", "Trip").unwrap();
+    app.folder_action(&folder, "new-note");
+    type_in(&mut app, &mut d, "Tickets");
+    app.save_current();
+    app.pin(app.current);
+    let pins = dir.join(".pinned");
+    std::fs::write(&pins, [0xff]).unwrap();
+
+    app.folder_action(&folder, "delete");
+    d.frame(&mut app);
+    assert!(dir.join(".trash/Trip/Tickets.md").exists());
+    let undo = d.key_of("undo").expect("the folder moved, so offer Undo");
+    assert_eq!(std::fs::read(&pins).unwrap(), [0xff]);
+    d.click_key(&mut app, undo);
+    d.frame(&mut app);
+    assert!(dir.join("Trip/Tickets.md").exists());
+    assert!(app.store.notes.iter().any(|n| n.title == "Tickets" && n.folder == folder));
+    remove_test_dir(dir);
+}
+
+#[test]
 fn a_folder_with_notes_goes_to_the_trash_whole_and_comes_back() {
     let (mut app, mut d, dir) = fresh("trash-folder");
     let folder = app.store.create_folder("", "Q3").unwrap();
@@ -4842,10 +4939,17 @@ fn a_deleted_note_opens_to_read_then_comes_back_or_goes_forever() {
     type_in(&mut app, &mut d, "more");
     assert_eq!(carnet_core::doc::to_markdown(None, app.doc()), before, "read, not written");
     // The note behind it isn't pinned or trashed from here.
-    let behind = app.store.notes.len();
+    let behind = app.store.notes[app.current].id;
     app.on_plain(Msg::DeleteNote);
     app.on_plain(Msg::PinNote);
-    assert!(app.store.notes.len() == behind && !app.store.notes.iter().any(|n| n.pinned));
+    d.core.set_focus(None);
+    key_with(&mut app, &mut d, "p", CTRL_SHIFT);
+    assert!(!app.store.notes[app.current].pinned);
+    key_with(&mut app, &mut d, "backspace", CTRL_SHIFT);
+    assert_eq!(app.store.notes[app.current].id, behind);
+    app.page_action("copy-note");
+    d.frame(&mut app);
+    assert!(copied(&mut d).unwrap().contains("Never again"));
 
     // Delete forever asks first; Cancel keeps it.
     app.on_plain(Msg::DeleteForever);
@@ -6171,6 +6275,9 @@ fn a_notes_history_shows_its_versions_read_only_and_brings_one_back() {
     app.on_plain(Msg::CompareWithNow);
     d.frame(&mut app);
     assert_eq!(texts(&app)[0], "First words ~~<span style=\"color: #C0553F\">and more</span>~~");
+    app.page_action("copy-note");
+    d.frame(&mut app);
+    assert_eq!(copied(&mut d).unwrap().trim(), "First words");
     assert!(drawn(&mut d, &mut app, "goes"));
     app.on_plain(Msg::CompareWithNow);
     d.frame(&mut app);
@@ -6198,6 +6305,83 @@ fn a_notes_history_shows_its_versions_read_only_and_brings_one_back() {
     assert!(std::fs::read_to_string(&path).unwrap().contains("First words and more"));
     let list = app.store.history(app.current);
     assert_eq!(list[0].origin, Some(carnet_sync::Origin::Restore));
+    remove_test_dir(dir);
+}
+
+#[test]
+fn recovery_failed_version_copy_warns_and_retries_without_claiming_success() {
+    let (mut app, _d, dir) = two_versions("history-copy-blocked");
+    let original = app.store.notes[app.current].id;
+    app.on_plain(Msg::ShowHistory);
+    app.on_plain(Msg::ShowVersion { index: 1 });
+    app.store.incomplete.push(dir.clone());
+    app.on_plain(Msg::RestoreVersionCopy);
+    let copy = &app.store.notes[app.current];
+    assert_ne!(copy.id, original);
+    assert!(copy.dirty);
+    assert!(app.failed_saves.contains_key(&copy.id));
+    assert!(!app.notice.as_ref().is_some_and(|n| n.text.starts_with("Restored as")));
+    app.store.incomplete.clear();
+    app.save_current();
+    assert!(app.failed_saves.is_empty());
+    let saved = app.store.notes[app.current].path.as_ref().unwrap();
+    assert!(std::fs::read_to_string(saved).unwrap().contains("First words"));
+    remove_test_dir(dir);
+}
+
+#[test]
+fn recovery_permanent_delete_requires_the_note_that_was_previewed() {
+    let (mut app, _d, dir) = two_versions("changed-in-trash");
+    app.delete_note_at(app.current);
+    app.on_plain(Msg::ShowDeleted);
+    app.on_plain(Msg::OpenDeleted { index: 0 });
+    app.on_plain(Msg::DeleteForever);
+    let file = app.peek.as_ref().unwrap().path.clone();
+    std::fs::write(&file, "Other words and more").unwrap();
+    app.refresh_trash();
+    app.on_plain(Msg::DeleteForever);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "Other words and more");
+    assert!(app.peek.is_none());
+    assert!(app.error.is_some());
+    remove_test_dir(dir);
+}
+
+#[test]
+fn recovery_permanent_delete_requires_the_folder_that_was_previewed() {
+    let (mut app, _d, dir) = two_versions("changed-in-deleted-folder");
+    app.store.create_folder("", "Archive").unwrap();
+    app.store.move_note(app.current, "Archive").unwrap();
+    app.trash_folder("Archive");
+    app.on_plain(Msg::ShowDeleted);
+    app.on_plain(Msg::OpenDeleted { index: 0 });
+    app.on_plain(Msg::DeleteForever);
+    let file = app.peek.as_ref().unwrap().path.join("unseen.pdf");
+    std::fs::write(&file, b"Documents").unwrap();
+    app.refresh_trash();
+    app.on_plain(Msg::DeleteForever);
+    assert_eq!(std::fs::read(&file).unwrap(), b"Documents");
+    assert!(app.peek.is_none());
+    assert!(app.error.is_some());
+    remove_test_dir(dir);
+}
+
+#[test]
+fn recovery_permanent_delete_checks_attachment_bytes_even_when_stamps_match() {
+    let (mut app, _d, dir) = two_versions("changed-photo-in-deleted-folder");
+    app.store.create_folder("", "Archive").unwrap();
+    app.store.move_note(app.current, "Archive").unwrap();
+    std::fs::write(app.store.dir.join("Archive/photo.jpg"), b"first").unwrap();
+    app.trash_folder("Archive");
+    app.on_plain(Msg::ShowDeleted);
+    app.on_plain(Msg::OpenDeleted { index: 0 });
+    app.on_plain(Msg::DeleteForever);
+    let file = app.peek.as_ref().unwrap().path.join("photo.jpg");
+    let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, b"other").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
+    app.on_plain(Msg::DeleteForever);
+    assert_eq!(std::fs::read(file).unwrap(), b"other");
+    assert!(app.error.is_some());
     remove_test_dir(dir);
 }
 
@@ -11662,6 +11846,24 @@ fn copied_in(name: &str) -> (Carnet, Drive, std::path::PathBuf) {
     (app, d, dir)
 }
 
+#[test]
+fn failed_picture_undo_keeps_the_attachment_named_on_disk() {
+    let (mut app, _d, dir) = copied_in("copy-undo-save-failed");
+    let path = app.store.notes[app.current].path.clone().unwrap();
+    // Block the save between Undo and its attachment cleanup.
+    let saved = path.with_extension("bak");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    app.notice_undo();
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(saved, &path).unwrap();
+    assert!(app.store.notes[app.current].dirty);
+    assert_eq!(image_blocks(&app), ["hill.png"]);
+    assert!(std::fs::read_to_string(path).unwrap().contains("](attachments/hill.png)"));
+    assert!(dir.join("attachments/hill.png").is_file(), "the last saved note still needs its copy");
+    remove_test_dir(dir);
+}
+
 /// The notice's Undo of a copy into Carnet: the note shows the user's
 /// file again, and the copy, which nothing else shows, goes — to the
 /// trash, where the sweep would have put it — even when another app
@@ -13139,6 +13341,55 @@ fn plans(name: &str) -> (Carnet, Drive, std::path::PathBuf) {
     type_in(&mut app, &mut d, "draft");
     app.save_current();
     (app, d, dir)
+}
+
+#[test]
+fn failed_save_retries_after_switching_notes() {
+    let (mut app, mut d, dir) = plans("retry-after-switch");
+    let i = app.current;
+    let id = app.store.notes[i].id;
+    let path = app.store.notes[i].path.clone().unwrap();
+    type_in(&mut app, &mut d, " for July");
+    app.store.incomplete.push(dir.clone());
+    app.open(0);
+    assert!(app.store.notes[i].dirty);
+    app.failed_saves.get_mut(&id).unwrap().retry_at = Instant::now() + Duration::from_secs(60);
+    app.store.incomplete.clear();
+    app.save_current();
+    d.frame(&mut app);
+    assert!(d.core.nodes().iter().any(|n| n.text.as_deref().is_some_and(|s| s.contains("Plans") && s.contains("save"))),
+        "a successful save of another note hid the failure");
+    app.failed_saves.get_mut(&id).unwrap().retry_at = Instant::now();
+    d.frame(&mut app);
+    assert_eq!(app.current, 0);
+    assert!(app.failed_saves.is_empty());
+    assert!(!app.store.notes[i].dirty);
+    assert!(std::fs::read_to_string(path).unwrap().contains("draft for July"));
+    remove_test_dir(dir);
+}
+
+#[test]
+fn failed_save_retries_after_closing_note_window() {
+    let (mut app, mut d, dir) = plans("retry-after-window");
+    let i = app.current;
+    let id = app.store.notes[i].id;
+    let path = app.store.notes[i].path.clone().unwrap();
+    app.open_in_window(id);
+    let (mut w, _) = opened_window(&mut app, &mut d);
+    app.open(0);
+    type_in(&mut app, &mut w, "July ");
+    app.store.incomplete.push(dir.clone());
+    app.close_window(id);
+    assert!(app.windows.is_empty() && app.store.notes[i].dirty);
+    app.failed_saves.get_mut(&id).unwrap().retry_at = Instant::now();
+    d.frame(&mut app);
+    assert!(app.store.notes[i].dirty, "the folder is still unavailable");
+    app.store.incomplete.clear();
+    app.failed_saves.get_mut(&id).unwrap().retry_at = Instant::now();
+    d.frame(&mut app);
+    assert_eq!(app.current, 0);
+    assert!(std::fs::read_to_string(path).unwrap().contains("July draft"));
+    remove_test_dir(dir);
 }
 
 /// The window the main window's frame just opened, as the runner opens

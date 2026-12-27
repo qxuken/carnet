@@ -217,7 +217,9 @@ proptest! {
             let runs = inline::runs(&text);
             let hidden: Vec<_> = runs.iter().filter(|r| r.2.marker).map(|r| (r.0, r.1)).collect();
             let dashes = inline::dashes(&text);
+            let breaks: Vec<_> = inline::pairs(&text).into_iter().filter(|p| p.kind == Kind::Break).map(|p| p.open).collect();
             let visible = (!hidden.is_empty() || !dashes.is_empty()).then(|| Visible::page(&text));
+            prop_assert_eq!(inline::breaks(&text), breaks);
             prop_assert_eq!(layout.runs, runs);
             prop_assert_eq!(layout.hidden, hidden);
             prop_assert_eq!(layout.dashes, dashes);

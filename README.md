@@ -70,11 +70,28 @@ Uninstalling removes the program only: your notes and settings stay where they a
 - **Settings:** plain `key = value` lines in `settings.txt`, in `%APPDATA%\Carnet` on Windows, `~/Library/Application Support/Carnet` on a Mac and `~/.config/carnet` elsewhere.
 - **Each note's history** (what lets Carnet merge edits and show past versions): in the app's data folder, under `replica/` (`%APPDATA%\Carnet`, `~/Library/Application Support/Carnet`, or `~/.local/share/carnet`), never in the notes folder.
 
-The same local data folder keeps a small catalog of note titles and paths, plus incoming changes waiting for unavailable files. If an offloaded folder cannot take an unsaved recovery copy when Carnet closes, the copy stays there too and returns as a separate `(unsaved)` file when the folder is available again.
+The same local data folder keeps a small catalog of note titles and paths, plus incoming changes waiting for unavailable files. If a save fails, Carnet tries to keep a recovery copy. When the notes folder is unavailable, a copy saved in the data folder returns as a separate `(unsaved)` file once the folder is available again. If neither location can be written, copy your edits somewhere safe before closing.
 
 When connected and caught up with Carnet sync, an unavailable note can also offer **Recover synced copy**, showing that copy's modification time. Choosing it saves a separate `(recovered)` note beside the original; it never replaces the iCloud file, which may contain newer edits. The containing folder must be accessible to save the copy, and attachments may still need downloading.
 
 A few environment variables override these, which is handy for trying things out: `CARNET_DIR` names the notes folder, `CARNET_CONFIG` the settings file, and `CARNET_THEME=light` or `CARNET_THEME=dark` pins the theme.
+
+### Backing up and restoring your notes
+
+For an accidental deletion, look in **Deleted** first. For an unwanted edit, open the note's history and preview an earlier version. Check `.trash/attachments/` for files Carnet has set aside. Sync carries deletions to other devices, so keep an independent backup too.
+
+1. Download any cloud-only notes and attachments. Check that your edits have saved, then quit Carnet.
+2. Back up the entire notes folder, including `attachments/` and hidden files such as `.trash/.origins`. Copy the app's `replica/` folder at the same time. Keep several dated copies somewhere private. Back up linked files outside the notes folder separately.
+3. If the vault is damaged, quit Carnet and preserve the current notes and replica before restoring anything. Unpack a backup into a separate folder and check the Markdown and attachments there. You can rescue individual files without replacing the vault.
+4. For a full recovery, restore the matching notes and history to their original paths while offline. Carnet finds history by the full path of the notes folder. Keep other vaults' history intact. Check **Deleted**, previous versions and several attachments before reconnecting. Save a separate copy of anything you need to keep through the next sync.
+
+If Carnet can't read the vault's history, it can still open readable Markdown without history or sync. Markdown alone can't reconstruct lost revisions. If you run a sync server, also follow the [server backup instructions](crates/carnet-server/README.md#backup).
+
+### When a note or attachment looks damaged
+
+Carnet checks a note's saved history against its index before using it. If an external edit removes more than half the saved text of a tracked note, Carnet keeps a recovery copy in **Deleted** before accepting the edit. An intentional clear still syncs. If that copy can't be saved or the replacement looks like binary data, Carnet holds the edit back. Keep the original file safe and use **Retry** after checking the disk.
+
+If **Settings** reports a conflict for an attachment, save a copy outside the notes folder first. Move the disputed file outside `attachments/` to let Carnet retrieve the synced version. Compare both copies before discarding either. A nonempty file with a newer modification time can still be an ordinary replacement and may sync. Keep independent backups even when sync is working.
 
 ## Using it
 
