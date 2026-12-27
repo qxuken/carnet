@@ -3864,6 +3864,21 @@ pub(crate) fn write_attachment(path: &Path, bytes: &[u8], mark: impl FnOnce(&Pat
 
 fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     // A local file may have taken the name since the transfer started.
+    // On macOS a new hard link can also announce its parent as a newly
+    // created folder, making the watcher rescan the vault on autosave.
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                mark_own(path);
+                return Ok(());
+            }
+            // Some volumes do not support exclusive rename.
+            Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     match fs::hard_link(tmp, path) {
         Ok(()) => {
             let _ = fs::remove_file(tmp);
