@@ -1202,7 +1202,7 @@ impl Store {
         }
         // Changed in another app since it was read (a sync, a pull): that
         // is the version that moves, not ours from before.
-        self.refresh(i);
+        self.try_refresh(i)?;
         fs::create_dir_all(self.inside(self.folder_dir(folder))?)?;
         if let Some(from) = self.notes[i].path.clone() {
             let to = self.inside(self.free_path(&stem_of(&from), None, folder)?)?;
@@ -5897,6 +5897,34 @@ mod tests {
         assert!(s.folders.contains(&"home".to_string()));
         assert!(s.rename_folder("home", "attachments").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_move_stops_when_the_external_edit_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Trip.md");
+        fs::write(&path, "# Trip\n\nOriginal").unwrap();
+        let mut store = Store::open_with(root.path().to_owned(), None).unwrap();
+        let folder = store.create_folder("", "Work").unwrap();
+        fs::write(&path, [0xff]).unwrap();
+        assert!(store.move_note(0, &folder).is_err());
+        assert_eq!(store.notes[0].path.as_ref(), Some(&path));
+        assert_eq!(fs::read(path).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn moving_a_note_keeps_its_files_linked_on_disk_and_in_the_editor() {
+        let root = tempfile::tempdir().unwrap();
+        let link = "[Plan](attachments/Plan.pdf)";
+        fs::write(root.path().join("Trip.md"), format!("# Trip\n\n{link}\n")).unwrap();
+        let mut store = Store::open_with(root.path().to_owned(), None).unwrap();
+        store.create_folder("", "Work").unwrap();
+        for (folder, expected) in [("Work", "[Plan](../attachments/Plan.pdf)"), ("", link)] {
+            store.move_note(0, folder).unwrap();
+            let note = &store.notes[0];
+            assert!(note.markdown().contains(expected), "in {folder:?} got {:?}", note.markdown());
+            assert!(fs::read_to_string(note.path.as_ref().unwrap()).unwrap().contains(expected));
+        }
     }
 
     #[test]

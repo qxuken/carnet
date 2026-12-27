@@ -1403,7 +1403,7 @@ pub fn resolve_picture(folder: &str, src: &str) -> Option<String> {
 /// plain name ([`is_plain_name`](crate::name::is_plain_name): a drive, a
 /// device). `\` parts it as `/` does, as Windows reads it: what a
 /// note's text says is never more than it looks.
-fn join_path(folder: &str, path: &str) -> Option<String> {
+pub(crate) fn join_path(folder: &str, path: &str) -> Option<String> {
     let mut parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
     for p in path.split(['/', '\\']) {
         match p {

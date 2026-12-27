@@ -122,18 +122,24 @@ fn prose_lines(md: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// Visit the parts of the note outside code and front matter, with
-/// their byte offsets, so file links in examples stay as written.
-pub fn visit_link_text(md: &str, mut visit: impl FnMut(usize, &str)) {
-    // A code span may cross a line break. Blank lines and fences leave
-    // gaps in the offsets, so backticks on either side can't pair up.
+/// A code span may cross a line break. Blank lines and fences leave
+/// gaps in the offsets, so backticks on either side can't pair up.
+fn prose_blocks(md: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut lines = prose_lines(md).filter(|(_, line)| !line.trim().is_empty()).peekable();
-    while let Some((offset, first)) = lines.next() {
+    std::iter::from_fn(move || {
+        let (offset, first) = lines.next()?;
         let mut end = offset + first.len();
         while let Some((_, next)) = lines.next_if(|(at, _)| *at == end) {
             end += next.len();
         }
-        let block = &md[offset..end];
+        Some((offset, &md[offset..end]))
+    })
+}
+
+/// Visit the parts of the note outside code and front matter, with
+/// their byte offsets, so file links in examples stay as written.
+pub fn visit_link_text(md: &str, mut visit: impl FnMut(usize, &str)) {
+    for (offset, block) in prose_blocks(md) {
         let mut start = 0;
         if block.contains('`') {
             let mut code = inline::pairs(block);
@@ -148,11 +154,23 @@ pub fn visit_link_text(md: &str, mut visit: impl FnMut(usize, &str)) {
     }
 }
 
+/// Only files kept in the library's top-level attachments folder stay
+/// put on every move. A nested folder can travel with the note.
+fn destination(source: &str, url: &str) -> Option<(String, Option<String>)> {
+    let dir = folder(source);
+    if let Some(note) = doc::note_link(dir, url) { return Some(note); }
+    let path = doc::percent_decoded(url);
+    if !doc::is_file_target(&path) { return None; }
+    let target = doc::join_path(dir, &path)?;
+    let (root, _) = target.split_once('/')?;
+    root.eq_ignore_ascii_case("attachments").then_some((target, None))
+}
+
 /// Changes URL bytes alone, preserving labels, titles, fragments, line
 /// endings and examples in code. The paths are from the notes root.
 pub fn rewrite(md: &str, source_before: &str, source_after: &str, moved: &HashMap<String, String>) -> Option<String> {
     let mut edits = Vec::new();
-    for (offset, line) in prose_lines(md) {
+    for (offset, line) in prose_blocks(md) {
         for p in inline::pairs(line).into_iter().filter(|p| p.kind == inline::Kind::Link && line.get(p.close.0..p.close.0 + 2) == Some("](")) {
             let start = p.close.0 + 2;
             let inner = &line[start..p.close.1 - 1];
@@ -163,12 +181,12 @@ pub fn rewrite(md: &str, source_before: &str, source_after: &str, moved: &HashMa
                 (start, start + inner.find(char::is_whitespace).unwrap_or(inner.len()))
             };
             let url = &line[from..to];
-            let Some((target, fragment)) = doc::note_link(folder(source_before), url) else { continue };
+            let Some((target, fragment)) = destination(source_before, url) else { continue };
             let target = moved.get(&target).unwrap_or(&target);
             let new = href(source_after, target, fragment.as_deref());
             // Preserve the original spelling if the relative destination
             // did not change, including ./ and existing URL escapes.
-            if doc::note_link(folder(source_after), url).as_ref().map(|(p, _)| p) != Some(target) {
+            if destination(source_after, url).as_ref().map(|(p, _)| p) != Some(target) {
                 edits.push((offset + from..offset + to, new));
             }
         }
@@ -199,6 +217,23 @@ pub fn rewrite_doc(doc: &mut Doc, before: &str, after: &str, moved: &HashMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moves_leave_multiline_code_examples_alone() {
+        let moved = HashMap::from([("A.md".into(), "B.md".into())]);
+        let example = "Try `this\r\n[x](A.md)\r\nhere`";
+        let md = format!("{example} and [`real`](A.md)");
+        assert_eq!(rewrite(&md, "Index.md", "Index.md", &moved), Some(format!("{example} and [`real`](B.md)")));
+    }
+
+    #[test]
+    fn a_moved_note_keeps_its_file_tiles_and_inline_attachments() {
+        let md = "[Report](attachments/Annual%20report.pdf) [data](attachments/data.csv)\n\nSee [copy](<attachments/report.pdf> \"title\") and [web](https://example.com/report.pdf)";
+        let moved = HashMap::new();
+        let expected = md.replace("attachments/", "../../attachments/");
+        assert_eq!(rewrite(md, "A.md", "B/C/A.md", &moved).as_deref(), Some(expected.as_str()));
+        assert_eq!(rewrite(&expected, "B/C/A.md", "A.md", &moved).as_deref(), Some(md));
+    }
 
     #[test]
     fn a_bom_does_not_hide_a_fence_or_shift_links_after_it() {
