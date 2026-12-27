@@ -743,7 +743,7 @@ pub(crate) mod tests {
         });
         let tree = svg_tree(&path, Some(&fonts)).unwrap();
         let drawn = draw(&tree, 1.0).unwrap();
-        assert!(drawn.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(drawn.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     }
 
     /// A drawing in a note: its size from the file before any pixels,
