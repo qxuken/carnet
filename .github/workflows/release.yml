@@ -253,5 +253,11 @@ jobs:
             exit 1
           fi
           cargo xtask ci check-tag
+          # A maintainer may have published while this job checked the tag.
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          if [ "$draft" != true ]; then
+            echo "::error::The release is no longer a draft. Refusing to replace its assets."
+            exit 1
+          fi
           cd dist
           gh release upload "$GITHUB_REF_NAME" Carnet-* SHA256SUMS --clobber
