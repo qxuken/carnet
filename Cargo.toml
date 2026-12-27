@@ -11,15 +11,18 @@ license = "MIT OR Apache-2.0"
 [workspace]
 members = [".", "crates/carnet-core", "crates/carnet-sync", "crates/carnet-server", "crates/carnet-web"]
 default-members = [".", "crates/carnet-core", "crates/carnet-sync", "crates/carnet-server", "crates/carnet-web"]
-# The fuzz targets, with their own workspace.
-exclude = ["fuzz"]
+exclude = ["fuzz", "third_party/accesskit"]
+
+[patch.crates-io]
+# The published Unix adapter still requires zbus 5. See third_party/accesskit.
+accesskit_unix = { path = "third_party/accesskit/unix" }
 
 [dependencies]
 carnet-core = { path = "crates/carnet-core" }
 carnet-sync = { path = "crates/carnet-sync", features = ["net"] }
 # Sync's keys in the system's keychain: macOS's, Windows' Credential
 # Manager, the Secret Service on Linux (over zbus, as kui already is).
-keyring = "4"
+keyring-core = "1"
 # Pin the native host and editor together across desktop platforms.
 kui-native = "=0.1.0-alpha.92"
 # Pictures in notes: what a paste brings beyond text (kui puts a picture on
@@ -53,9 +56,14 @@ serde_json = "1"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
 
