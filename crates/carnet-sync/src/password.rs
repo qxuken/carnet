@@ -176,6 +176,30 @@ mod tests {
     use super::*;
     use crate::crypto::tests::Seeded;
 
+    #[test]
+    fn existing_passwords_and_login_replies_still_work() {
+        let fixture = |name: &str| {
+            let hex = include_str!("../protocol/password-v3.txt").lines()
+                .filter_map(|line| line.split_once(' ')).find(|(key, _)| *key == name).unwrap().1;
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect::<Vec<_>>()
+        };
+        let setup = fixture("setup");
+        let server = Server::from_bytes(&setup).unwrap();
+        assert_eq!(server.to_bytes(), setup);
+        let email = "test@example.org";
+        let pass = "fixture password";
+        let mut rng = Seeded(935);
+        let (request, state) = login_start(pass, &mut rng).unwrap();
+        assert_eq!(request, fixture("request"));
+        let code = login_finish(state, email, pass, &fixture("reply")).unwrap();
+        assert_eq!(code.signing_key().public().as_slice(), fixture("public"));
+
+        let (request, state) = login_start(pass, &mut rng).unwrap();
+        let reply = server.login(email, Some(&fixture("record")), &request, &mut rng).unwrap();
+        let code = login_finish(state, email, pass, &reply).unwrap();
+        assert_eq!(code.signing_key().public().as_slice(), fixture("public"));
+    }
+
     /// Set, then signed in with: the same secret both times; a wrong
     /// password, an unknown email or another server's key, no secret at
     /// all, and nothing on the server tells which.

@@ -580,6 +580,16 @@ mod tests {
     use crate::crypto::tests::Seeded;
 
     #[test]
+    fn a_device_can_still_pair_with_spake2_04() {
+        // Fixed transcript from Carnet 105a0c5.
+        let code = PairCode { nameplate: 3, secret: 123456 };
+        let (a, message) = pake(&code, &mut Seeded(697));
+        let peer = [83, 159, 213, 89, 125, 234, 12, 73, 105, 81, 206, 55, 221, 226, 141, 247, 57, 141, 165, 146, 220, 116, 95, 71, 213, 133, 227, 61, 120, 19, 17, 205, 0];
+        assert_eq!(crate::vault::hex(&message), "53a28f728d3abbe4044ed27f326854b238d98bf2a4f04b4c03dcd906b18fa35edf");
+        assert_eq!(crate::vault::hex(&a.finish(&peer).unwrap()), "8fbaa1011ea6b4c407fc3c99aea05982621378889eb7f7604bb4c6f72411fc2e");
+    }
+
+    #[test]
     fn a_code_reads_back_as_typed() {
         let c = PairCode { nameplate: 47, secret: 1095 };
         assert_eq!(c.text(), "47-001095");
