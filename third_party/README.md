@@ -2,7 +2,17 @@
 
 The root manifest selects these packages with `[patch.crates-io]`.
 The separate fuzz workspace needs only the postcard patch.
-See [AccessKit](accesskit/README.md) for the Unix accessibility adapter.
+
+## Unix accessibility
+
+Carnet uses [Kui's patched AccessKit adapter](https://github.com/qxuken/kui/blob/v0.1.0-alpha.94/third_party/accesskit/README.md#using-kui-from-cratesio)
+through a pinned Git revision. This keeps Linux accessibility and the
+Secret Service keyring on zbus 6.9 or later. Cargo reads patches only
+from the root manifest, so updating kui-native alone does not apply it.
+
+Remove the patch once the released Unix adapter supports a fixed zbus.
+Refresh the lockfile and verify that `cargo tree --locked --target
+x86_64-unknown-linux-gnu -i zbus` shows only zbus 6.9 or later.
 
 ## Postcard
 
@@ -17,5 +27,5 @@ Remove both patches once the columnar dependency stops enabling those
 defaults or postcard updates its collections. Run the note history tests
 and check both lockfiles for older heapless releases.
 
-After removing a patch, delete its directory, refresh the affected
+After removing the postcard patch, delete its directory, refresh the affected
 lockfiles and run `cargo audit --deny warnings` in each workspace.

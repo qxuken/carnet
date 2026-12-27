@@ -14,8 +14,8 @@ default-members = [".", "crates/carnet-core", "crates/carnet-sync", "crates/carn
 exclude = ["fuzz", "third_party/*"]
 
 [patch.crates-io]
-# The published Unix adapter still requires zbus 5. See third_party/accesskit.
-accesskit_unix = { path = "third_party/accesskit/unix" }
+# The published Unix adapter still requires zbus 5. See third_party/README.md.
+accesskit_unix = { git = "https://github.com/qxuken/kui", rev = "f1bcf5311e34c0af2bd5b684df2234c0d33395fe" }
 # serde_columnar requests postcard's default embedded vector support.
 postcard = { path = "third_party/postcard" }
 
