@@ -435,16 +435,9 @@ impl Vault {
         self.notes.note_files(&rooms).len() as u32
     }
 
-    /// The notes of `rooms` (from [`Vault::unsent`]) as Markdown files, and
-    /// the files given (their paths, and bytes in the same order), as
-    /// one ZIP file: what a browser removed from its account hands over of
-    /// what it hadn't sent.
-    pub fn unsent_zip(&self, rooms: Vec<String>, file_paths: Vec<String>, file_bytes: js_sys::Array) -> Vec<u8> {
-        let mut files: Vec<(String, Vec<u8>)> = self.notes.note_files(&rooms).into_iter().map(|(p, t)| (p, t.into_bytes())).collect();
-        for (path, bytes) in file_paths.into_iter().zip(file_bytes.iter()) {
-            files.push((path, js_sys::Uint8Array::new(&bytes).to_vec()));
-        }
-        crate::zip::zip(&files)
+    /// Unsent notes and pending attachments for a removed browser.
+    pub fn unsent_zip(&self, rooms: Vec<String>) -> Vec<u8> {
+        self.notes.unsent_zip(&rooms)
     }
 
     pub fn html(&self, key: &str) -> String {

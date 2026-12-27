@@ -19,8 +19,21 @@ const quota = new DOMException('No space', 'QuotaExceededError');
 
 afterEach(() => {
   Object.assign(sync, { vault: null, error: null });
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.resetAllMocks();
+});
+
+it('downloads unsent work from the open vault even when browser storage stops responding', async () => {
+  const zip = new Uint8Array([80, 75, 3, 4]);
+  const click = vi.fn();
+  vi.stubGlobal('document', { createElement: () => ({ click }) });
+  const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
+  Object.assign(sync, { vault: { ...vault(), unsent_zip: () => zip } });
+  vi.mocked(sealed.get).mockRejectedValue(new Error('Storage unavailable'));
+  await sync.downloadUnsent();
+  expect(click).toHaveBeenCalledOnce();
+  expect(new Uint8Array(await (create.mock.calls[0][0] as Blob).arrayBuffer())).toEqual(zip);
 });
 
 it('does not offer a failed attachment to the server or return a broken link when storage fills', async () => {

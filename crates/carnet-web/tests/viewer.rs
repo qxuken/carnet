@@ -1279,6 +1279,24 @@ fn what_is_not_sent_is_known_across_a_reload_and_handed_over() {
     assert!(web.unsent(&unsent).is_empty(), "the server keeps it now");
 }
 
+#[test]
+fn the_offline_download_keeps_each_path_and_the_latest_pending_bytes() {
+    let mut rng = Seeded(352);
+    let (_, _, mut web) = two(&mut rng);
+    web.session.disconnected();
+    let key = web.create("");
+    web.edit(&key, &web.source(&key).unwrap().1, "# Packing\n\nRemember the tickets", &mut rng).unwrap();
+    web.upload("attachments/a.pdf", b"replaced file".to_vec()).unwrap();
+    web.upload("attachments/a.pdf", b"new ticket".to_vec()).unwrap();
+    web.upload("attachments/b.pdf", b"new ticket".to_vec()).unwrap();
+    let zip = web.unsent_zip(&web.unsent(&[]));
+    let includes = |entry: &[u8]| zip.windows(entry.len()).any(|w| w == entry);
+    assert!(includes(b"Packing.md# Packing\n\nRemember the tickets"));
+    assert!(includes(b"attachments/a.pdfnew ticket"));
+    assert!(includes(b"attachments/b.pdfnew ticket"));
+    assert!(!includes(b"replaced file"));
+}
+
 /// The desktop's notes, as its session has them: each made, placed, and
 /// sent.
 fn desk_notes(desk: &mut Desk, rng: &mut Seeded, folders: &[&str], notes: &[(&str, &str, &str)]) -> Vec<Key> {

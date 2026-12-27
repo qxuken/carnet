@@ -818,6 +818,16 @@ impl Notes {
         out
     }
 
+    /// Use the verified bytes already waiting to go. A fresh read from
+    /// browser storage can fail or return a different file after removal.
+    pub fn unsent_zip(&self, rooms: &[String]) -> Vec<u8> {
+        let mut files: Vec<_> = self.note_files(rooms).into_iter().map(|(p, t)| (p, t.into_bytes())).collect();
+        for (paths, bytes) in self.uploads.values() {
+            files.extend(paths.iter().map(|p| (p.clone(), bytes.clone())));
+        }
+        crate::zip::zip(&files)
+    }
+
     /// The folders, as the vault has them, in the desktop's order.
     pub fn folders(&self) -> Vec<String> {
         let mut folders: Vec<String> = self.rooms.docs.get(vault::ROOM).map(|v| v.folders().into_iter().collect()).unwrap_or_default();

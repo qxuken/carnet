@@ -1742,21 +1742,10 @@ class Sync {
   }
 
   /// The notes and files not sent, as one ZIP file, downloaded.
-  async downloadUnsent() {
+  downloadUnsent() {
     const v = this.vault;
     if (!v) return;
-    const paths: string[] = [];
-    const files: Uint8Array[] = [];
-    const going = new Set(v.uploading());
-    for (const [path, id] of (await this.uploads.list()).filter(([, id]) => going.has(id))) {
-      const bytes = await sealed.get(FILE + id);
-      if (bytes) {
-        paths.push(path);
-        files.push(bytes);
-      }
-    }
-    if (this.vault !== v) return;
-    const zip = v.unsent_zip(this.unsent, paths, files);
+    const zip = v.unsent_zip(this.unsent);
     const url = URL.createObjectURL(new Blob([new Uint8Array(zip)], { type: 'application/zip' }));
     const a = document.createElement('a');
     a.href = url;
