@@ -1,0 +1,18 @@
+[package]
+name = "sctk-adwaita"
+version = "0.10.1"
+edition = "2021"
+publish = false
+license = "MIT"
+repository = "https://github.com/PolyMeilex/sctk-adwaita"
+
+[dependencies]
+log = "0.4"
+memmap2 = "0.9"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+smithay-client-toolkit = { version = "0.19", default-features = false }
+skrifa = "0.44"
+
+[features]
+# winit requests this name for its client-side title renderer.
+ab_glyph = []
