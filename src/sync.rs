@@ -981,9 +981,8 @@ impl Sync {
         self.files.as_ref().is_some_and(|p| p.coming(&rel))
     }
 
-    /// Why they wait, when trying again won't mend it: the server's
-    /// file storage turned them away.
-    pub fn files_held(&self) -> Option<&'static str> {
+    /// Why a file is held for review or needs recovery.
+    pub fn files_held(&self) -> Option<&str> {
         self.files.as_ref().and_then(FileSync::held_why)
     }
 

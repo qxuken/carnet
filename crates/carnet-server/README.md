@@ -254,25 +254,39 @@ A Grafana dashboard for them, alert rules, and Prometheus and Alloy (the server'
 
 ```bash
 carnet-server backup ./carnet-backup --data ./data
+carnet-server verify-backup ./carnet-backup
 ```
 
-It copies every database into a new folder laid out as `data/` is, consistent while the server runs (`VACUUM INTO`), and the files with them (each written whole and never changed). To restore, point `--data` at the copy. Like `data/`, the copy is the server's user's alone: its folders `0700`, its files `0600` (a folder given that's there already is left as it is; what's made in it isn't). The notes and files in it are sealed, but not all of it: who has an account and how much it keeps, and with `--passwords`, the emails passwords sign in as. Keep it where you'd keep those.
+Choose an existing SQLite data folder and a new or empty destination outside it. The command copies the catalog, each account database and the local files. It can run while serving. Each database has its own consistent snapshot (`VACUUM INTO`). Stop the server first if the records and files must all reflect the same instant.
+
+The backup command runs SQLite's `quick_check`, checks the catalog against the account files, records SHA-256 checksums in `backup-checks/` and reads back every copied file before reporting success. Local attachments saved by this version have a checksum beside them. A changed attachment or a checksum whose attachment is missing stops verification. A failed or interrupted copy can leave an `INCOMPLETE-BACKUP` marker. Carnet refuses to start, migrate or back up a marked folder. Keep your last good backup and retry in a fresh destination. Never remove the marker to force a restore.
+
+**Run `verify-backup` again after moving the backup and before restoring it.** It works without the original server, makes no changes and exits with a nonzero status if verification fails. Include it in your backup job before retiring any older copy. Keep the entire backup together. Opening a verified working copy as live SQLite data renames `backup-checks/` to `restored-checks/` so normal edits are allowed. Always keep the untouched archive separately.
+
+The checks detect accidental changes relative to the saved bytes. They cannot prove a legacy source was complete, recover an attachment lost along with its checksum, or detect every previous error inside encrypted notes. Older backups without a manifest can still be opened, but `verify-backup` refuses to certify them. An archive with its entire checks directory missing can look like older data. Test recovery on a separate copy and compare important notes and files with another device.
+
+Keep the backup private. Carnet creates folders with mode `0700` and files with mode `0600`. Notes and files are sealed, but account details, usage and sign-in email addresses are sensitive too.
 
 The keys are not copied. The link key doesn't matter: a restored server makes a new one, and links last minutes anyway. But with `--passwords`, every password depends on `data/opaque.key`: copy it beside the backup yourself, and keep that copy as safe as the server.
 
-With a bucket (`--s3`), it copies the databases and leaves the files to the bucket's own backup: a `blobs/` folder in the data folder is from before the bucket, and left out.
+With a bucket (`--s3`), the command copies and verifies the databases only. Configure the matching restored bucket before starting. See [PostgreSQL and S3 recovery](#postgresql-and-s3-recovery-drill) for separate object verification.
 
 With Docker, back up inside the container and copy the result out:
 
 ```bash
 docker exec carnet carnet-server backup /tmp/carnet-backup
 docker cp carnet:/tmp/carnet-backup ./carnet-backup
+carnet-server verify-backup ./carnet-backup
 docker exec carnet rm -rf /tmp/carnet-backup
 ```
 
 ### Restoring
 
-Stop the server, put the copy where `--data` points (or restore the Postgres database), and start it. Keep the files where they were (a bucket keeps them anyway): a file is never deleted for being of an account the records don't have. The hourly sweep (the first at start) deletes only files a device dropped 30 days before, and those of accounts removed on this server, whose removal it records beside the files (`blobs/gone/<account>`, or `gone/<account>` in the bucket) before deleting them, so a file put after, by a link given before, goes too. Records restored from before some accounts were made leave those accounts' files where they are; the log says how many accounts' files it keeps so. Their devices can't sign in to the restored server, and those files stay until removed by hand.
+Test a working copy in isolation first, including a separate copy of any bucket. With a paired client, check past versions and open attachments that the client hasn't cached. SQLite checks alone can't verify the contents of sealed files.
+
+Stop the server and preserve the current data separately. Restore the full copy where `--data` points (or restore the Postgres database and its files). With passwords enabled, put the matching `opaque.key` back before starting. Keep the original backup untouched.
+
+The hourly sweep starts when the server starts. It deletes files a device dropped at least 30 days ago and those of accounts removed on this server. The server records removals beside the files (`blobs/gone/<account>`, or `gone/<account>` in the bucket) so it can clean up later uploads too. Restoring records from before some accounts were made leaves those accounts' files in place. Their devices can't sign in to the restored server, and those files stay until removed by hand.
 
 A server with **no accounts** (a new data folder, an empty database) beside files of accounts it has no record of won't start: the records were likely not put back, and a new first account would be made beside another server's files. It says so and stops, before making anything:
 
@@ -315,8 +329,63 @@ cargo build --release -p carnet-server --features postgres,s3
     ```
   - **A put's size.** A device says how long each file is, sealed, when it offers it, and its `PUT` link is signed with that `Content-Length`: the bucket refuses a put of any other length, so nothing past 32 MiB, or past what was offered, gets in. Within its five minutes a link may put its file again, over the first: harmless (only the account's own device has the link, and a file that isn't the one its id names opens on no device), so a conditional put isn't asked for, and CORS needs no more headers. The link is signed with `Content-Type: application/octet-stream` too, which both apps send, so nothing of another type (a page, a script) is kept on the bucket's origin; CORS lets `content-type` through, as above.
 - **What stays in the data folder:** `opaque.key` (every password depends on it) and `links.key`. Keep `--data` pointing at the folder, and keep it in backups. Postgres holds no secret.
-- **Backup** is the database's and the bucket's own: `pg_dump` (or the host's snapshots) and the bucket's versioning or replication. `carnet-server backup` copies SQLite files only. With the records in SQLite and the files in a bucket, it copies the databases and leaves the files to the bucket (a host's own backup calls `Sharded::backup_with(to, false)` for the same).
+- **Backup.** For PostgreSQL with S3, use the [verified backup job](#verified-postgresql-and-s3-backups) alongside your provider's snapshots and bucket versioning. `carnet-server backup` copies SQLite files only. With records in SQLite and files in a bucket, back up the bucket separately.
 - **Restoring** either, or starting on a bucket that has files already: a server deletes only the files of accounts it removed itself, recorded under `gone/` in the bucket, never those of an account its records just don't have; one with no accounts at all refuses to start beside such files ([Restoring](#restoring)). A bucket (or folder of one) is one server's: two servers on one folder would each take the other's accounts for ones they don't know, and the files of an account one removes go for both.
+
+### Verified PostgreSQL and S3 backups
+
+For ransomware protection, use a [separate immutable vault](../../docs/IMMUTABLE-BACKUPS.md).
+Keep the archive credentials, trusted receipts and recovery identities off the live server.
+
+For encrypted copies in a separate S3 bucket, failure alerts, retention and a clean server rebuild, follow the [off-site backup and disaster recovery runbook](../../docs/RECOVERY.md). The [sample schedule](../../packaging/server/carnet-backup.cron.example) includes an independent freshness check.
+
+Run [`cargo xtask backup`](../../xtask/README.md) from the root of a trusted checkout on the backup host. Each run takes a full copy and restores it into disposable PostgreSQL 17 and RustFS containers. The job never writes to the source bucket or restores into the source database. Use a dedicated Carnet database with the current schema (version 3) in `public` and its matching S3 prefix.
+
+You need stable Rust to build the runner, Python 3.10+ for the storage library, a local POSIX filesystem with directory locking and atomic rename, Docker on the same host, curl with `--aws-sigv4`, and compatible `pg_dump` and `psql` clients. Preload the images. Use a private repository on a separate volume with enough free space for another full generation, plus temporary Docker storage.
+
+Stop writers and allow uploads and signed links to finish before capture. Inventory checks detect changes during copying, but there is no transaction across the two stores. Set the normal libpq environment including a plain `PGDATABASE` name and a protected password file. The backup task uses these settings independently of `CARNET_POSTGRES`. Provide the server's S3 settings with read-only credentials that can list the prefix and read its objects.
+
+```bash
+docker pull postgres:17
+docker pull rustfs/rustfs:latest
+export PGHOST=db.internal PGDATABASE=carnet PGUSER=carnet_backup
+export CARNET_S3=https://storage.example.com/notes/production
+# Supply CARNET_S3_ACCESS_KEY and CARNET_S3_SECRET_KEY through the job environment.
+cargo xtask backup capture /srv/backups/carnet
+```
+
+The job checks the schema, triggers and room counters, compares both inventories again after capture, and checks the restored rows, sequences, object keys, bytes and content metadata. It re-reads the files after the drill. Only then does it atomically update `last-good`. Each UTC timestamped directory stands alone. Capture retains old generations. Rotation requires a separate command and verified off-site copies.
+
+Even on the first capture, attachment paths must match a PostgreSQL account or a recorded account removal in the bucket. A late upload for a removed account is preserved. Later captures stop if the previous archive fails verification, the source settings change, an account disappears, a sequence regresses or an existing attachment changes or disappears.
+
+New manifests track live records, snapshots and deletions by account and room. A lost room needs a matching deletion. Edits elsewhere cannot hide changes to a quiet room's sealed bytes or sync metadata. Older manifests still verify against their full table digests. Per-room comparisons begin once both captures have this inventory. These checks cannot prove that all earlier edits survived a rewrite or compaction within the same room.
+
+A legitimate account deletion or attachment cleanup can stop promotion. Investigate the change, preserve the previous repository and use a new empty repository to establish a new baseline after confirming the deletion. Never edit the manifest or pointer to force a backup through.
+
+**Schedule checks on your backup host.** Build once from the trusted checkout with `cargo build --release --locked --manifest-path xtask/Cargo.toml`. Keep that checkout in place for the Python library and rebuild after updating. The examples assume `/opt/carnet` and the default Cargo target directory. Cron runs the prebuilt binary directly. Neither command below needs source credentials. `verify` reads the entire archive and checks its SHA-256 inventory. `drill` also restores it to disposable services and reads the archive again. Both exit nonzero on failure. For a daily backup, these example user crontab entries check freshness daily and rehearse the restore weekly. Adjust paths and timing around the backup job, and alert on failures or missed runs.
+
+```cron
+15 6 * * * /opt/carnet/xtask/target/release/xtask backup verify /srv/backups/carnet --max-age-hours 36
+43 7 * * 2 /opt/carnet/xtask/target/release/xtask backup drill /srv/backups/carnet --max-age-hours 36
+```
+
+If `last-good` is missing or damaged, use `drill /srv/backups/carnet --generation NAME` with the full directory name of an older copy. A hard stop can leave hidden partial directories or unselected generations. The job never selects one automatically. Check for leftover disposable containers after a hard stop.
+
+For recovery, use the verified generation's `postgres.dump` and `manifest.json`. Each `s3` entry maps a prefix-relative key to its size, SHA-256 and headers. Its bytes are in `objects/<lowercase SHA-256 of the UTF-8 key>`. Restore the original key names and headers to a fresh prefix. Uploading the hashed filenames directly breaks attachment links.
+
+The local command above omits server keys. For password accounts the backup requires `--server-data /path/to/data` to capture `links.key` and the matching `opaque.key`. Protect the local archive like the original keys. Keep roles and grants, bucket configuration, tags, historical object versions and encryption keys separately. The drill skips PostgreSQL ownership and ACLs. Checksums detect accidental damage relative to the captured bytes. They cannot establish that the first source was complete or validate the meaning of sealed notes. Keep testing with a paired client.
+
+### PostgreSQL and S3 recovery drill
+
+Use a fresh database and bucket for a restore. Keep the current system and a previous good backup intact until the restored copy passes these checks.
+
+1. Stop writers, including the server and any migration jobs. Allow outstanding uploads to finish and signed upload links to expire. A database snapshot and an independent bucket copy can otherwise represent different times.
+2. Use a dedicated database and the normal PostgreSQL connection settings for the backup. Run `pg_dump --format=custom --file=carnet.dump carnet` in a new private backup folder. Check the exit status. Save the matching `opaque.key` separately if password sign-in is enabled. Starting with passwords enabled and existing password records now requires that key.
+3. Back up the entire bucket prefix, including `served`, `gone/` and `drop/` when present. Keep an independent inventory of object keys, lengths and checksums. Preserve object metadata, bucket settings, version IDs where available and any encryption keys required for recovery. A replica that mirrors deletions needs separate retained versions.
+4. Restore into an empty test database. For example, use `createdb -T template0 carnet_restore` and then `pg_restore --single-transaction --exit-on-error --dbname=carnet_restore carnet.dump` with the required database roles available. If the restore fails, investigate before starting Carnet. Restore all objects to a separate bucket or prefix and configure its CORS for the test origin.
+5. **Before starting**, compare the database rows and the complete object inventory against the backup. Startup can run the cleanup sweep. Keep test devices isolated from production. Verify login, older revisions, deleted notes and downloads from a client without cached copies. Reload browser tabs after changing bucket endpoints to refresh their connection policy. Test a fresh upload from one device and download it on another.
+
+The server checks required tables and counter triggers. These checks cannot discover every missing row or object. The [local recovery test](../../CONTRIBUTING.md#postgresql-and-s3-recovery) exercises the procedure on disposable data.
 
 ## Moving to Postgres and a bucket
 
@@ -328,14 +397,18 @@ cargo build --release -p carnet-server --features postgres,s3
 - checks everything after: each account read back from both sides and compared row by row (SHA-256 over its rows), the invites, each file's size and MD5, the marks. Any difference fails it;
 - never copies over a database or bucket a server has run on: from then on they hold what the folder doesn't.
 
+Run only one migration against a destination at a time. The bucket must support conditional writes with `If-None-Match: *`. An interrupted copy leaves a migration marker in PostgreSQL and/or S3. Startup refuses an unfinished target. Every `--files-first` pass requires a final stopped migration, even if all files were already present. Retry the same stopped command against the same source and destinations. A successful run verifies both before releasing the markers. `--verify-only` leaves them in place. Never clear a marker by hand.
+
+The stopped run compares the file contents when an object's ETag cannot confirm its MD5. This can require downloading the objects. For a PostgreSQL-only move, extract any old attachments still embedded in SQLite by starting and stopping the SQLite server once first. Alternatively migrate both records and files together.
+
 ### The switch, step by step
 
 1. **Get ready, while the old server runs.** Build with `--features postgres,s3`. Make an empty Postgres database and a user for it, and the bucket with its CORS (above). Put the URL and keys in the environment:
    ```bash
-   export CARNET_POSTGRES='postgres://carnet:…@db.internal/carnet?sslmode=require'
+   TARGET_POSTGRES='postgres://carnet:…@db.internal/carnet?sslmode=require'
    export CARNET_S3_ACCESS_KEY=… CARNET_S3_SECRET_KEY=…
    ```
-2. **Back up.** `carnet-server backup ./carnet-backup-$(date +%F) --data ./data`, and copy `data/opaque.key` beside it (the backup leaves the keys out).
+2. **Back up.** `env -u CARNET_POSTGRES -u CARNET_S3 carnet-server backup ./carnet-backup-$(date +%F) --data ./data`, and copy `data/opaque.key` beside it (the backup leaves the keys out).
 3. **The files first, while it runs.** On the server's machine (it reads the folder):
    ```bash
    carnet-server migrate --files-first --from ./data --to-s3 https://s3.eu-central-1.amazonaws.com/carnet-pictures
@@ -344,13 +417,13 @@ cargo build --release -p carnet-server --features postgres,s3
 4. **Stop the server** (`docker stop carnet`, `systemctl stop carnet-server`). Devices keep what they write and send it once a server answers again.
 5. **Migrate.** The records, the files since step 3 (the rest are there already: it says so), the marks; then what it checked:
    ```bash
-   carnet-server migrate --from ./data --to-postgres "$CARNET_POSTGRES" --to-s3 https://s3.eu-central-1.amazonaws.com/carnet-pictures
+   carnet-server migrate --from ./data --to-postgres "$TARGET_POSTGRES" --to-s3 https://s3.eu-central-1.amazonaws.com/carnet-pictures
    ```
    Cut short (a network, a full disk)? Run it again: it goes on.
 6. **Check again**, any time before the start: `carnet-server migrate … --verify-only` compares, and copies nothing.
 7. **Start on them**, with the same `--data` (for its keys) and `--origin` as before:
    ```bash
-   carnet-server --data ./data --origin https://notes.example.com --postgres "$CARNET_POSTGRES" --s3 https://s3.eu-central-1.amazonaws.com/carnet-pictures
+   CARNET_POSTGRES="$TARGET_POSTGRES" carnet-server --data ./data --origin https://notes.example.com --s3 https://s3.eu-central-1.amazonaws.com/carnet-pictures
    ```
    Then check: `/v1/health` is 200, a device syncs, a file opens in the browser (CORS), `carnet_storage_failures_total` stays at 0.
 8. **Going back.** Stop the new server and start the old command on the folder: it has everything as of step 4. What was written since is only in Postgres and the bucket: notes come back from the devices that hold them, as after any outage, but accounts, passwords and files added since don't. So go back soon, or not at all. To migrate again later, empty the database and the bucket's folder first: `migrate` won't copy over a server's work.

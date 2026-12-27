@@ -4,3 +4,8 @@
 crates/carnet-core/tests/fixtures/** -text
 crates/carnet-sync/protocol/** -text
 fuzz/seeds/** -text
+
+# Release payloads and launcher scripts must survive core.autocrlf.
+packaging/linux/install.sh text eol=lf
+packaging/linux/carnet.desktop text eol=lf
+assets/icon/*.svg text eol=lf

@@ -187,9 +187,10 @@ fn so_many_new_rooms_a_login_and_no_more() {
     s.receive(&changed(vec![(key(many + 1), many as u64 + 1)]), &mut notes, &mut OsRandom);
     assert_eq!(notes.0.len(), MAX_NEW_ROOMS);
     assert!(s.take_events().is_empty());
-    // One already here, named again: taken, as nothing new is made.
+    // One already here, named again: nothing new is made, but the
+    // cursor still can't pass the rooms waiting for the next login.
     s.receive(&changed(vec![(key(1), many as u64 + 2)]), &mut notes, &mut OsRandom);
-    assert_eq!(s.cursor(), many as u64 + 2);
+    assert_eq!(s.cursor(), 0);
 }
 
 /// A server saying it holds something of each, and sending what no key
@@ -220,7 +221,11 @@ fn an_accounts_many_notes_come_in_logins_one_after_another() {
     let mut notes = Notes(BTreeMap::new());
     let ring = Ring::new(VaultKey::generate(&mut OsRandom));
     let mut s = logged_in_as(&mut notes, ring.clone());
-    let (_, asked) = too_many(&mut s, &mut notes);
+    let (many, asked) = too_many(&mut s, &mut notes);
+    // Another device writes while the join requests are still on their
+    // way. This note was taken, but five earlier ones weren't.
+    s.receive(&changed(vec![(key(1), many as u64 + 1)]), &mut notes, &mut OsRandom);
+    assert_eq!(s.cursor(), 0);
     let (epoch, vault) = ring.current();
     let doc = NoteDoc::new(9);
     doc.record("a note", Origin::Save);
@@ -233,6 +238,21 @@ fn an_accounts_many_notes_come_in_logins_one_after_another() {
         assert_eq!(more, i + 1 == asked.len(), "asked for once, when the last has come");
     }
     assert_eq!(notes.doc(&asked[0]).text(), "a note");
+    // Between asking for another login and the socket actually closing,
+    // a late update still mustn't advance the next login past the gap.
+    s.receive(&changed(vec![(key(2), many as u64 + 2)]), &mut notes, &mut OsRandom);
+    assert_eq!(s.cursor(), 0);
+    s.disconnected();
+    s.connected();
+    let server = Greeting { protocol: compat::PROTOCOL, oldest: compat::OLDEST, deprecated: compat::DEPRECATED, features: Vec::new() };
+    s.receive(&wire::encode(&Frame::Carnet(Carnet::Challenge { nonce: [4; 32], server })), &mut notes, &mut OsRandom);
+    let Ok(Frame::Carnet(Carnet::Hello { since, .. })) = wire::decode(&s.take_out()[0]) else { panic!("expected login") };
+    s.receive(&wire::encode(&Frame::Carnet(Carnet::Welcome { seq: many as u64 + 2 })), &mut notes, &mut OsRandom);
+    let rooms = (1..=many).map(|n| (key(n), if n <= 2 { (many + n) as u64 } else { n as u64 }))
+        .filter(|(_, seq)| *seq > since).collect();
+    s.receive(&changed(rooms), &mut notes, &mut OsRandom);
+    assert_eq!(notes.0.len(), many as usize);
+    assert_eq!(s.cursor(), many as u64 + 2);
 }
 
 /// Caught up with the account once what the server holds of every room

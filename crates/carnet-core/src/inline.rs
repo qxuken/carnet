@@ -217,8 +217,6 @@ pub(crate) struct Read {
     pictures: Vec<CellPicture>,
     /// A line of file links read as tiles: each link ([`tiles`]).
     files: Vec<FileLink>,
-    /// The marks of every line break ([`breaks`]).
-    breaks: Vec<(usize, usize)>,
     /// Each `--` drawn as an em dash ([`dashes`]).
     dashes: Vec<(usize, usize)>,
 }
@@ -282,21 +280,9 @@ enum Count {
     Left,
 }
 
-fn read_counting(text: &str, count: Count) -> Read {
-    let b = text.as_bytes();
-    let mut st = vec![Style::default(); b.len()];
-    if unmarked(text) {
-        return Read { styles: st, ..Read::default() };
-    }
-    if let Some((from, to)) = doc::anchor_range(text) {
-        st.fill(Style { marker: true, ..Style::default() });
-        st[from..to].fill(Style::default());
-        return Read { styles: st, ..Read::default() };
-    }
-    let mut pairs: Vec<Pair> = Vec::new();
-    // Bytes a later pass leaves alone: code, and a link's address.
-    let mut quiet = vec![false; b.len()];
-
+// Hard breaks need to know which bytes are in code or escaped, even
+// when the caller doesn't need the styles and pairs themselves.
+fn code_and_escapes(b: &[u8], quiet: &mut [bool], mut style: Option<(&mut [Style], &mut Vec<Pair>)>) {
     // Code spans: a run of backticks, closed by a run as long; and,
     // outside them, a backslash before a mark (any ASCII punctuation, as
     // CommonMark has it): the backslash a marker, the mark a letter.
@@ -316,7 +302,9 @@ fn read_counting(text: &str, count: Count) -> Read {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' && b.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
-            st[i].marker = true;
+            if let Some((st, _)) = &mut style {
+                st[i].marker = true;
+            }
             quiet[i] = true;
             quiet[i + 1] = true;
             i += 2;
@@ -330,38 +318,52 @@ fn read_counting(text: &str, count: Count) -> Read {
         let close = ticks.get(&n).and_then(|at| at.get(at.partition_point(|&j| j < i + n)).copied());
         match close {
             Some(j) => {
-                // A space inside each end, with more than spaces between,
-                // is the marks' (CommonMark's): ``` `` `a ``` holds `` `a ``.
-                let pad = b[i + n] == b' ' && b[j - 1] == b' ' && b[i + n..j].iter().any(|&c| c != b' ');
-                let (o, c) = if pad { (i + n + 1, j - 1) } else { (i + n, j) };
-                for k in i..j + n {
-                    quiet[k] = true;
-                    if k < o || k >= c {
-                        st[k].marker = true;
-                    } else {
-                        st[k].code = true;
-                    }
+                quiet[i..j + n].fill(true);
+                if let Some((st, pairs)) = &mut style {
+                    // A space inside each end, with more than spaces between,
+                    // is the marks' (CommonMark's): ``` `` `a ``` holds `` `a ``.
+                    let pad = b[i + n] == b' ' && b[j - 1] == b' ' && b[i + n..j].iter().any(|&c| c != b' ');
+                    let (o, c) = if pad { (i + n + 1, j - 1) } else { (i + n, j) };
+                    let marker = Style { marker: true, ..Style::default() };
+                    st[i..o].fill(marker);
+                    st[o..c].fill(Style { code: true, ..Style::default() });
+                    st[c..j + n].fill(marker);
+                    pairs.push(Pair { kind: Kind::Code, open: (i, o), close: (c, j + n) });
                 }
-                pairs.push(Pair { kind: Kind::Code, open: (i, o), close: (c, j + n) });
                 i = j + n;
             }
             None => i += n,
         }
     }
+}
+
+fn read_counting(text: &str, count: Count) -> Read {
+    let b = text.as_bytes();
+    let mut st = vec![Style::default(); b.len()];
+    if unmarked(text) {
+        return Read { styles: st, ..Read::default() };
+    }
+    if let Some((from, to)) = doc::anchor_range(text) {
+        st.fill(Style { marker: true, ..Style::default() });
+        st[from..to].fill(Style::default());
+        return Read { styles: st, ..Read::default() };
+    }
+    let mut pairs: Vec<Pair> = Vec::new();
+    // Bytes a later pass leaves alone: code, and a link's address.
+    let mut quiet = vec![false; b.len()];
+
+    code_and_escapes(b, &mut quiet, Some((&mut st, &mut pairs)));
 
     // Line breaks as Markdown writes a hard one, outside code: marks,
     // hidden as any other, so the line ends at its last letter. The `\n`
     // after them is the break's word ([`Kind::Break`]). Spaces at the very
     // end have no newline after them, so they are ordinary words.
-    let breaks = line_breaks(text, &quiet);
-    for &(s, e) in &breaks {
+    for (s, e) in line_breaks(text, Some(&quiet)) {
         for k in s..e {
             st[k].marker = true;
             quiet[k] = true;
         }
-        if e < b.len() {
-            pairs.push(Pair { kind: Kind::Break, open: (s, e), close: (e + 1, e + 1) });
-        }
+        pairs.push(Pair { kind: Kind::Break, open: (s, e), close: (e + 1, e + 1) });
     }
 
     // A cell's pictures, outside code: the `!` the word, the rest marks.
@@ -669,7 +671,7 @@ fn read_counting(text: &str, count: Count) -> Read {
         }
     }
     let dashes = dashes_of(text, &st, &quiet);
-    let mut r = Read { styles: st, tints: found, pairs, pictures, files: Vec::new(), breaks, dashes };
+    let mut r = Read { styles: st, tints: found, pairs, pictures, files: Vec::new(), dashes };
     if FILES.get() && !IN_CELL.get() && could_be_tiles(text) {
         tile_files(text, &mut r);
     }
@@ -936,24 +938,22 @@ pub fn dashed(text: &str, (a, b): (usize, usize), dashes: &[(usize, usize)]) -> 
 /// writes them (`doc::escape_line`). Spaces at the end of the text, with
 /// no `\n` after them, are ordinary words. Each `(start, end)`, `end` the
 /// `\n`'s place.
-fn line_breaks(text: &str, quiet: &[bool]) -> Vec<(usize, usize)> {
+fn line_breaks(text: &str, quiet: Option<&[bool]>) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
-    let ends = text.match_indices('\n').map(|(k, _)| k).chain(std::iter::once(b.len()));
-    for e in ends {
+    for (e, _) in text.match_indices('\n') {
         let line = &b[start..e];
-        let last = e == b.len();
         start = e + 1;
-        if !last && quiet[e] {
+        if quiet.is_some_and(|q| q[e]) {
             continue;
         }
         let spaces = line.iter().rev().take_while(|&&c| c == b' ').count();
         let lettered = |n: usize| line[..line.len() - n].iter().any(|c| !c.is_ascii_whitespace());
-        let calm = |n: usize| !quiet[e - n..e].iter().any(|&q| q);
-        if !last && spaces >= 2 && lettered(spaces) && calm(spaces) {
+        let calm = |n: usize| quiet.is_none_or(|q| !q[e - n..e].contains(&true));
+        if spaces >= 2 && lettered(spaces) && calm(spaces) {
             out.push((e - spaces, e));
-        } else if !last && line.last() == Some(&b'\\') && lettered(1) && calm(1) {
+        } else if line.last() == Some(&b'\\') && lettered(1) && calm(1) {
             out.push((e - 1, e));
         }
     }
@@ -963,21 +963,27 @@ fn line_breaks(text: &str, quiet: &[bool]) -> Vec<(usize, usize)> {
 /// The marks of each line break of `text` ([`Kind::Break`]):
 /// `(start, end)`, in order.
 pub fn breaks(text: &str) -> Vec<(usize, usize)> {
-    if !text.contains('\n') {
+    if !text.contains('\n') || doc::anchor_range(text).is_some() {
         return Vec::new();
     }
-    read(text).breaks
+    let b = text.as_bytes();
+    if !b.contains(&b'`') && !b.contains(&b'\\') {
+        return line_breaks(text, None);
+    }
+    let mut quiet = vec![false; b.len()];
+    code_and_escapes(b, &mut quiet, None);
+    line_breaks(text, Some(&quiet))
 }
 
 /// The lines of `text`, each without the marks of the break that ends it
 /// ([`breaks`]): what a line is once it stands alone — an item, a
 /// heading, a line of a page exported.
 pub fn lines(text: &str) -> Vec<&str> {
-    let breaks = breaks(text);
+    let mut breaks = breaks(text).into_iter().peekable();
     let mut out = Vec::new();
     let mut start = 0;
     for e in text.match_indices('\n').map(|(k, _)| k).chain(std::iter::once(text.len())) {
-        let end = breaks.iter().find(|r| r.1 == e).map_or(e, |r| r.0);
+        let end = breaks.next_if(|r| r.1 == e).map_or(e, |r| r.0);
         out.push(&text[start..end]);
         start = e + 1;
     }
@@ -3293,6 +3299,8 @@ mod tests {
         assert_eq!(words("ends\\"), "ends\\", "a backslash at the end is one");
         assert_eq!(breaks("one  \ntwo\\\nthree  "), [(3, 5), (9, 10)]);
         assert_eq!(lines("one  \ntwo\\\nthree  "), ["one", "two", "three  "]);
+        assert_eq!(lines("soft\n`a  \nb`  \n\\\\\né\\\n"), ["soft", "`a  ", "b`", "\\\\", "é", ""]);
+        assert!(breaks("<a  \nid=\"here\"></a>").is_empty());
         // The break is a pair: its marks open it, its `\n` its word.
         let p: Vec<Pair> = pairs("a  \nb").into_iter().filter(|p| p.kind == Kind::Break).collect();
         assert_eq!(p, [Pair { kind: Kind::Break, open: (1, 3), close: (4, 4) }]);

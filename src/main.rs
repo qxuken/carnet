@@ -114,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_wheel_acceleration(wheel_limit)
         // The title bar's and the taskbar's on Windows, the window
         // manager's on X11; a Mac takes the bundle's `.icns` instead.
-        // `assets/icon/render.sh` makes both from the SVG.
+        // `cargo xtask icons` makes both from the SVG.
         .icon_bytes(include_bytes!("../assets/icon/carnet-256.png"))
         .run(app)
 }

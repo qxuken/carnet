@@ -10,25 +10,28 @@
 # Built from the repository's root: the server shares crates/carnet-sync
 # with the app, and the viewer is crates/carnet-web as wasm under web/.
 # Only the server, the viewer and what they need are compiled.
-FROM rust:1-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
+# Use the image's compiler without installing the checkout's lint components.
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 WORKDIR /src
 RUN rustup target add wasm32-unknown-unknown \
  && cargo install --locked wasm-bindgen-cli --version 0.2.129
 COPY . .
 RUN cargo build --release --locked -p carnet-server \
  && cp target/release/carnet-server /carnet-server \
- && sh web/scripts/wasm.sh
+ && cargo xtask web wasm
 
 # The viewer's page: Vite, then brotli and gzip copies for the server to
 # send as they are.
-FROM node:24-bookworm-slim AS web
+FROM node:24.24.0-bookworm-slim AS web
 RUN apt-get update && apt-get install -y --no-install-recommends brotli \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY --from=build /src/web ./
-RUN npx vite build && sh scripts/compress.sh
+COPY --from=build /src/xtask/target/debug/xtask /usr/local/bin/xtask
+RUN xtask web bundle /web
 
 FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 --home-dir /data carnet \

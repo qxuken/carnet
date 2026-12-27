@@ -11,7 +11,7 @@ impl Carnet {
 
     pub(super) fn recover_synced_copy(&mut self) {
         let Some(path) = self.unavailable_target() else { return };
-        if self.synced_copy_key(&path).is_none() { return; }
+        if !self.store.blocked_edits.contains(&path) && self.synced_copy_key(&path).is_none() { return; }
         match self.store.recover_synced_copy(&path) {
             Ok(i) => {
                 let id = self.store.notes[i].id;
@@ -19,7 +19,7 @@ impl Carnet {
                 if let Some(i) = self.store.notes.iter().position(|n| n.id == id) { self.open(i); }
                 self.notify("Recovered a separate copy. The original is unchanged.", None);
             }
-            Err(e) => self.download.error = Some(format!("Couldn't recover the synced copy: {e}")),
+            Err(e) => self.download.error = Some(format!("Couldn't recover the note. {e}")),
         }
     }
 
@@ -83,7 +83,9 @@ impl Carnet {
     pub(super) fn availability_banner(&self, ui: &mut Ui<'_>, l: &Look) {
         if self.store.unavailable.is_empty() && !self.download.busy() && self.download.error.is_none() { return; }
         ui.with_keyed("availability-banner", NodeSpec::column().grow_width().pad_xy(size::GUTTER, space::M).gap(space::XS), |ui| {
-            let text = if self.store.incomplete.contains(&self.store.dir) {
+            let text = if !self.store.blocked_edits.is_empty() {
+                "Some external changes need checking."
+            } else if self.store.incomplete.contains(&self.store.dir) {
                 "Your notes folder isn't available on this Mac."
             } else { "Some notes aren't available on this Mac." };
             ui.text(text, TextStyle::new(Type::SMALL.size).color(l.t.fg));
@@ -92,7 +94,7 @@ impl Carnet {
             ui.with(NodeSpec::row().wrap().gap(space::XS), |ui| {
                 if self.download.busy() {
                     Self::availability_action(ui, l, "cancel-vault-download", "Cancel download", Msg::CancelDownload);
-                } else {
+                } else if self.store.unavailable.iter().any(|p| !self.store.blocked_edits.contains(p)) {
                     Self::availability_action(ui, l, "download-vault", "Download all", Msg::DownloadVault);
                 }
                 Self::availability_action(ui, l, "retry-availability", "Retry", Msg::RetryAvailability);
@@ -108,11 +110,25 @@ impl Carnet {
         self.slot_keys.clear();
         self.editing = false;
         let synced_copy = self.synced_copy_key(path).and_then(|k| self.store.replica.as_mut().map(|r| r.modified(k)));
+        let blocked = self.store.blocked_edits.contains(path);
         ui.with_keyed("unavailable-page", NodeSpec::column().grow_width().grow_height().scroll_y().pad_xy(space::XXL, space::XXL).gap(space::M), |ui| {
-            crate::icons::icon(ui, crate::icons::Glyph::Cloud, l.t.muted, size::CONTROL, false);
+            if !blocked { crate::icons::icon(ui, crate::icons::Glyph::Cloud, l.t.muted, size::CONTROL, false); }
             let title = self.store.unavailable_entries().into_iter().find(|(p, _)| p == path)
                 .map(|(_, title)| title).unwrap_or_else(|| "Notes unavailable".into());
             ui.text(&title, TextStyle::new(Type::HEADING.size).family(l.serif).color(l.t.fg));
+            if blocked {
+                ui.text("Carnet couldn't read this change as plain text or protect the previous version. The change hasn't synced. Check the file and available disk space, then retry.", TextStyle::new(Type::UI.size).color(l.t.muted));
+                ui.with(NodeSpec::row().wrap().gap(space::XS), |ui| {
+                    Self::availability_action(ui, l, "retry-unavailable", "Retry", Msg::RetryAvailability);
+                    Self::availability_action(ui, l, "reveal-unavailable", reveal_label(), Msg::RevealUnavailable);
+                });
+                if self.store.recovery_key(path).is_some() {
+                    ui.text("Try recovering the version in local history. Your original file will stay where it is.", TextStyle::new(Type::SMALL.size).color(l.t.muted));
+                    Self::availability_action(ui, l, "recover-previous-copy", "Recover a separate copy", Msg::RecoverSyncedCopy);
+                }
+                if let Some(error) = &self.download.error { ui.text(error, TextStyle::new(Type::SMALL.size).color(l.t.fg)); }
+                return;
+            }
             ui.text("This file or folder isn't available to read. If it's stored in iCloud, download it to continue. Otherwise, check its location and permissions.", TextStyle::new(Type::UI.size).color(l.t.muted));
             let status = self.download.status();
             if !status.is_empty() { ui.text(&status, TextStyle::new(Type::SMALL.size).color(l.t.fg)); }

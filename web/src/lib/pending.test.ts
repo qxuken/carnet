@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { type Entry, Pending, replay, type Notes } from './pending';
+import { describe, expect, it, vi } from 'vitest';
+import { type Entry, Pending, recover, replay, type Notes } from './pending';
+import { readRoute, recoveredAddress } from './routes';
 
 /// Records kept as IndexedDB keeps them: each write a moment later. What
 /// they hold survives the page (a reload is a new `Pending` over them).
@@ -37,7 +38,7 @@ function vault(notes: Record<string, [string, string][]>): Notes & { text(key: s
       return d ? [d.versions.get(d.at)!, d.at] : null;
     },
     create: () => {
-      const key = `new${++n}`;
+      const key = `add${++n}`;
       docs.set(key, { versions: new Map([['v0', '']]), at: 'v0' });
       return key;
     },
@@ -72,7 +73,7 @@ describe('words typed, then a reload', () => {
     await p.settled();
     // Reloaded: the vault on disk is at v1, as it was opened.
     const disk = vault({ n: [['v1', 'Hel']] });
-    expect(replay(k.entries(), disk)).toEqual(['n']);
+    expect(replay(k.entries(), disk)).toEqual(new Map([['n', 'n']]));
     expect(disk.text('n')).toBe('Hello world');
   });
 
@@ -112,7 +113,8 @@ describe('words typed, then a reload', () => {
     await p.settled();
     // Kept with the edit in it (v2); this record still at v1.
     const disk = vault({ n: [['v1', 'Hel'], ['v2', 'Hello']] });
-    expect(replay(k.entries(), disk)).toEqual([]);
+    expect(replay(k.entries(), disk).get('n')).toBe('n');
+    expect(disk.source('n')?.[1]).toBe('v2');
     expect(disk.text('n')).toBe('Hello');
   });
 
@@ -127,15 +129,88 @@ describe('words typed, then a reload', () => {
     expect(disk.text('n')).toBe('Mine. Theirs.');
   });
 
+  it('recovers a separate copy when no saved version can accept the draft', async () => {
+    const k = kept();
+    const p = new Pending(k.store);
+    p.typed('aa', 'lost', 'My changes', null);
+    p.typed('bb', 'lost', 'Second note', null);
+    await p.settled();
+    const disk = vault({ aa: [['v2', 'Other changes']] });
+    const recovered = replay(k.entries(), disk);
+    expect(disk.text('aa')).toBe('Other changes');
+    expect(disk.text(recovered.get('aa')!)).toBe('My changes');
+    expect(disk.text(recovered.get('bb')!)).toBe('Second note');
+    for (const original of ['#note/aa', '#note/aa/history', '#note/aa?section=trip']) {
+      expect(recoveredAddress(original, recovered, (key) => !!disk.source(key))).toBe(original);
+    }
+  });
+
   it('in a new note the vault never kept: a note again, in its folder', async () => {
     const k = kept();
     const p = new Pending(k.store);
     p.typed('fresh', 'v0', '# Trip\n\nPack the tent', 'Plans');
     await p.settled();
     const disk = vault({});
+    const create = vi.spyOn(disk, 'create');
     const made = replay(k.entries(), disk);
-    expect(made).toEqual(['new1']);
-    expect(disk.text('new1')).toBe('# Trip\n\nPack the tent');
+    expect(create).toHaveBeenCalledWith('Plans');
+    expect(made.get('fresh')).toBe('add1');
+    expect(disk.text('add1')).toBe('# Trip\n\nPack the tent');
+  });
+
+  it('reopens the note being written after a reload and keeps the next edit in it', async () => {
+    const k = kept();
+    const p = new Pending(k.store);
+    p.typed('aa', 'v0', '# Packing', 'Plans');
+    p.typed('bb', 'v0', '# Trip', 'Plans');
+    await p.settled();
+    const disk = vault({});
+    const recovered = replay(k.entries(), disk);
+    const address = recoveredAddress('#note/bb/new', recovered, (key) => !!disk.source(key));
+    const route = readRoute(address);
+    if (route.kind !== 'note' || !route.editing) throw new Error('Expected to be writing');
+    expect(route.fresh).toBe(false);
+    const source = disk.source(route.key);
+    expect(source?.[0]).toBe('# Trip');
+    disk.edit(route.key, source![1] as string, '# Trip\n\nPack the tent');
+    expect(disk.text(route.key)).toBe('# Trip\n\nPack the tent');
+  });
+
+  it('cleans up only records accounted for in a successful save', async () => {
+    const record = (key: string, md: string) => new TextEncoder().encode(JSON.stringify({
+      key, bases: ['v1'], md, folder: 'Plans', sent: false,
+    }));
+    const records = new Map([
+      ['existing', record('existing', 'Edited')],
+      ['blank', record('blank', '')],
+      ['invalid', new Uint8Array([255])],
+      ['wrong', record('existing', 'Wrong note')],
+      ['unplaced', record('unplaced', 'Keep for later')],
+    ]);
+    const disk = vault({ existing: [['v1', 'Original']] });
+    disk.create = () => null;
+    const read = async (key: string) => records.get(key) ?? null;
+    const save = vi.fn(async (_keys: string[]) => true);
+    const keys = [...records.keys(), 'unreadable'];
+    const interrupted = await recover(keys, disk, { read, save: async () => false });
+    expect(interrupted.size).toBe(0);
+    const recovered = await recover(keys, disk, { read, save });
+    expect(disk.text('existing')).toBe('Edited');
+    expect([...recovered]).toEqual([['existing', 'existing']]);
+    expect(save).toHaveBeenCalledExactlyOnceWith(['existing', 'blank']);
+  });
+
+  it('keeps words typed as the last write completes', async () => {
+    let saved = '';
+    const p = new Pending({
+      async put(_, entry) { saved = entry.md; },
+      async del() {},
+    });
+    p.typed('n', 'v1', 'First', null);
+    await Promise.resolve();
+    p.typed('n', 'v1', 'First and second', null);
+    await p.settled();
+    expect(saved).toBe('First and second');
   });
 
   it('are written at once, the latest last, each note on its own', async () => {
@@ -147,4 +222,17 @@ describe('words typed, then a reload', () => {
     expect(k.puts()).toBeLessThanOrEqual(3);
     expect(Object.fromEntries(k.entries().map((e) => [e.key, e.md]))).toEqual({ n: 'abcd', m: 'other' });
   });
+});
+
+it('retires only the journal entries present when a merged snapshot was taken', async () => {
+  const p = new Pending({ put: async () => {}, del: async () => {} });
+  p.typed('n', 'first', 'my words', null);
+  p.sent('n', 'mine', 'my words');
+  const versions = p.checkpoint(() => 'both tabs');
+  expect(p.included(versions)).toEqual(['n']);
+  p.typed('n', 'both tabs', 'newer still', null);
+  expect(p.included(versions)).toEqual([]);
+  p.kept(versions);
+  await p.settled();
+  expect(p.drafts()[0].md).toBe('newer still');
 });

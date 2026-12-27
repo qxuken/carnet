@@ -12,14 +12,15 @@
 //!   transaction, or not at all; one already the same on the other side is
 //!   skipped, one that differs is copied again. A file is skipped when
 //!   the bucket has it, the same size and MD5. A run that stopped half way
-//!   is finished by the next.
+//!   is finished by the next. Both destinations refuse server starts
+//!   until the stopped run has checked every account and attachment.
 //! - **Never over a server's work.** Once a server has run on the database
 //!   or the bucket (each says so when one opens it), they hold what the
 //!   folder doesn't, and nothing is copied over them.
 //! - **Checked.** After copying, every account is read back from both
 //!   sides and compared row by row (and by SHA-256 over its rows), the
-//!   invites likewise, and every file by size and MD5 (the ETag S3
-//!   gives a plain put). Any difference fails the run.
+//!   invites likewise, and every file by size and MD5. If the ETag
+//!   doesn't match the MD5, read the object back to verify its bytes.
 //!
 //! **Files first, while the server runs** (`files_first`,
 //! `--files-first`): files are most of the bytes, and each is kept
@@ -49,15 +50,13 @@
 //! holds no secret; the folder does.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-#[cfg(feature = "s3")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::postgres::Postgres;
 use crate::rows::Counts;
 #[cfg(feature = "s3")]
 use crate::s3::{AccountFile, Object, S3Blobs, S3Config};
-use crate::sqlite::Locked;
+use crate::sqlite::{Locked, check_accounts};
 use crate::storage::Failed;
 
 /// What to copy, from where to where.
@@ -136,19 +135,56 @@ pub fn run(plan: &Plan, say: &mut (dyn FnMut(&str) + Send)) -> Result<Done, Fail
     say(&format!("{}: locked for the run (no server can start on it meanwhile); read, never written", plan.from.display()));
     let mut done = Done::default();
     let accounts = src.accounts()?;
+    check_accounts(&plan.from, &accounts)?;
 
-    if let Some(url) = &plan.postgres {
-        let pg = Postgres::target(url)?;
-        if pg.served()? && !plan.verify_only {
-            return Err(Failed(SERVED_DB.into()));
-        }
-        records(&src, &pg, &accounts, plan.verify_only, say, &mut done)?;
+    // Check both targets and inventory files before changing either. A
+    // missing mount must not become an empty source on a retry.
+    let pg = plan.postgres.as_deref().map(Postgres::target).transpose()?;
+    if !plan.verify_only && let Some(pg) = &pg && pg.served()? {
+        return Err(Failed(SERVED_DB.into()));
     }
-
+    if !to_s3 {
+        for a in &accounts {
+            if !src.kept_blobs(a)?.is_empty() {
+                return Err(Failed(format!(
+                    "account {} still has files inside SQLite. Start the SQLite server once and stop it to move them to disk, or migrate with --to-s3",
+                    hex(a)
+                )));
+            }
+        }
+    }
     #[cfg(feature = "s3")]
-    if let Some(config) = &plan.s3 {
+    let target = if let Some(config) = &plan.s3 {
         let s3 = bucket(config, plan.verify_only)?;
-        files(&src, &s3, &plan.from, &accounts, plan.verify_only, say, &mut done)?;
+        let folder = folder(&src, &plan.from, &accounts, &mut done)?;
+        Some((s3, folder))
+    } else {
+        None
+    };
+
+    // The durable markers outlive a disconnected client or a crash.
+    // Only a successful stopped write run can release them.
+    if !plan.verify_only {
+        if let Some(pg) = &pg {
+            pg.begin_migration()?;
+        }
+        #[cfg(feature = "s3")]
+        if let Some((s3, _)) = &target {
+            s3.begin_migration().map_err(Failed)?;
+        }
+    }
+    if let Some(pg) = &pg {
+        records(&src, pg, &accounts, plan.verify_only, say, &mut done)?;
+    }
+    #[cfg(feature = "s3")]
+    if let Some((s3, folder)) = target {
+        files(folder, &s3, &plan.from, &accounts, plan.verify_only, say, &mut done)?;
+        if !plan.verify_only {
+            s3.finish_migration().map_err(Failed)?;
+        }
+    }
+    if !plan.verify_only && let Some(pg) = &pg {
+        pg.finish_migration()?;
     }
     Ok(done)
 }
@@ -200,7 +236,7 @@ fn records(src: &Locked, pg: &Postgres, accounts: &[Vec<u8>], verify_only: bool,
         wrong.push(format!("account {}: in the database, not in the folder", hex(a)));
     }
     let invites = src.invites()?;
-    let mut theirs: Vec<_> = crate::storage::Storage::invites(pg);
+    let mut theirs = pg.checked_invites()?;
     theirs.sort();
     let mut ours = invites.clone();
     ours.sort();
@@ -230,7 +266,11 @@ enum Source {
 impl Source {
     fn read(&self) -> Result<Vec<u8>, Failed> {
         match self {
-            Source::File(p) => std::fs::read(p).map_err(|e| Failed(format!("{}: {e}", p.display()))),
+            Source::File(p) => {
+                let bytes = std::fs::read(p).map_err(|e| Failed(format!("{}: {e}", p.display())))?;
+                crate::blobs::check_digest(p, &crate::backup::digest(&bytes)).map_err(|e| Failed(e.to_string()))?;
+                Ok(bytes)
+            }
             Source::Kept(b) => Ok(b.clone()),
         }
     }
@@ -251,27 +291,45 @@ type Files = BTreeMap<AccountFile, PathBuf>;
 /// The files under `data/blobs`, and the marks beside them, by
 /// whose they are: `<account>/<id>` and `<account>/<id>.drop`. Only names
 /// that are an id: a file is moved in under its id whole, so one so
-/// named is finished. A folder gone while it's read (an account removed
-/// meanwhile) has nothing in it.
+/// named is finished. Only during the live pass may an account
+/// disappear while it is being listed.
 #[cfg(feature = "s3")]
-fn walk(data: &Path) -> Result<(Files, Files), Failed> {
+fn walk(data: &Path, live: bool) -> Result<(Files, Files), Failed> {
     let (mut files, mut marks) = (BTreeMap::new(), BTreeMap::new());
-    for dir in std::fs::read_dir(data.join("blobs")).into_iter().flatten().flatten() {
+    let root = data.join("blobs");
+    let listing = |path: &Path, e: std::io::Error| Failed(format!("listing {}: {e}", path.display()));
+    for dir in std::fs::read_dir(&root).map_err(|e| listing(&root, e))? {
+        let dir = dir.map_err(|e| listing(&root, e))?;
         let Some(account) = dir.file_name().to_str().and_then(unhex) else { continue };
+        if !dir.file_type().map_err(|e| listing(&dir.path(), e))?.is_dir() {
+            return Err(Failed(format!("{} is not an account directory", dir.path().display())));
+        }
         let entries = match std::fs::read_dir(dir.path()) {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(Failed(format!("{}: {e}", dir.path().display()))),
+            Err(e) if live && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(listing(&dir.path(), e)),
         };
-        for e in entries.flatten() {
+        for e in entries {
+            let e = e.map_err(|e| listing(&dir.path(), e))?;
             let name = e.file_name().to_string_lossy().into_owned();
+            if !live && name.ends_with(".sha256") {
+                // A missing source with a surviving receipt is not
+                // evidence that the corresponding object was swept.
+                crate::blobs::check_digest(&e.path(), "").map_err(|e| Failed(e.to_string()))?;
+                continue;
+            }
             let (id, mark) = match name.strip_suffix(".drop") {
                 Some(id) => (id, true),
                 None => (name.as_str(), false),
             };
             let Some(id) = unhex(id).and_then(|i| <[u8; 32]>::try_from(i).ok()) else { continue };
+            if !e.file_type().map_err(|err| listing(&e.path(), err))?.is_file() {
+                return Err(Failed(format!("{} is not a regular file", e.path().display())));
+            }
             let into = if mark { &mut marks } else { &mut files };
-            into.insert((account.clone(), id), e.path());
+            if into.insert((account.clone(), id), e.path()).is_some() {
+                return Err(Failed(format!("{} has a duplicate file id", e.path().display())));
+            }
         }
     }
     Ok((files, marks))
@@ -288,10 +346,16 @@ fn folder(src: &Locked, data: &Path, accounts: &[Vec<u8>], done: &mut Done) -> R
         }
     }
     let known: BTreeSet<&Vec<u8>> = accounts.iter().collect();
-    let (on_disk, marked) = walk(data)?;
+    let (on_disk, marked) = walk(data, false)?;
     for (p, path) in on_disk {
         if known.contains(&p.0) {
-            files.insert(p, Source::File(path));
+            // An interrupted legacy extraction may have left two copies.
+            // A different file under the same id needs operator review.
+            let disk = Source::File(path);
+            if let Some(Source::Kept(old)) = files.get(&p) && *old != disk.read()? {
+                return Err(Failed(format!("account {} file {} differs between SQLite and disk", hex(&p.0), hex(&p.1))));
+            }
+            files.insert(p, disk);
         } else {
             done.strays += 1;
         }
@@ -300,22 +364,24 @@ fn folder(src: &Locked, data: &Path, accounts: &[Vec<u8>], done: &mut Done) -> R
     let marks = marked
         .into_iter()
         .filter(|(p, _)| files.contains_key(p))
-        .map(|(p, path)| (p, std::fs::read_to_string(path).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0)))
-        .collect();
+        .map(|(p, path)| {
+            let at = std::fs::read(&path).ok().and_then(|b| crate::blobs::drop_time(&b))
+                .ok_or_else(|| Failed(format!("{}: unreadable file deletion time", path.display())))?;
+            Ok((p, at))
+        })
+        .collect::<Result<_, Failed>>()?;
     Ok(Folder { files, marks })
 }
 
-/// The bucket's ETag is a plain put's: the bytes' MD5.
+/// Multipart and encrypted objects may have opaque ETags. Equal size
+/// alone cannot prove the attachment survived a restore.
 #[cfg(feature = "s3")]
-fn is_md5(etag: &str) -> bool {
-    etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// What the bucket has there is these bytes: the same size, and the
-/// same MD5 where its ETag says one.
-#[cfg(feature = "s3")]
-fn same(there: Option<&Object>, (len, md5): &(u64, String)) -> bool {
-    there.is_some_and(|o| o.size == *len && (!is_md5(&o.etag) || o.etag == *md5))
+fn same(s3: &S3Blobs, there: Option<&Object>, (len, md5): &(u64, String)) -> Result<bool, Failed> {
+    let Some(o) = there.filter(|o| o.size == *len) else { return Ok(false) };
+    if o.etag.eq_ignore_ascii_case(md5) {
+        return Ok(true);
+    }
+    Ok(s3.get(&o.key).map_err(Failed)?.is_some_and(|bytes| bytes.len() as u64 == *len && crate::s3::md5_hex(&bytes) == *md5))
 }
 
 /// Every file the bucket's folder has, every account's, by key.
@@ -353,11 +419,13 @@ fn files_first(plan: &Plan, say: &mut dyn FnMut(&str)) -> Result<Done, Failed> {
     {
         return Err(Failed(SERVED_DB.into()));
     }
+    crate::backup::check_source(&plan.from)?;
     let s3 = bucket(config, false)?;
     say(&format!("{}: files read as they are, beside the server running on it; not locked, never written", plan.from.display()));
     let mut done = Done::default();
+    let (files, _) = walk(&plan.from, true)?;
+    s3.begin_migration().map_err(Failed)?;
     let there = in_bucket(&s3)?;
-    let (files, _) = walk(&plan.from)?;
     let (total, mut gone) = (files.len(), 0u64);
     for (i, ((a, id), path)) in files.iter().enumerate() {
         let bytes = match std::fs::read(path) {
@@ -369,11 +437,12 @@ fn files_first(plan: &Plan, say: &mut dyn FnMut(&str)) -> Result<Done, Failed> {
             }
             Err(e) => return Err(Failed(format!("{}: {e}", path.display()))),
         };
+        crate::blobs::check_digest(path, &crate::backup::digest(&bytes)).map_err(|e| Failed(e.to_string()))?;
         let key = s3.key(a, id);
         let sum = (bytes.len() as u64, md5_hex(&bytes));
         done.files += 1;
         done.file_bytes += sum.0;
-        if same(there.get(&key), &sum) {
+        if same(&s3, there.get(&key), &sum)? {
             done.files_skipped += 1;
             continue;
         }
@@ -400,20 +469,35 @@ fn files_first(_: &Plan, _: &mut dyn FnMut(&str)) -> Result<Done, Failed> {
 /// Every file, and every mark, put where the bucket lacks it; what
 /// the bucket has past the folder's, gone; then each compared.
 #[cfg(feature = "s3")]
-fn files(src: &Locked, s3: &S3Blobs, data: &Path, accounts: &[Vec<u8>], verify_only: bool, say: &mut dyn FnMut(&str), done: &mut Done) -> Result<(), Failed> {
+fn files(folder: Folder, s3: &S3Blobs, data: &Path, accounts: &[Vec<u8>], verify_only: bool, say: &mut dyn FnMut(&str), done: &mut Done) -> Result<(), Failed> {
     use crate::s3::md5_hex;
-    let Folder { files, marks } = folder(src, data, accounts, done)?;
+    let Folder { files, marks } = folder;
     // Each file's size and MD5, read once.
     let mut sums: BTreeMap<String, (u64, String)> = BTreeMap::new();
     if !verify_only {
         // Every account's, so what isn't the folder's is found too.
-        let there = in_bucket(s3)?;
+        let mut there = BTreeMap::new();
+        let mut extra = Vec::new();
+        let known: BTreeSet<_> = accounts.iter().collect();
+        for (p, object) in s3.all_files().map_err(Failed)? {
+            if !files.contains_key(&p) {
+                // Sweeping the last file leaves its account directory.
+                // A missing tree can mean a partial restore or unmount.
+                let dir = data.join("blobs").join(hex(&p.0));
+                if known.contains(&p.0) && !dir.is_dir() {
+                    return Err(Failed(format!("{} missing. Keeping the account's files in the bucket", dir.display())));
+                }
+                extra.push(object.key);
+            } else {
+                there.insert(object.key.clone(), object);
+            }
+        }
         let total = files.len();
         for (i, ((a, id), source)) in files.iter().enumerate() {
             let key = s3.key(a, id);
             let bytes = source.read()?;
             let sum = (bytes.len() as u64, md5_hex(&bytes));
-            let same = same(there.get(&key), &sum);
+            let same = same(s3, there.get(&key), &sum)?;
             sums.insert(key.clone(), sum);
             if same {
                 done.files_skipped += 1;
@@ -429,8 +513,6 @@ fn files(src: &Locked, s3: &S3Blobs, data: &Path, accounts: &[Vec<u8>], verify_o
         // What the bucket has past the folder's: a file swept since a
         // run before (or since the files went first), one of an account
         // removed, a mark taken back.
-        let wanted: BTreeSet<String> = files.keys().map(|(a, id)| s3.key(a, id)).collect();
-        let extra: Vec<String> = there.keys().filter(|k| !wanted.contains(*k)).cloned().collect();
         s3.delete_all(&extra).map_err(Failed)?;
         let theirs: BTreeMap<AccountFile, u64> = s3.marks().map_err(Failed)?.into_iter().collect();
         for ((a, id), at) in &marks {
@@ -446,7 +528,6 @@ fn files(src: &Locked, s3: &S3Blobs, data: &Path, accounts: &[Vec<u8>], verify_o
     // Checked: each file there, its size and MD5; the marks the same.
     let there = in_bucket(s3)?;
     let mut wrong = Vec::new();
-    let mut unsure = 0u64;
     for ((a, id), source) in &files {
         let key = s3.key(a, id);
         let (len, md5) = match sums.remove(&key) {
@@ -459,8 +540,11 @@ fn files(src: &Locked, s3: &S3Blobs, data: &Path, accounts: &[Vec<u8>], verify_o
         match there.get(&key) {
             None => wrong.push(format!("{key}: not in the bucket")),
             Some(o) if o.size != len => wrong.push(format!("{key}: {} bytes in the bucket, {len} in the folder", o.size)),
-            Some(o) if is_md5(&o.etag) && o.etag != md5 => wrong.push(format!("{key}: its MD5 differs")),
-            Some(o) => unsure += u64::from(!is_md5(&o.etag)),
+            Some(o) => {
+                if !same(s3, Some(o), &(len, md5))? {
+                    wrong.push(format!("{key}: its contents differ"));
+                }
+            }
         }
         done.files += 1;
         done.file_bytes += len;
@@ -480,9 +564,8 @@ fn files(src: &Locked, s3: &S3Blobs, data: &Path, accounts: &[Vec<u8>], verify_o
         }
         return Err(Failed(format!("the bucket is not the same as the folder: {} differences", wrong.len())));
     }
-    let how = if unsure > 0 { format!(" ({unsure} by size only: the bucket's ETag isn't their MD5)") } else { String::new() };
     say(&format!(
-        "files checked: {} ({} bytes) the same in the folder and the bucket, by size and MD5{how}; {} marked to go",
+        "files checked: {} ({} bytes) the same in the folder and the bucket, by size and MD5; {} marked to go",
         done.files, done.file_bytes, done.marks
     ));
     if done.strays > 0 {

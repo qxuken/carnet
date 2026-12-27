@@ -6,3 +6,13 @@
 
 # Local tool state.
 .claude/
+
+/xtask/target
+
+# Generated stages may survive an interrupted asset or viewer build.
+/assets/icon/.carnet-build-*/
+/web/.carnet-build-*/
+/web/fonts/.carnet-build-*/
+/web/public/fonts.xtask-previous/
+/web/src/wasm.xtask-previous/
+/web/dist.xtask-previous/

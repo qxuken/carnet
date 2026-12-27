@@ -1,0 +1,247 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import * as sealed from './sealed';
+import * as db from './db';
+import { sync } from './sync.svelte';
+
+vi.mock('../wasm/carnet_web.js', () => ({}));
+vi.mock('./sealed', () => ({
+  put: vi.fn(), get: vi.fn(), drop: vi.fn(),
+  snapshot: (bytes: Uint8Array) => sealed.put('state', bytes),
+}));
+vi.mock('./db', () => ({ get: async () => undefined, delMany: vi.fn(), destroy: vi.fn(), Newer: class extends Error {} }));
+
+afterEach(async () => {
+  await sync.pending.forget();
+  Object.assign(sync, { vault: null, unsent: [], removed: null, error: null });
+  vi.resetAllMocks();
+});
+
+it('a slow autosave cannot replace the last words saved as the editor goes offline', async () => {
+  let finish!: () => void;
+  const slow = new Promise<void>((resolve) => { finish = resolve; });
+  const disk = new Map<string, string>();
+  vi.mocked(sealed.put).mockImplementation(async (key, bytes) => {
+    const text = new TextDecoder().decode(bytes);
+    if (key === 'state' && text === 'First') await slow;
+    disk.set(key, text);
+  });
+  vi.mocked(db.delMany).mockImplementation(async (keys) => {
+    for (const key of keys) disk.delete(key);
+  });
+  let words = 'First';
+  Object.assign(sync, { vault: {
+    unsent: () => [],
+    save: () => new TextEncoder().encode(words),
+    identity: () => new Uint8Array(),
+    source: () => [words, words],
+  } });
+  const save = async (base: string) => {
+    sync.pending.typed('n', base, words, null);
+    sync.pending.sent('n', words, words);
+    await sync.pending.settled();
+    return sync.keepNow();
+  };
+  const autosave = save('initial');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  words = 'First and second';
+  const leaving = save('First');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  finish();
+  await Promise.all([autosave, leaving]);
+  await sync.pending.settled();
+  expect([...disk.keys()].some((key) => key.startsWith('pending:'))).toBe(false);
+  expect(disk.get('state')).toBe('First and second');
+});
+
+it('warns when local storage refuses an offline save and keeps the draft until a retry works', async () => {
+  Object.assign(sync, { vault: {
+    unsent: () => [],
+    save: () => new Uint8Array([1]),
+    identity: () => new Uint8Array(),
+    source: () => ['Field notes', 'v1'],
+  } });
+  sync.pending.typed('n', 'v0', 'Field notes', null);
+  sync.pending.sent('n', 'v1', 'Field notes');
+  await sync.pending.settled();
+  vi.mocked(sealed.put).mockRejectedValueOnce(new Error('Quota exceeded'));
+  expect(await sync.keepNow()).toBe(false);
+  expect(sync.error).toMatch(/save/);
+  expect(sync.pending.keys()).toEqual(['n']);
+  expect(db.delMany).not.toHaveBeenCalled();
+  expect(await sync.keepNow()).toBe(true);
+  expect(sync.error).toBeNull();
+  expect(sync.pending.keys()).toEqual([]);
+  await sync.pending.settled();
+});
+
+it('combines requests arriving while storage is busy into one fresh snapshot', async () => {
+  let finish!: () => void;
+  const slow = new Promise<void>((resolve) => { finish = resolve; });
+  vi.mocked(sealed.put).mockReturnValueOnce(slow);
+  let words = 'First';
+  const save = vi.fn(() => new TextEncoder().encode(words));
+  Object.assign(sync, { vault: { unsent: () => [], save, identity: () => new Uint8Array() } });
+  const first = sync.keepNow();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  words = 'Second';
+  const next = sync.keepNow();
+  words = 'Third';
+  const last = sync.keepNow();
+  finish();
+  await Promise.all([first, next, last]);
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(sealed.put).mock.calls.filter(([key]) => key === 'state')
+    .map(([, bytes]) => new TextDecoder().decode(bytes))).toEqual(['First', 'Third']);
+});
+
+it('includes words still in the typing delay when the browser is removed offline', async () => {
+  let text = 'Before';
+  const vault = {
+    unsent: () => text === 'Before' ? [] : ['n'],
+    files_waiting: () => 0,
+    unsent_notes_count: (keys: string[]) => keys.length,
+    save: () => new TextEncoder().encode(text),
+    identity: () => new Uint8Array(),
+    source: () => [text, text],
+    edit: (_key: string, _base: string, md: string) => {
+      text = md;
+      return [md, md];
+    },
+    free: vi.fn(),
+  };
+  Object.assign(sync, { vault });
+  sync.pending.typed('n', 'Before', 'Before and after', null);
+  await sync['turnedAway']('Removed', false);
+  expect(db.destroy).not.toHaveBeenCalled();
+  expect(sync.removed).toBe('Removed');
+  expect(sync.unsentCounts.notes).toBe(1);
+  expect(sync['unsent']).toEqual(['n']);
+  expect(text).toBe('Before and after');
+  expect(sealed.put).toHaveBeenCalledWith('unsent', new TextEncoder().encode('["n"]'));
+});
+
+it('waits for the previous save before forgetting, without writing its identity again', async () => {
+  let finish!: () => void;
+  const slow = new Promise<void>((resolve) => { finish = resolve; });
+  vi.mocked(sealed.put).mockReturnValueOnce(slow);
+  const vault = {
+    save: () => new Uint8Array([1]),
+    identity: () => new Uint8Array(),
+    ready: () => false,
+    unsent: () => [],
+    free: vi.fn(),
+  };
+  Object.assign(sync, { vault });
+  const saving = sync.keepNow();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const leaving = sync.forget();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(db.destroy).not.toHaveBeenCalled();
+  finish();
+  expect(await saving).toBe(false);
+  await leaving;
+  expect(sealed.put).toHaveBeenCalledTimes(1);
+  expect(db.destroy).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the latest list of unsent notes when a slow write overlaps another edit', async () => {
+  let finish!: () => void;
+  const slow = new Promise<void>((resolve) => { finish = resolve; });
+  let rooms = ['first'];
+  let kept = '';
+  vi.mocked(sealed.put).mockImplementation(async (key, bytes) => {
+    if (key !== 'unsent') return;
+    const list = new TextDecoder().decode(bytes);
+    if (list === '["first"]') await slow;
+    kept = list;
+  });
+  Object.assign(sync, { vault: {
+    unsent: () => rooms,
+    files_waiting: () => 0,
+    files_held: () => undefined,
+    save: () => new Uint8Array(),
+    identity: () => new Uint8Array(),
+  } });
+  sync['flush']();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // A backlog of acknowledgements arrives faster than IndexedDB can
+  // write. Only the newest remaining list needs to follow the slow one.
+  for (let n = 100; n > 0; n--) {
+    rooms = Array.from({ length: n }, (_, i) => String(i));
+    sync['flush']();
+  }
+  rooms = ['first', 'second'];
+  sync['flush']();
+  const saving = sync.keepNow();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  finish();
+  await saving;
+  expect(kept).toBe('["first","second"]');
+  expect(vi.mocked(sealed.put).mock.calls.filter(([name]) => name === 'unsent')).toHaveLength(2);
+});
+
+it('stores the freshest vault even if the separate draft write failed', async () => {
+  let kept = '';
+  vi.mocked(sealed.put).mockImplementation(async (key, bytes) => {
+    if (key.startsWith('pending:')) throw new Error('Quota exceeded');
+    if (key === 'state') kept = new TextDecoder().decode(bytes);
+  });
+  Object.assign(sync, { vault: {
+    unsent: () => ['n'],
+    save: () => new TextEncoder().encode('Latest words'),
+    identity: () => new Uint8Array(),
+    source: () => ['Latest words', 'v1'],
+  } });
+  sync.pending.typed('n', 'v0', 'Latest words', null);
+  sync.pending.sent('n', 'v1', 'Latest words');
+  expect(await sync.keepNow()).toBe(true);
+  await sync.pending.settled();
+  expect(kept).toBe('Latest words');
+  expect(sync.pending.keys()).toEqual([]);
+});
+
+it('keeps the current device identity when it changes during an offline save', async () => {
+  let unblock!: () => void;
+  const slow = new Promise<void>((resolve) => { unblock = resolve; });
+  let identity = 1;
+  let saved = 0;
+  vi.mocked(sealed.put).mockImplementation(async (key, value) => {
+    if (key === 'state') await slow;
+    if (key === 'identity') saved = value[0];
+  });
+  Object.assign(sync, { vault: {
+    unsent: () => [], save: () => new Uint8Array([1]), identity: () => new Uint8Array([identity]),
+  } });
+  const saving = sync.keepNow();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  identity = 2;
+  sync['said']({ rekeyed: true });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(saved).toBe(2);
+  unblock();
+  expect(await saving).toBe(true);
+  expect(saved).toBe(2);
+});
+
+it('stops writing if another tab upgraded the database while edits were waiting', async () => {
+  const newer = new db.Newer();
+  newer.message = 'Reload for a newer Carnet';
+  vi.mocked(sealed.put).mockRejectedValueOnce(newer);
+  Object.assign(sync, { phase: 'ready', vault: {
+    unsent: () => ['n'], save: () => new Uint8Array([1]), identity: () => new Uint8Array(), free: vi.fn(),
+  } });
+  expect(await sync.keepNow()).toBe(false);
+  expect(sync.phase).toBe('loading');
+  expect(sync.error).toBe(newer.message);
+  expect(sealed.put).toHaveBeenCalledTimes(1);
+});
+
+it('a clean tab never erases shared storage on remote removal', async () => {
+  Object.assign(sync, { vault: {
+    unsent: () => [], unsent_notes_count: () => 0, files_waiting: () => 0,
+    save: () => new Uint8Array([1]), identity: () => new Uint8Array(),
+  } });
+  await sync['turnedAway']('Removed', false);
+  expect(db.destroy).not.toHaveBeenCalled();
+  expect(sync.removed).toBe('Removed');
+});

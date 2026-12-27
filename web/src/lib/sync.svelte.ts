@@ -15,13 +15,15 @@ import init, {
   protocol,
   state_refusal,
 } from '../wasm/carnet_web.js';
+import { tick } from 'svelte';
 import * as sealed from './sealed';
 import * as db from './db';
 import * as passkey from './passkey';
 import { AfterQuiet, Coalesced, withCard } from './coalesce';
 import { Shown } from './shown';
-import { type Entry, Uploads } from './uploads';
-import { type Entry as Typed, Pending, replay } from './pending';
+import { type Entry, putFile, Uploads } from './uploads';
+import { Pending, recover, replay } from './pending';
+import { Tabs } from './tabs';
 import { linkAction, numbered, offlineStatus } from './words';
 import { pastedStem } from './stem';
 import { importedWords, isMarkdownName, notImportedWords, refusedWords, type Attached } from './files';
@@ -90,11 +92,12 @@ type Said =
 const IDENTITY = 'identity';
 const STATE = 'state';
 /// Words typed and not yet in what's kept (`STATE`), a record a note,
-/// sealed: this, then the note's key (pending.ts).
+/// sealed: this, the page id, then the note key (pending.ts).
 const PENDING = 'pending:';
 /// How soon what's kept is kept again after an edit: the edit goes to the
 /// server then (`Sync.flush`).
 const KEEP_EDITS = 250;
+const SAVE_FAILED = 'This browser couldn’t save your latest changes. Keep Carnet open and check the available storage.';
 /// How long typing pauses before the notes are listed again.
 const TYPING_PAUSE = 1000;
 /// A file's sealed bytes, kept here: this, then its id (`picture:`, as
@@ -171,11 +174,41 @@ class Sync {
   /// server's file storage out of reach from here), in words; they're
   /// tried again all the same.
   filesHeld = $state<string | null>(null);
-  error = $state<string | null>(null);
+  private errorMessage = $state<string | null>(null);
+  private storageFailed = $state(false);
+  private retrySave?: ReturnType<typeof setTimeout>;
+  private retryDelay = 2000;
+
+  get error(): string | null {
+    return this.storageFailed ? SAVE_FAILED : this.errorMessage;
+  }
+
+  set error(value: string | null) {
+    this.errorMessage = value;
+  }
+
+  private storageFailure() {
+    this.storageFailed = true;
+    if (!this.vault || this.retrySave !== undefined) return;
+    this.retrySave = setTimeout(() => {
+      this.retrySave = undefined;
+      void this.keepNow();
+    }, this.retryDelay);
+    this.retryDelay = Math.min(60_000, this.retryDelay * 2);
+  }
+
+  private storageRecovered() {
+    clearTimeout(this.retrySave);
+    this.retrySave = undefined;
+    this.retryDelay = 2000;
+    this.storageFailed = false;
+  }
   joining = $state(false);
   // Replaced whole, never changed in place: raw, so ten thousand notes
   // aren't each wrapped to watch for changes.
   notes = $state.raw<Note[]>([]);
+  /// Keys before and after recovering drafts on opening (pending.ts).
+  recovered = $state.raw(new Map<string, string>());
   folders = $state.raw<string[]>([]);
   account = $state('');
   /// Bumped when notes change, so an open note draws itself again.
@@ -260,7 +293,7 @@ class Sync {
   /// again once it pauses (`edit`).
   private afterTyping = new AfterQuiet(() => this.lists.ask(), TYPING_PAUSE);
   private pictures = new Shown();
-  private wanted = new Map<string, { path: string; done: (url: string) => void; fail: (e: Error) => void }[]>();
+  private wanted = new Map<string, { done: (blob: Blob) => void; fail: (e: Error) => void }[]>();
   private pruneTimer: ReturnType<typeof setTimeout> | undefined;
   private wantDevices = false;
   /// The passkey a sign-in is using, by its credential id: forgotten in
@@ -270,12 +303,17 @@ class Sync {
   private unsent: string[] = [];
   /// The files on their way, as kept across a reload.
   private uploads = new Uploads({ read: () => readUploads(), write: (list) => setUploads(list) });
+  private tabs = new Tabs();
+  private revision?: string;
+  private consumed: string[] = [];
+  private draftPrefix = PENDING + this.tabs.id + ':';
+
   /// Words typed and not yet kept with the rest: kept apart at once, so a
   /// reload loses none (pending.ts). The editor says what it types.
   readonly pending = new Pending({
-    put: (key, e) => sealed.put(PENDING + key, new TextEncoder().encode(JSON.stringify(e))),
-    del: (key) => db.delMany([PENDING + key]),
-  });
+    put: (key, e) => sealed.put(this.draftPrefix + key, new TextEncoder().encode(JSON.stringify(e))),
+    del: (key) => db.delMany([this.draftPrefix + key]),
+  }, () => { this.storageFailure(); });
   /// Files that didn't go, tried again: when, and the wait.
   private fileTimer: ReturnType<typeof setTimeout> | undefined;
   private fileWait = FILE_RETRY;
@@ -298,7 +336,21 @@ class Sync {
     // connected again when the browser is back online.
     addEventListener('offline', () => this.wentOffline());
     try {
-      await this.open();
+      await this.tabs.start(() => { void this.readOtherTab(); });
+      addEventListener('beforeunload', (event) => {
+        if (this.error !== SAVE_FAILED) return;
+        event.preventDefault();
+        event.returnValue = true;
+      });
+      await this.tabs.exclusive(() => this.open());
+      if (this.vault) {
+        this.refresh();
+        this.phase = 'ready';
+        await this.resumeUploads();
+        if (!this.vault) return;
+        this.flush();
+        this.connect();
+      }
     } catch (e) {
       if (e instanceof db.Newer) this.halt(e.message);
       else this.error = "Carnet couldn't open the notes kept in this browser. Reload the page to try again.";
@@ -325,18 +377,18 @@ class Sync {
   /// network is back.
   private wentOffline() {
     if (!this.vault || this.join) return;
+    clearTimeout(this.retryTimer);
     this.status = offlineStatus(false);
     const ws = this.ws;
     if (!ws) return;
     this.ws = null;
     ws.close();
     this.vault.disconnected();
-    clearTimeout(this.retryTimer);
   }
 
   private reconnect() {
     this.wait = 1000;
-    if (!this.vault || this.join) return;
+    if (!this.vault || this.join || this.removed || this.phase !== 'ready') return;
     if (this.ws?.readyState === WebSocket.OPEN) return;
     clearTimeout(this.retryTimer);
     this.connect();
@@ -344,60 +396,83 @@ class Sync {
 
   /// What this browser keeps, opened, and the socket.
   private async open() {
-    const me = await sealed.get(IDENTITY);
+    const me = await sealed.get(IDENTITY, true);
     if (!me) {
       this.phase = 'setup';
       return;
     }
     this.linked = null;
-    const state = (await sealed.get(STATE)) ?? new Uint8Array();
+    this.revision = await db.get<string>('revision');
+    const state = (await sealed.get(STATE, true)) ?? new Uint8Array();
+    if (!state.length && (this.revision || await db.get(STATE) !== undefined)) throw new Error('Missing snapshot');
     // Kept by a newer Carnet: left as it is, not started again over.
     const refused = state_refusal(state);
     if (refused) {
       this.halt(refused);
       return;
     }
-    try {
-      this.vault = Vault.open(location.origin, me, await myName(), state);
-    } catch {
-      // The copy kept here is unreadable: start it again, and the server
-      // sends everything back.
-      try {
-        this.vault = Vault.open(location.origin, me, await myName(), new Uint8Array());
-      } catch (e) {
-        this.error = String(e);
-        this.phase = 'setup';
-        return;
-      }
-    }
+    this.vault = Vault.open(location.origin, me, await myName(), state);
     this.account = this.vault.account();
     this.unsent = readList(await sealed.get(UNSENT));
     await this.recoverTyped();
-    this.refresh();
-    this.phase = 'ready';
-    await this.resumeUploads();
-    this.connect();
   }
 
-  /// Words typed before a reload and not kept with the rest: made on the
-  /// vault again (pending.ts `replay`), kept, and let go.
+  /// A tab id separates live editors. Older Carnet drafts have no id.
+  /// Replay and removal share the snapshot transaction, so another
+  /// crash cannot replay a recovered note under a second new key.
   private async recoverTyped() {
     const v = this.vault;
     if (!v) return;
-    const names = (await db.keys()).filter((k) => k.startsWith(PENDING));
-    if (!names.length) return;
-    const entries: Typed[] = [];
-    for (const name of names) {
-      const kept = await sealed.get(name);
-      try {
-        if (kept) entries.push(JSON.parse(new TextDecoder().decode(kept)) as Typed);
-      } catch {
-        // Not readable: nothing to make again.
-      }
+    const groups = new Map<string, string[]>();
+    for (const name of await db.keys()) {
+      if (!name.startsWith(PENDING)) continue;
+      const prefix = name.slice(0, name.lastIndexOf(':') + 1);
+      const keys = groups.get(prefix) ?? [];
+      keys.push(name.slice(prefix.length));
+      groups.set(prefix, keys);
     }
-    replay(entries, v);
-    await this.keepNow();
-    await db.delMany(names);
+    const recovered = new Map<string, string>();
+    for (const [prefix, keys] of groups) {
+      if (!await this.tabs.abandoned(prefix.slice(PENDING.length, -1))) continue;
+      const placed = await recover(keys, v, {
+        read: (key) => sealed.get(prefix + key),
+        save: (done) => {
+          this.consumed.push(...done.map((k) => prefix + k));
+          return this.keepVault(v);
+        },
+      });
+      if (this.vault !== v) return;
+      for (const [key, made] of placed) recovered.set(key, made);
+    }
+    this.recovered = recovered;
+  }
+
+  /// Check the marker under the writer lock even if a notification
+  /// never came (a suspended tab, a crash just after the commit).
+  private async mergeDisk(v: Vault) {
+    const revision = await db.get<string>('revision');
+    if (this.vault !== v || revision === this.revision) return;
+    const me = await sealed.get(IDENTITY, true);
+    const state = await sealed.get(STATE, true);
+    if (this.vault !== v) return;
+    if (!revision || !me || !state || !v.merge_saved(me, state)) throw new Error('Unable to merge browser notes');
+    this.revision = revision;
+    if (v.has_changed()) {
+      this.refresh();
+      this.flush();
+    }
+  }
+
+  private async readOtherTab() {
+    const v = this.vault;
+    if (!v || this.phase !== 'ready') return;
+    try {
+      await this.tabs.exclusive(() => this.mergeDisk(v));
+    } catch (e) {
+      if (this.vault !== v) return;
+      if (e instanceof db.Newer) this.halt(e.message);
+      else this.storageFailure();
+    }
   }
 
   /// Files put in here before a reload and not yet sent: sent again.
@@ -406,11 +481,41 @@ class Sync {
   private async resumeUploads() {
     const v = this.vault;
     if (!v) return;
-    await this.uploads.resume(
-      (id) => (id ? sealed.get(FILE + id) : Promise.resolve(null)),
-      (path, bytes) => (this.vault === v ? v.upload(path, bytes) : undefined),
-      () => (this.vault === v ? v.uploading() : []),
-    );
+    try {
+      await this.uploads.resume(
+        async (id, path) => {
+          if (!id) return null;
+          try {
+            const bytes = await sealed.get(FILE + id, true);
+            if (this.vault !== v) return undefined;
+            if (bytes && v.upload_id(bytes) === id) return bytes;
+            // An acknowledged file can be fetched again. Otherwise the
+            // only record of a missing pending file is this queue entry.
+            if (v.file_id(path) === id) return null;
+            this.error = 'A saved attachment is missing or damaged. Check browser storage and keep the original file.';
+            return undefined;
+          } catch (e) {
+            if (e instanceof db.Newer) throw e;
+            if (this.vault === v) this.error = 'A saved attachment couldn’t be read. Reload Carnet to try again.';
+            return undefined;
+          }
+        },
+        (path, bytes) => {
+          if (this.vault !== v) throw new Error('not open');
+          return v.upload(path, bytes);
+        },
+        () => {
+          if (this.vault !== v) throw new Error('not open');
+          return v.uploading();
+        },
+      );
+    } catch (e) {
+      if (this.vault !== v) return;
+      if (e instanceof db.Newer) throw e;
+      // A refused cleanup write leaves the old list intact. Keep the
+      // notes usable and reconnect so any readable files can still go.
+      this.error = 'Couldn’t update saved attachments. Check browser storage and reload Carnet.';
+    }
   }
 
   /// A picture from this device put in for a note in `folder`: kept here
@@ -419,10 +524,11 @@ class Sync {
   /// Named by `stem` (a file's own name, made plain), or else by when it
   /// was put in, as a pasted one is.
   async addPicture(folder: string, file: File, stem?: string): Promise<string> {
-    if (!this.vault) throw new Error('not open');
+    const v = this.vault;
+    if (!v) throw new Error('not open');
     const { bytes, ext, type } = await pictureFile(file);
-    const path = stem ? this.vault.file_free(`${stem}.${ext}`) : this.vault.picture_free(pastedStem(new Date()), ext);
-    await this.putIn(path, bytes, 'That picture is over 32 MB, too big to sync.');
+    const path = await this.putIn(v, () => stem ? v.file_free(`${stem}.${ext}`) : v.picture_free(pastedStem(new Date()), ext),
+      bytes, 'That picture is over 32 MB, too big to sync.');
     this.pictures.add(path, new Blob([bytes], { type }));
     return fromFolder(folder, path);
   }
@@ -432,27 +538,38 @@ class Sync {
   /// `import_attachment`): kept here, sent, then in the vault's files. Its
   /// `src`, as the note links it.
   async addFile(folder: string, file: File): Promise<string> {
-    if (!this.vault) throw new Error('not open');
+    const v = this.vault;
+    if (!v) throw new Error('not open');
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const path = this.vault.file_free(file.name);
-    await this.putIn(path, bytes, `“${file.name}” is over 32 MB, too big to sync.`);
+    const path = await this.putIn(v, () => v.file_free(file.name), bytes, `“${file.name}” is over 32 MB, too big to sync.`);
     return fromFolder(folder, path);
   }
 
-  /// `bytes` put in here at `path`: kept (sealed, as fetched ones are),
-  /// sent to the server and then the vault. Refused, with `tooBig`, past
-  /// what a file may be.
-  private async putIn(path: string, bytes: Uint8Array<ArrayBuffer>, tooBig: string) {
-    const v = this.vault;
-    if (!v) throw new Error('not open');
-    const id = v.upload(path, bytes);
+  /// Choose the name under the same lock that protects the upload list.
+  /// Commit both records together before touching the live transfer queue.
+  private async putIn(v: Vault, free: () => string, bytes: Uint8Array<ArrayBuffer>, tooBig: string) {
+    if (this.vault !== v || this.removed) throw new Error('not open');
+    const id = v.upload_id(bytes);
     if (!id) throw new Error(tooBig);
-    // Kept as on its way before it's sent: a fast server's word that it's
-    // in can come at once, and is kept after this.
-    const kept = v.uploading().includes(id) ? this.uploads.add(path, id) : null;
-    this.flush();
-    await sealed.put(FILE + id, bytes);
-    await kept;
+    return this.uploads.withList(async (list) => {
+      await this.tabs.exclusive(() => this.mergeDisk(v));
+      if (this.vault !== v || this.removed) throw new Error('not open');
+      // Another tab's pending names may not be in our vault yet.
+      const names = new Set(list.map(([path]) => path.toLowerCase()));
+      let path = free();
+      const name = path.split('/').at(-1)!;
+      const dot = name.lastIndexOf('.');
+      const stem = dot > 0 ? name.slice(0, dot) : name;
+      const ext = dot > 0 ? name.slice(dot + 1) : '';
+      for (let n = 2; names.has(path.toLowerCase()); n++) {
+        path = v.picture_free(`${stem}-${n}`, ext);
+      }
+      await sealed.putMany([[FILE + id, bytes], [UPLOADS, uploadBytes([...list, [path, id]])]]);
+      if (this.vault !== v || this.removed) throw new Error('not open');
+      v.upload(path, bytes);
+      this.flush();
+      return path;
+    });
   }
 
   /// Files put in a note in `folder`, as the desktop's paperclip, `/file`,
@@ -462,9 +579,12 @@ class Sync {
   /// sync, unreadable: a folder, say) is said, the first by name, and the
   /// rest still go. What the editor's `/file` and paperclip call.
   async attach(folder: string, files: Iterable<File>): Promise<Attached[]> {
+    const v = this.vault;
     const out: Attached[] = [];
+    let full = false;
     const refused: [string, string][] = [];
     for (const file of files) {
+      if (this.vault !== v || this.removed) return [];
       const stem = file.name.replace(/\.[^.]*$/, '') || file.name;
       try {
         if (is_picture_name(file.name) || (file.type.startsWith('image/') && !file.name.includes('.'))) {
@@ -473,10 +593,12 @@ class Sync {
           out.push({ picture: false, name: file.name, src: await this.addFile(folder, file) });
         }
       } catch (e) {
+        if (e instanceof Error && e.name === 'QuotaExceededError') full = true;
         refused.push([file.name, e instanceof Error ? e.message : String(e)]);
       }
     }
-    const said = refusedWords(refused);
+    if (this.vault !== v || this.removed) return [];
+    const said = full ? 'Couldn’t save all attachments. Free up browser storage and try again.' : refusedWords(refused);
     if (said) this.say(said);
     return out;
   }
@@ -503,8 +625,22 @@ class Sync {
   /// The file at `path` (from the notes folder), whole: kept here for
   /// offline, or fetched, as a picture is.
   async file(path: string): Promise<Blob> {
-    const url = await this.picture(path);
-    return (await fetch(url)).blob();
+    // Return decrypted bytes directly. The page's content policy
+    // disallows fetching a blob: URL, even one we just made ourselves.
+    const v = this.vault;
+    if (!v) throw new Error('not open');
+    const id = v.file_id(path) ?? await this.uploads.going(path);
+    const kept = id ? await sealed.get(FILE + id) : null;
+    if (this.vault !== v) throw new Error('not open');
+    if (kept && v.upload_id(kept) === id) return new Blob([kept]);
+    const requested = v.get_picture(path);
+    if (!requested) throw new Error('not in the vault');
+    return new Promise<Blob>((done, fail) => {
+      const list = this.wanted.get(requested) ?? [];
+      list.push({ done, fail });
+      this.wanted.set(requested, list);
+      this.flush();
+    });
   }
 
   /// Markdown files dropped on the page, brought in as notes in `folder`
@@ -535,15 +671,14 @@ class Sync {
         failed.push([f.name, 'it isn’t text Carnet can read (not UTF-8)']);
       }
     }
-    const wanted = new Set(read.flatMap(([, text]) => import_names(text)));
+    const wanted = new Set(others.length ? read.flatMap(([, text]) => import_names(text)) : []);
     for (const f of others) {
       const name = f.name.toLowerCase();
       if (!wanted.has(name) || brought.has(name)) continue;
       if (this.vault !== v) return null;
       try {
         // As it is, as the desktop copies one a note brings: a photo too.
-        const path = v.file_free(f.name);
-        await this.putIn(path, new Uint8Array(await f.arrayBuffer()), `“${f.name}” is over 32 MB, too big to sync.`);
+        const path = await this.putIn(v, () => v.file_free(f.name), new Uint8Array(await f.arrayBuffer()), `“${f.name}” is over 32 MB, too big to sync.`);
         brought.set(name, path);
       } catch (e) {
         failed.push([f.name, e instanceof Error ? e.message : String(e)]);
@@ -551,20 +686,39 @@ class Sync {
     }
     if (this.vault !== v) return null;
     const came: string[] = [];
-    for (const [f, text] of read) {
-      const names = [...brought.keys()];
-      try {
-        came.push(v.import_note(folder, f.name, text, names, names.map((n) => brought.get(n)!)));
-      } catch (e) {
-        failed.push([f.name, e instanceof Error ? e.message : String(e)]);
+    const names = [...brought.keys()];
+    const paths = [...brought.values()];
+    // Look up names once per batch. Limit both the work between paints
+    // and the extra copy of the text handed to wasm.
+    for (let i = 0; i < read.length;) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, 0));
+      if (this.vault !== v || this.removed) return null;
+      const start = i;
+      let bytes = 0;
+      while (i < read.length && i - start < 100 && bytes < 2 * 1024 * 1024) bytes += read[i++][0].size;
+      const batch = read.slice(start, i);
+      const files = batch.map(([f]) => f.name);
+      const results = v.import_notes(folder, files, batch.map(([, text]) => text), names, paths);
+      results.forEach(([key, why]: [string | null, string], index: number) => {
+        if (key) came.push(key);
+        else failed.push([files[index], why]);
+      });
+    }
+    if (came.length) {
+      // Reader has no pending draft to replay. Keep the import before
+      // opening it or saying it succeeded, even if we're offline.
+      this.flush();
+      const kept = await this.keepNow();
+      if (this.vault !== v || this.removed) return null;
+      this.refresh();
+      if (kept) {
+        const byKey = new Map(this.notes.map((n) => [n.key, n.title]));
+        const said = importedWords(came.map((k) => byKey.get(k) ?? 'Untitled'), folder);
+        if (said) this.say(said);
       }
     }
-    if (came.length) this.changed();
-    const titles = came.map((k) => this.notes.find((n) => n.key === k)?.title ?? 'Untitled');
-    const said = importedWords(titles, folder);
-    if (said) this.say(said);
     const bad = notImportedWords(failed);
-    if (bad) this.error = bad;
+    if (bad && this.error !== SAVE_FAILED) this.error = bad;
     return came[0] ?? null;
   }
 
@@ -579,21 +733,31 @@ class Sync {
   }
 
   private connect() {
-    this.ws?.close();
+    if (this.removed || (!this.join && !this.vault)) return;
+    if (!this.join && !navigator.onLine) {
+      this.wentOffline();
+      return;
+    }
+    if (this.ws) {
+      this.ws.close();
+      this.vault?.disconnected();
+    }
     this.status = 'Connecting…';
     const ws = new WebSocket(socketUrl());
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.wait = 1000;
       this.updateSoon = null;
       this.vault?.connected();
     };
     ws.onmessage = (e) => {
-      if (e.data instanceof ArrayBuffer) this.frame(new Uint8Array(e.data));
+      if (this.ws === ws && e.data instanceof ArrayBuffer) this.frame(new Uint8Array(e.data));
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      this.ws = null;
       this.vault?.disconnected();
       // Words the server may or may not have kept: never shown.
       if (this.wordsWaiting) {
@@ -608,6 +772,7 @@ class Sync {
       }
       this.status = offlineStatus(navigator.onLine);
       clearTimeout(this.retryTimer);
+      if (!navigator.onLine || !this.vault) return;
       this.retryTimer = setTimeout(() => this.connect(), this.wait);
       this.wait = Math.min(this.wait * 2, 60_000);
     };
@@ -617,22 +782,55 @@ class Sync {
     // Words typed go to the server only once they're in what's kept here
     // (`held`): a reload then never makes them again beside the copy the
     // server sends back (pending.ts).
-    const out = this.join ? this.join.take_out() : this.held ? [] : this.vault?.take_out();
-    for (const f of out ?? []) this.ws?.send(f);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const out = this.join ? this.join.take_out() : this.held ? [] : this.vault?.take_out();
+      for (const f of out ?? []) this.ws.send(f);
+    }
     // After every edit and every frame: what the server isn't known to
     // keep yet.
-    this.waiting = this.vault?.waiting() ?? 0;
     this.filesWaiting = this.vault?.files_waiting() ?? 0;
     this.filesHeld = this.vault?.files_held() ?? null;
     // What the server may not have, kept as it changes: after a reload,
     // before the server has said what it keeps, this is what knows.
-    if (this.vault && !this.removed) {
-      const now = this.vault.unsent(this.unsent);
-      if (now.join() !== this.unsent.join()) {
-        this.unsent = now;
-        void sealed.put(UNSENT, new TextEncoder().encode(JSON.stringify(now)));
-      }
+    if (this.vault && !this.removed) void this.keepUnsent(this.vault);
+  }
+
+  private writingUnsent = Promise.resolve(true);
+  private retryUnsent = false;
+  private queuedUnsent = false;
+
+  private keepUnsent(v: Vault): Promise<boolean> {
+    const now = v.unsent(this.unsent);
+    this.waiting = now.length;
+    if (!this.retryUnsent && now.length === this.unsent.length && now.every((room, i) => room === this.unsent[i])) {
+      return this.writingUnsent;
     }
+    this.unsent = now;
+    this.retryUnsent = false;
+    // Keep at most one more write behind the one in flight. A reconnect
+    // may acknowledge thousands of rooms while a single write is sealing.
+    if (this.queuedUnsent) return this.writingUnsent;
+    this.queuedUnsent = true;
+    this.writingUnsent = this.writingUnsent.then(async () => {
+      this.queuedUnsent = false;
+      if (this.vault !== v) return false;
+      const rooms = this.unsent;
+      try {
+        await sealed.put(UNSENT, new TextEncoder().encode(JSON.stringify(rooms)));
+        return true;
+      } catch (e) {
+        if (this.vault === v && e instanceof db.Newer) {
+          this.halt(e.message);
+          return false;
+        }
+        if (this.vault === v && this.unsent === rooms) {
+          this.retryUnsent = true;
+          this.storageFailure();
+        }
+        return false;
+      }
+    });
+    return this.writingUnsent;
   }
 
   private frame(bytes: Uint8Array) {
@@ -653,8 +851,8 @@ class Sync {
       if (me && challenge) {
         const fresh = this.join.is_new_account();
         this.dropJoin();
-        void sealed.put(IDENTITY, me);
         this.vault = Vault.open(location.origin, me, deviceName(), new Uint8Array());
+        void this.keepIdentity(this.vault);
         this.account = this.vault.account();
         this.vault.connected();
         this.vault.receive(challenge);
@@ -671,9 +869,10 @@ class Sync {
     }
     const v = this.vault;
     if (!v) return;
+    const ws = this.ws;
     v.receive(bytes);
     this.after(v);
-    if (!this.vault) return;
+    if (!this.vault || this.ws !== ws) return;
     const ready = v.ready();
     // Just logged in, with a screen waiting for the devices: asked now.
     if (ready && this.status !== 'Up to date' && this.wantDevices) {
@@ -701,10 +900,11 @@ class Sync {
     for (const [id, data] of v.take_files() as [string, Uint8Array<ArrayBuffer>][]) {
       // Kept for offline: a file's id names its bytes, so a kept copy
       // never goes stale.
-      void sealed.put(FILE + id, data);
-      for (const w of this.wanted.get(id) ?? []) {
-        w.done(this.pictures.add(w.path, new Blob([data])));
-      }
+      void sealed.put(FILE + id, data).catch(() => {
+        if (this.vault === v) this.say('Couldn’t keep this file offline. Check browser storage.');
+      });
+      const blob = new Blob([data]);
+      for (const w of this.wanted.get(id) ?? []) w.done(blob);
       this.wanted.delete(id);
     }
     // Asked for and not come (the server hasn't it yet, say): the page
@@ -713,7 +913,7 @@ class Sync {
       for (const w of this.wanted.get(id) ?? []) w.fail(new Error(NOT_ON_SERVER));
       this.wanted.delete(id);
     }
-    for (const t of v.take_transfers() as Transfer[]) void this.transfer(t);
+    for (const t of v.take_transfers() as Transfer[]) void this.transfer(v, t);
     // Files that can't go from here (a link to the storage not
     // followed): tried again a while on, in case that's mended.
     if (this.filesHeld) this.retryFiles();
@@ -737,12 +937,12 @@ class Sync {
   /// A file put or fetched over HTTP, by the short-lived link the
   /// server gave (its sealed bytes only: they open only here). A fetch
   /// is read as it comes, and stopped past what a file may be.
-  private async transfer(t: Transfer) {
+  private async transfer(v: Vault, t: Transfer) {
     let bytes: Uint8Array | undefined;
     let error: string | undefined;
     try {
       const res = t.put
-        ? await fetch(t.url, { method: 'PUT', body: t.body, headers: { 'Content-Type': 'application/octet-stream' } })
+        ? await putFile(t.url, t.body)
         : await fetch(t.url, { cache: 'no-store' });
       if (!res.ok) error = `HTTP ${res.status}`;
       else if (!t.put) bytes = await capped(res, max_sealed());
@@ -754,8 +954,7 @@ class Sync {
       const up = this.ws?.readyState === WebSocket.OPEN && navigator.onLine;
       error = t.put && up && e instanceof TypeError ? 'unreachable' : e instanceof Error ? e.message : String(e);
     }
-    const v = this.vault;
-    if (!v) return;
+    if (this.vault !== v) return;
     v.transferred(t.id, t.put, bytes, error);
     // Tried again a while on, quietly unless it's said why.
     if (t.put && error !== undefined) this.retryFiles();
@@ -810,11 +1009,19 @@ class Sync {
     } else if ('rekeyed' in s) {
       // A device was removed: the new key kept at once, or a reload
       // would lose what it opens.
-      if (this.vault) void sealed.put(IDENTITY, this.vault.identity());
+      if (this.vault) void this.keepIdentity(this.vault);
       this.devices = null;
       if (this.wantDevices) this.listDevices();
     } else if ('uploaded' in s) {
-      void this.uploads.sent(s.uploaded);
+      // Keep the local path recoverable until its vault entry survives a
+      // crash. The server having the bytes alone is not enough.
+      const v = this.vault;
+      const id = s.uploaded;
+      if (v) void this.keepNow().then(async (saved) => {
+        if (saved && this.vault === v) await this.uploads.sent(id, (path) => this.vault === v && v.file_id(path) === id);
+      }).catch(() => {
+        // Still listed: the next open will reconcile it.
+      });
       this.fileWait = FILE_RETRY;
     } else if ('outdated' in s) {
       // Too old, this app or the server: nothing syncs until one is
@@ -850,13 +1057,20 @@ class Sync {
   /// a while after the notes last changed.
   private prune() {
     clearTimeout(this.pruneTimer);
-    this.pruneTimer = setTimeout(async () => {
-      if (!this.vault) return;
-      const named = new Set(this.vault.file_ids());
-      // Not yet in the vault, still kept: those on their way.
-      for (const [, id] of await this.uploads.list()) named.add(id);
-      const gone = (await db.keys()).filter((k) => k.startsWith(FILE) && !named.has(k.slice(FILE.length)));
-      if (gone.length) await db.delMany(gone);
+    this.pruneTimer = setTimeout(() => {
+      const v = this.vault;
+      if (!v) return;
+      void this.uploads.withList(async (list) => {
+        await this.tabs.exclusive(() => this.mergeDisk(v));
+        const keys = await db.keys();
+        if (this.vault !== v) return;
+        const named = new Set(v.file_ids());
+        for (const [, id] of list) named.add(id);
+        const gone = keys.filter((k) => k.startsWith(FILE) && !named.has(k.slice(FILE.length)));
+        if (gone.length) await db.delMany(gone);
+      }).catch(() => {
+        // If the upload list cannot be read, leave all copies alone.
+      });
     }, 10_000);
   }
 
@@ -1007,6 +1221,8 @@ class Sync {
     this.begin(() => Join.recover(location.origin, words));
   }
 
+  private finishSetup?: () => void;
+
   private begin(make: () => Join) {
     this.error = null;
     this.dropJoin();
@@ -1018,7 +1234,22 @@ class Sync {
       return;
     }
     this.joining = true;
-    this.connect();
+    const joining = this.join;
+    void this.tabs.setup(async () => {
+      const occupied = await db.get(IDENTITY);
+      if (this.join !== joining) return;
+      if (occupied) throw new Error('Carnet is already connected in another tab. Reload this page.');
+      await new Promise<void>((resolve) => {
+        this.finishSetup = resolve;
+        this.connect();
+      });
+      await this.writingIdentity;
+    }).catch((error) => {
+      if (this.join !== joining) return;
+      this.dropJoin();
+      this.joining = false;
+      this.error = error instanceof Error ? error.message : 'Couldn’t connect. Try again.';
+    });
   }
 
   html(key: string): string {
@@ -1053,33 +1284,8 @@ class Sync {
   /// one kept while it's on screen, else made again from the copy kept
   /// for offline, else fetched. One put in here and not yet on the
   /// server (the vault names it once it is), from the copy kept here.
-  picture(path: string): Promise<string> {
-    const have = this.pictures.get(path);
-    if (have) return Promise.resolve(have);
-    const id = this.vault?.file_id(path);
-    if (!id) return this.ownPicture(path);
-    return sealed.get(FILE + id).then(
-      (kept) =>
-        new Promise((done, fail) => {
-          if (kept) {
-            return done(this.pictures.add(path, new Blob([kept])));
-          }
-          if (!this.vault?.get_picture(path)) return fail(new Error('not in the vault'));
-          this.flush();
-          const list = this.wanted.get(id) ?? [];
-          list.push({ path, done, fail });
-          this.wanted.set(id, list);
-        }),
-    );
-  }
-
-  /// A picture put in here, on its way to the server (since before a
-  /// reload, say), shown from the copy kept here.
-  private async ownPicture(path: string): Promise<string> {
-    const id = await this.uploads.going(path);
-    const kept = id ? await sealed.get(FILE + id) : null;
-    if (!kept) throw new Error('not in the vault');
-    return this.pictures.add(path, new Blob([kept]));
+  async picture(path: string): Promise<string> {
+    return this.pictures.get(path) ?? this.pictures.add(path, await this.file(path));
   }
 
   /// The account's devices, asked for (and again as they change, while
@@ -1232,6 +1438,11 @@ class Sync {
     return this.vault?.create(folder) ?? null;
   }
 
+  /// A new note has no library card until its first words reach the vault.
+  draftFolder(key: string): string | undefined {
+    return this.vault?.draft_folder(key);
+  }
+
   /// A new note left blank, dropped.
   discard(key: string) {
     this.vault?.discard(key);
@@ -1333,21 +1544,76 @@ class Sync {
     return true;
   }
 
-  /// What's kept, kept now: the page is going out of sight (on a phone,
-  /// perhaps for good).
-  async keepNow() {
+  /// A device change can refresh the identity while a snapshot is being
+  /// saved. Serialize these writes and read the identity at write time.
+  private writingIdentity = Promise.resolve(true);
+
+  private keepIdentity(v: Vault): Promise<boolean> {
+    this.writingIdentity = this.writingIdentity.then(async () => {
+      if (this.vault !== v) return false;
+      try {
+        const write = async () => {
+          const kept = await sealed.get(IDENTITY, true);
+          if (this.vault !== v) return;
+          if (!kept || v.can_update_identity(kept)) await sealed.put(IDENTITY, v.identity());
+        };
+        if (navigator.locks) await navigator.locks.request('carnet-identity', write);
+        else await write();
+        return this.vault === v;
+      } catch (e) {
+        if (this.vault === v) {
+          if (e instanceof db.Newer) this.halt(e.message);
+          else this.storageFailure();
+        }
+        return false;
+      }
+    });
+    return this.writingIdentity;
+  }
+
+  /// Sealing is asynchronous. An old save must never finish after a newer
+  /// one that already cleared the drafts. While one is in flight, take
+  /// just one more snapshot, with everything typed until it can start.
+  private keeping = Promise.resolve(true);
+  private queued = false;
+
+  keepNow(): Promise<boolean> {
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
+    const v = this.vault;
+    if (!v) return Promise.resolve(false);
+    if (!this.queued) {
+      this.queued = true;
+      const keep = () => {
+        if (this.vault !== v) return false;
+        this.queued = false;
+        return this.tabs.exclusive(async () => {
+          try {
+            await this.mergeDisk(v);
+            return await this.keepVault(v);
+          } catch (e) {
+            if (this.vault === v) {
+              if (e instanceof db.Newer) this.halt(e.message);
+              else this.storageFailure();
+            }
+            return false;
+          }
+        });
+      };
+      this.keeping = this.keeping.then(keep, keep);
+    }
+    return this.keeping;
+  }
+
+  private async keepVault(v: Vault): Promise<boolean> {
     // The words typed kept apart first, with the versions sent from them:
     // what's kept then never holds an edit they don't know was made.
     while (this.pending.busy()) await this.pending.settled();
-    if (!this.vault) return;
+    if (this.vault !== v) return false;
     // Both taken now: the vault may be gone by the time the first is kept.
     // And the notes' versions with words kept apart, as they are in it.
-    const state = this.vault.save();
-    const me = this.vault.identity();
-    const v = this.vault;
-    const versions = this.pending.keys().map((k): [string, string | undefined] => [k, v.source(k)?.[1] as string | undefined]);
+    const state = v.save();
+    const versions = this.pending.checkpoint((k) => v.source(k)?.[1] as string | undefined);
     const edits = this.edits;
     const release = () => {
       // The edits in what was kept go now; one made since, once it's kept.
@@ -1357,17 +1623,34 @@ class Sync {
       }
     };
     try {
-      await sealed.put(STATE, state);
+      // A reload must know which changes to offer for export, even if
+      // this browser is removed before it can log back in.
+      if (!await this.keepUnsent(v)) {
+        if (this.vault === v) release();
+        return false;
+      }
+      if (this.vault !== v) return false;
+      this.revision = await sealed.snapshot(state, this.revision, () => [
+        ...this.consumed,
+        ...this.pending.included(versions).map((key) => this.draftPrefix + key),
+      ]);
+      this.consumed = [];
+      this.tabs.changed();
+      if (this.vault !== v) return false;
       this.pending.kept(versions);
       release();
-      await sealed.put(IDENTITY, me);
+      if (!await this.keepIdentity(v)) return false;
+      if (!this.pending.keys().length && !this.retryUnsent) this.storageRecovered();
+      return true;
     } catch (e) {
+      if (this.vault !== v) return false;
       // Not kept (storage refused): sent all the same; kept or not, the
       // server is where they're safe then.
       release();
       // A newer Carnet, in another tab, took the database on.
       if (e instanceof db.Newer) this.halt(e.message);
-      else throw e;
+      else this.storageFailure();
+      return false;
     }
   }
 
@@ -1424,26 +1707,26 @@ class Sync {
     await this.leave(null);
   }
 
-  /// Removed from the account, as the server says (`Denied`, which it
-  /// sends before any login, so it could say it of anyone): with nothing
-  /// here it may not have, everything kept here goes ([`leave`]). With
-  /// notes or files not sent, nothing is wiped on its word alone: the
-  /// page says so, offers them to download, then forgets this browser
-  /// when asked ([`forgetRemoved`]).
+  /// A clean tab cannot tell whether another has edits in flight. A
+  /// remote removal alone must never delete the shared database.
   private async turnedAway(why: string, deleting: boolean) {
     const v = this.vault;
-    if (deleting || !v) return this.leave(why);
-    // The files not sent are those the vault still has on their way:
-    // the list kept here may name some it said sent.
-    const notes = v.unsent(this.unsent);
-    if (!notes.length && !v.files_waiting()) return this.leave(why);
+    if (deleting) return this.leave(why);
+    if (!v) return;
     const ws = this.ws;
     this.ws = null;
     ws?.close();
-    this.unsent = notes;
-    await this.keepNow();
-    this.unsentCounts = { notes: v.unsent_notes_count(notes), files: v.files_waiting() };
+    // Close the editor first so its last half-second of typing reaches
+    // the vault. A draft it couldn't send still belongs in the download.
     this.removed = why;
+    await tick();
+    if (this.vault !== v) return;
+    for (const [key, made] of replay(this.pending.drafts(), v)) {
+      const source = this.source(made);
+      if (source && made === key) this.pending.sent(key, source[1], source[0]);
+    }
+    await this.keepNow();
+    if (this.vault === v) this.unsentCounts = { notes: v.unsent_notes_count(this.unsent), files: v.files_waiting() };
   }
 
   /// The notes and files not sent, as one ZIP file, downloaded.
@@ -1477,15 +1760,20 @@ class Sync {
 
   /// The vault let go of, its keys wiped from the wasm's memory.
   private dropVault() {
+    this.storageRecovered();
     this.lists.cancel();
     this.afterTyping.cancel();
     const v = this.vault;
     this.vault = null;
+    this.queued = false;
+    this.held = 0;
     v?.free();
   }
 
   /// The joining let go of, likewise.
   private dropJoin() {
+    this.finishSetup?.();
+    this.finishSetup = undefined;
     const j = this.join;
     this.join = null;
     j?.free();
@@ -1506,12 +1794,22 @@ class Sync {
     this.fileWait = FILE_RETRY;
     this.dropVault();
     this.dropJoin();
+    // A write still sealing its contents could otherwise reopen the
+    // database after it has been forgotten.
+    await this.keeping.catch(() => {});
+    await this.writingUnsent;
+    await this.writingIdentity;
+    this.writingUnsent = Promise.resolve(true);
+    this.retryUnsent = false;
+    await this.pending.forget();
     try {
       await db.destroy();
     } catch {
       // Not deleted (the browser refused): every record cleared instead.
       await db.clear().catch(() => {});
     }
+    this.revision = undefined;
+    this.consumed = [];
     sealed.drop();
     try {
       for (const k of Object.keys(localStorage)) if (k.startsWith('carnet.')) localStorage.removeItem(k);
@@ -1519,12 +1817,18 @@ class Sync {
       // No storage to clear: a private window, storage refused.
     }
     this.unsent = [];
+    this.waiting = 0;
     this.removed = null;
     this.unsentCounts = { notes: 0, files: 0 };
     this.filesWaiting = 0;
     this.filesHeld = null;
+    for (const list of this.wanted.values()) {
+      for (const w of list) w.fail(new Error('not open'));
+    }
+    this.wanted.clear();
     this.pictures.clear();
     this.notes = [];
+    this.recovered = new Map();
     this.folders = [];
     this.devices = null;
     this.passkeys = null;
@@ -1559,21 +1863,18 @@ function readList(kept: Uint8Array | null): string[] {
 /// unsealed by an earlier Carnet: read once, and sealed.
 async function readUploads(): Promise<Entry[]> {
   const kept = await sealed.get(UPLOADS);
-  if (kept) {
-    try {
-      return JSON.parse(new TextDecoder().decode(kept)) as Entry[];
-    } catch {
-      return [];
-    }
+  const before: unknown = kept ? JSON.parse(new TextDecoder().decode(kept)) : await db.get<unknown>(UPLOADS);
+  if (before === undefined) return [];
+  if (!Array.isArray(before) || !before.every((e) => Array.isArray(e) && typeof e[0] === 'string' && typeof e[1] === 'string')) {
+    throw new Error('Couldn’t read the saved attachment list.');
   }
-  const before = await db.get<unknown>(UPLOADS);
-  if (!Array.isArray(before)) return [];
-  const list = before.filter((e): e is Entry => Array.isArray(e) && typeof e[0] === 'string' && typeof e[1] === 'string');
-  await setUploads(list);
-  return list;
+  // A legacy list remains usable when storage refuses its migration.
+  if (!kept) await setUploads(before).catch((e) => { if (e instanceof db.Newer) throw e; });
+  return before;
 }
 
-const setUploads = (list: Entry[]) => sealed.put(UPLOADS, new TextEncoder().encode(JSON.stringify(list)));
+const uploadBytes = (list: Entry[]) => new TextEncoder().encode(JSON.stringify(list));
+const setUploads = (list: Entry[]) => sealed.put(UPLOADS, uploadBytes(list));
 
 /// An answer's body, read as it comes, refused past `most` bytes: by its
 /// stated length before any is read, else as soon as it goes past.

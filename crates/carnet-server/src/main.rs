@@ -7,6 +7,7 @@
 //!               [--keep-untracked-files]
 //! carnet-server invite [--data DIR] [--postgres URL]
 //! carnet-server backup DIR [--data DIR]
+//! carnet-server verify-backup DIR
 //! carnet-server health [--listen ADDR | --metrics ADDR]
 //! carnet-server migrate [--from DIR] [--to-postgres URL] [--to-s3 URL [--s3-region R]] [--verify-only | --files-first]
 //! ```
@@ -48,6 +49,7 @@ usage:
                 [--keep-untracked-files]
   carnet-server invite [--data DIR] [--postgres URL]
   carnet-server backup DIR [--data DIR]
+  carnet-server verify-backup DIR
   carnet-server health [--listen ADDR | --metrics ADDR]
   carnet-server migrate [--from DIR] [--to-postgres URL] [--to-s3 URL]
                 [--verify-only | --files-first]
@@ -106,8 +108,9 @@ usage:
                   (with no account yet, the owner's: good for a day)
   backup DIR      copy every database into DIR (new, or empty), safely
                   while it serves, and the files unless a bucket keeps
-                  them; all of it is sealed or public, so it can go
-                  anywhere (the SQLite files only: Postgres has pg_dump)
+                  them. Keep this copy private. Back up opaque.key
+                  separately for password sign-in. SQLite only.
+  verify-backup DIR  recheck every checksum without starting or changing the backup
   health          ask the server listening at ADDR whether it's well:
                   exit 0 if so, 1 if not (a container's health check)
   migrate         copy the data folder (--from, else --data) to Postgres
@@ -129,6 +132,7 @@ struct Args {
     verify_only: bool,
     files_first: bool,
     backup: Option<PathBuf>,
+    verify_backup: Option<PathBuf>,
     data: PathBuf,
     from: Option<PathBuf>,
     listen: String,
@@ -200,6 +204,7 @@ fn parse(given: impl IntoIterator<Item = String>, env: impl Fn(&str) -> Option<S
             "invite" => a.invite = true,
             "health" => a.health = true,
             "migrate" => a.migrate = true,
+            "verify-backup" => a.verify_backup = Some(value("verify-backup")?.into()),
             "backup" => a.backup = Some(value("backup")?.into()),
             "--data" => a.data = value("--data")?.into(),
             "--from" => a.from = Some(value("--from")?.into()),
@@ -259,15 +264,21 @@ fn store(a: &Args) -> Result<Option<server::Store>, String> {
     }
 }
 
-/// Where files go: a bucket if one is given.
-fn blobs(a: &Args) -> Result<Option<Box<dyn carnet_server::blobs::Blobs>>, String> {
-    let Some(url) = &a.s3 else { return Ok(None) };
+type Backends = (Option<server::Store>, Option<Box<dyn carnet_server::blobs::Blobs>>);
+
+/// Preflight the bucket before opening Postgres, then mark the bucket
+/// served only after Postgres accepts the cutover. An interrupted move
+/// must stay resumable when someone tries to start the destination.
+fn backends(a: &Args) -> Result<Backends, String> {
+    let Some(url) = &a.s3 else { return Ok((store(a)?, None)) };
     #[cfg(feature = "s3")]
     {
         let s3 = carnet_server::s3::S3Blobs::new(&s3_config(url, a)?)?;
         s3.check()?;
+        s3.check_complete()?;
+        let db = store(a)?;
         s3.serving()?;
-        Ok(Some(Box::new(s3)))
+        Ok((db, Some(Box::new(s3))))
     }
     #[cfg(not(feature = "s3"))]
     {
@@ -328,6 +339,16 @@ fn main() -> ExitCode {
         eprintln!("carnet-server: {e}");
         ExitCode::FAILURE
     };
+    if let Some(dir) = &a.verify_backup {
+        return match carnet_server::backup::verify(dir) {
+            Ok(report) => {
+                let scope = if report.bucket { "records only. Verify the external bucket separately" } else { "records and local files" };
+                eprintln!("carnet-server: verified {} files ({scope})", report.files);
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e.to_string()),
+        };
+    }
     if a.health {
         // With TLS, the public listener may ask a client certificate the
         // check hasn't: the metrics address answers it in plain HTTP.
@@ -353,10 +374,11 @@ fn main() -> ExitCode {
         }
         // With a bucket, the files are its to back up: a folder of
         // them here is from before it, and left out.
-        return match Sharded::open(&a.data).and_then(|s| s.backup_with(to, a.s3.is_none())) {
+        return match Sharded::backup_disk(&a.data, to, a.s3.is_none()) {
             Ok(n) => {
                 let accounts = if n == 1 { "account" } else { "accounts" };
-                eprintln!("carnet-server: backed up {n} {accounts} to {}", to.display());
+                let scope = if a.s3.is_some() { "records only. Back up the bucket separately" } else { "records and local files" };
+                eprintln!("carnet-server: backed up and verified {n} {accounts} in {} ({scope})", to.display());
                 ExitCode::SUCCESS
             }
             Err(e) => fail(e.to_string()),
@@ -369,7 +391,7 @@ fn main() -> ExitCode {
                 let owner = s.accounts() == 0;
                 server::new_invite(&mut s).map(|code| (code, owner))
             }
-            Ok(None) => Sharded::open(&a.data).and_then(|mut s| {
+            Ok(None) => Sharded::open_for(&a.data, Some(a.s3.is_some())).and_then(|mut s| {
                 let owner = s.accounts() == 0;
                 server::new_invite(&mut s).map(|code| (code, owner))
             }),
@@ -388,9 +410,9 @@ fn main() -> ExitCode {
             Err(e) => fail(e.to_string()),
         };
     }
-    let (store, blobs) = match (store(&a), blobs(&a)) {
-        (Ok(s), Ok(b)) => (s, b),
-        (Err(e), _) | (_, Err(e)) => return fail(e),
+    let (store, blobs) = match backends(&a) {
+        Ok(pair) => pair,
+        Err(e) => return fail(e),
     };
     let tls = match (&a.tls_cert, &a.tls_key) {
         (Some(cert), Some(key)) => match carnet_server::tls::Tls::load(cert, key, a.tls_client_ca.as_deref()) {

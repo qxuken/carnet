@@ -28,6 +28,14 @@ fn absent_constructs_do_not_parse_the_paragraph() {
 }
 
 #[test]
+fn only_the_breaks_allocate_when_typing_in_multiline_prose() {
+    let mut text = "A **short note** with [a link](https://example.org) and café.\n".repeat(2_000);
+    assert_eq!(requests(|| inline::breaks(black_box(&text))), 0);
+    text.push_str("Next  \nline");
+    assert_eq!(requests(|| inline::breaks(black_box(&text))), 1);
+}
+
+#[test]
 fn plain_text_only_allocates_the_requested_result() {
     let text = black_box("A table cell with plain words and Кириллица");
     assert_eq!(requests(|| inline::styles(text)), 1);

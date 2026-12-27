@@ -1,0 +1,28 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CheckBucketDefault",
+      "Effect": "Allow",
+      "Action": "s3:GetBucketObjectLockConfiguration",
+      "Resource": "arn:aws:s3:::example-carnet-archive"
+    },
+    {
+      "Sid": "AddAndCheckPinnedVersions",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObjectVersion", "s3:GetObjectRetention"],
+      "Resource": "arn:aws:s3:::example-carnet-archive/carnet/*"
+    },
+    {
+      "Sid": "NeverDeleteOrChangeRetention",
+      "Effect": "Deny",
+      "Action": [
+        "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:DeleteBucket",
+        "s3:PutObjectRetention", "s3:BypassGovernanceRetention",
+        "s3:PutBucketObjectLockConfiguration", "s3:PutLifecycleConfiguration",
+        "s3:PutBucketVersioning", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"
+      ],
+      "Resource": ["arn:aws:s3:::example-carnet-archive", "arn:aws:s3:::example-carnet-archive/*"]
+    }
+  ]
+}

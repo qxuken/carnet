@@ -789,7 +789,13 @@ impl<S: Storage> Hub<S> {
                 // The nonce is spent whatever comes of it; a pairing this
                 // device was joining is done.
                 let mut out = self.end_pairing_of(conn, "the new device is in");
-                let known = self.store.device(&account, &device);
+                // A temporary read failure is a lost connection. A
+                // Denied(AccountRemoved) would erase the device's pairing.
+                let Ok(known) = self.kept(self.store.checked_device(&account, &device)) else {
+                    self.remove_conn(conn);
+                    out.push(Out::Close(conn));
+                    return out;
+                };
                 let ok = known.as_ref().is_some_and(|d| {
                     !d.revoked && verify(&d.public, &login_message(&self.origin, &account, &device, &nonce), &signature)
                 });
@@ -813,8 +819,11 @@ impl<S: Storage> Hub<S> {
                     out.extend(self.deny_as(conn, reason, why));
                     return out;
                 }
-                let seq = self.store.seq(&account);
-                let changed = self.store.changed_since(&account, since);
+                let Ok(storage::LoginFeed { seq, changed, rekeys }) = self.kept(self.store.login_feed(&account, &device, since)) else {
+                    self.remove_conn(conn);
+                    out.push(Out::Close(conn));
+                    return out;
+                };
                 self.stats.logins += 1;
                 if let Some(c) = self.conns.get(&conn) {
                     let key = app_key(&self.stats.logins_by_app, &c.app);
@@ -822,7 +831,6 @@ impl<S: Storage> Hub<S> {
                 }
                 let seen = self.store.set_seen(&account, &device, self.now);
                 let _ = self.kept(seen);
-                let rekeys = self.store.rekeys(&account, &device);
                 if let Some(c) = self.conns.get_mut(&conn) {
                     c.state = State::Ready { account, device };
                 }

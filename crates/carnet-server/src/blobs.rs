@@ -94,6 +94,30 @@ impl Job {
 
 /// Where files are kept: by account and id, sealed.
 pub trait Blobs: Send {
+    /// A storage outage must not look like a missing file, an empty
+    /// account or a successful removal of a deletion marker. The worker
+    /// uses these checks before offering links or confirming any changes.
+    fn try_size(&mut self, account: &[u8], id: &[u8; 32]) -> Result<Option<u64>, String> {
+        Ok(self.size(account, id))
+    }
+    /// Before telling an uploader it can discard its staged copy.
+    fn verify_held(&self, _account: &[u8], _id: &[u8; 32]) -> Result<(), String> {
+        Ok(())
+    }
+    fn try_held(&mut self, account: &[u8]) -> Result<Vec<([u8; 32], u64)>, String> {
+        Ok(self.held(account))
+    }
+    fn try_owners(&mut self) -> Result<Vec<Vec<u8>>, String> {
+        Ok(self.owners())
+    }
+    fn try_unmark(&mut self, account: &[u8], id: &[u8; 32]) -> Result<(), String> {
+        self.unmark(account, id);
+        Ok(())
+    }
+    fn try_mark(&mut self, account: &[u8], id: &[u8; 32], now: u64) -> Result<(), String> {
+        self.mark(account, id, now);
+        Ok(())
+    }
     /// Its size, if kept.
     fn size(&mut self, account: &[u8], id: &[u8; 32]) -> Option<u64>;
     /// A link to `PUT` it, of exactly `put` bytes and no other number,
@@ -134,6 +158,24 @@ pub trait Blobs: Send {
 
 /// Boxed, still one: the server runs files or a bucket alike.
 impl<T: Blobs + ?Sized> Blobs for Box<T> {
+    fn verify_held(&self, account: &[u8], id: &[u8; 32]) -> Result<(), String> {
+        (**self).verify_held(account, id)
+    }
+    fn try_size(&mut self, account: &[u8], id: &[u8; 32]) -> Result<Option<u64>, String> {
+        (**self).try_size(account, id)
+    }
+    fn try_held(&mut self, account: &[u8]) -> Result<Vec<([u8; 32], u64)>, String> {
+        (**self).try_held(account)
+    }
+    fn try_owners(&mut self) -> Result<Vec<Vec<u8>>, String> {
+        (**self).try_owners()
+    }
+    fn try_unmark(&mut self, account: &[u8], id: &[u8; 32]) -> Result<(), String> {
+        (**self).try_unmark(account, id)
+    }
+    fn try_mark(&mut self, account: &[u8], id: &[u8; 32], now: u64) -> Result<(), String> {
+        (**self).try_mark(account, id, now)
+    }
     fn size(&mut self, account: &[u8], id: &[u8; 32]) -> Option<u64> {
         (**self).size(account, id)
     }
@@ -169,7 +211,7 @@ impl<T: Blobs + ?Sized> Blobs for Box<T> {
     }
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -179,6 +221,33 @@ fn hex(b: &[u8]) -> String {
 pub struct BlobFiles {
     pub root: PathBuf,
     pub spool: PathBuf,
+}
+
+/// A legacy file may predate upload checksums. Never invent a baseline
+/// from potentially damaged bytes. A surviving checksum without its file
+/// is evidence of a loss and must stop backup and migration.
+pub(crate) fn check_digest(path: &Path, actual: &str) -> io::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let is_id = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(id) = name.strip_suffix(".sha256").filter(|id| is_id(id)) {
+        let file = path.with_file_name(id);
+        if !fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+            return Err(io::Error::other(format!("missing attachment {}", file.display())));
+        }
+    } else if is_id(name) {
+        let check = path.with_extension("sha256");
+        if check.try_exists()? && (fs::metadata(&check)?.len() != 64 || fs::read(&check)? != actual.as_bytes()) {
+            return Err(io::Error::other(format!("attachment checksum mismatch for {}", path.display())));
+        }
+    }
+    Ok(())
+}
+
+fn verify_held(path: &Path) -> io::Result<()> {
+    if path.with_extension("sha256").try_exists()? {
+        check_digest(path, &crate::backup::stream(path, io::sink())?)?;
+    }
+    Ok(())
 }
 
 impl BlobFiles {
@@ -212,15 +281,23 @@ impl BlobFiles {
             crate::private::dir(&dir)?;
             sync_dir(&self.root)?;
         }
-        let mut file = crate::private::create().open(self.removal_path(account))?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.spool)?;
         io::Write::write_all(&mut file, now.to_string().as_bytes())?;
-        file.sync_all()?;
+        file.as_file().sync_all()?;
+        file.persist(self.removal_path(account))?;
         sync_dir(&dir)
     }
 
     /// Every account whose removal is recorded.
     pub fn removed(&self) -> HashSet<Vec<u8>> {
-        fs::read_dir(self.root.join("gone")).into_iter().flatten().flatten().filter_map(|e| unhex(&e.file_name().to_string_lossy()).filter(|a| !a.is_empty())).collect()
+        fs::read_dir(self.root.join("gone")).into_iter().flatten().flatten().filter_map(|e| {
+            let account = unhex(&e.file_name().to_string_lossy())?;
+            if account.is_empty() || e.path() != self.removal_path(&account) || !e.file_type().ok()?.is_file() || e.metadata().ok()?.len() > 20 {
+                return None;
+            }
+            drop_time(&fs::read(e.path()).ok()?)?;
+            Some(account)
+        }).collect()
     }
 
     /// Beside a file marked to go: when it was, in seconds since 1970.
@@ -231,15 +308,35 @@ impl BlobFiles {
     /// `id` marked to go, as of `now`: kept, and not marked already.
     pub fn mark(&self, account: &[u8], id: &[u8; 32], now: u64) -> io::Result<()> {
         let mark = self.mark_path(account, id);
-        if !self.path(account, id).exists() || mark.exists() {
+        if !self.path(account, id).try_exists()? || mark.try_exists()? {
             return Ok(());
         }
-        fs::write(mark, now.to_string())
+        // Publish only a complete timestamp. A truncated number can
+        // otherwise make a new deletion look decades old after a crash.
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.spool)?;
+        io::Write::write_all(&mut tmp, now.to_string().as_bytes())?;
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(&mark) {
+            Ok(_) => sync_dir(mark.parent().unwrap()),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e.error),
+        }
     }
 
     /// `id` wanted after all.
     pub fn unmark(&self, account: &[u8], id: &[u8; 32]) {
-        let _ = fs::remove_file(self.mark_path(account, id));
+        let _ = self.try_unmark(account, id);
+    }
+
+    /// Acknowledging a put or a renewed reference must leave no old
+    /// deletion marker behind, even after a power cut.
+    pub fn try_unmark(&self, account: &[u8], id: &[u8; 32]) -> io::Result<()> {
+        let path = self.mark_path(account, id);
+        match fs::remove_file(&path) {
+            Ok(()) => sync_dir(path.parent().unwrap()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Every file marked before `before`, gone: how many.
@@ -249,11 +346,16 @@ impl BlobFiles {
             for e in fs::read_dir(account.path()).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let Some(id) = name.strip_suffix(".drop") else { continue };
-                let at = fs::read_to_string(e.path()).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+                let Some(at) = fs::read(e.path()).ok().and_then(|b| drop_time(&b)) else { continue };
                 if at < before {
-                    let _ = fs::remove_file(account.path().join(id));
+                    match fs::remove_file(account.path().join(id)) {
+                        Ok(()) => gone += 1,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => continue, // keep the mark for a retry
+                    }
+                    let _ = fs::remove_file(account.path().join(format!("{id}.sha256")));
                     let _ = fs::remove_file(e.path());
-                    gone += 1;
                 }
             }
         }
@@ -268,38 +370,53 @@ impl BlobFiles {
         file.write_all(sealed)?;
         file.sync_all()?;
         drop(file);
-        self.publish(account, id, tmp)
+        self.publish(account, id, tmp, &crate::backup::digest(sealed))
     }
 
     /// The file at `tmp` (in the spool, written and synced) kept as `id`,
     /// and on the disk when this returns: a power cut after can't lose it.
     /// True if it wasn't kept already.
     pub fn keep_file(&self, account: &[u8], id: &[u8; 32], tmp: &Path) -> io::Result<bool> {
-        self.publish(account, id, tempfile::TempPath::try_from_path(tmp)?)
+        let sum = crate::backup::stream(tmp, io::sink())?;
+        self.publish(account, id, tempfile::TempPath::try_from_path(tmp)?, &sum)
     }
 
-    pub(crate) fn publish(&self, account: &[u8], id: &[u8; 32], tmp: tempfile::TempPath) -> io::Result<bool> {
+    pub(crate) fn publish(&self, account: &[u8], id: &[u8; 32], tmp: tempfile::TempPath, sum: &str) -> io::Result<bool> {
         let to = self.path(account, id);
         let dir = to.parent().expect("in a folder");
         if !dir.exists() {
             crate::private::dir(dir)?;
             sync_dir(&self.root)?;
         }
-        // Even concurrent commits must keep the first copy. Sync the
-        // directory before acknowledging either writer.
-        let new = match tmp.persist_noclobber(&to) {
-            Ok(()) => true,
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(e.error),
-        };
+        // Serialize the two publishes for the same id. A crash can
+        // leave a receipt waiting for a retry, never a new payload that
+        // would be mistaken for an unchecked legacy attachment.
+        static WRITERS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+        let _guard = WRITERS[id[0] as usize % WRITERS.len()].lock().unwrap_or_else(|e| e.into_inner());
+        if to.try_exists()? {
+            verify_held(&to)?;
+            sync_dir(dir)?;
+            return Ok(false);
+        }
+        let mut check = tempfile::NamedTempFile::new_in(&self.spool)?;
+        io::Write::write_all(&mut check, sum.as_bytes())?;
+        check.as_file().sync_all()?;
+        check.persist(to.with_extension("sha256"))?;
         sync_dir(dir)?;
-        Ok(new)
+        tmp.persist_noclobber(&to)?;
+        sync_dir(dir)?;
+        Ok(true)
     }
+}
+
+/// An absent or unreadable time is never evidence that retention expired.
+pub(crate) fn drop_time(bytes: &[u8]) -> Option<u64> {
+    std::str::from_utf8(bytes).ok()?.trim().parse().ok()
 }
 
 /// A folder's list of files on the disk: what makes a file moved into it
 /// stay there. (Windows has no such call; its renames are kept as made.)
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
@@ -321,8 +438,20 @@ impl FileBlobs {
 }
 
 impl Blobs for FileBlobs {
+    fn verify_held(&self, account: &[u8], id: &[u8; 32]) -> Result<(), String> {
+        verify_held(&self.files.path(account, id)).map_err(|e| e.to_string())
+    }
+    fn try_size(&mut self, account: &[u8], id: &[u8; 32]) -> Result<Option<u64>, String> {
+        match fs::metadata(self.files.path(account, id)) {
+            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(_) => Err("expected a file at the attachment path".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.files.root.is_dir() => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn size(&mut self, account: &[u8], id: &[u8; 32]) -> Option<u64> {
-        fs::metadata(self.files.path(account, id)).ok().map(|m| m.len())
+        self.try_size(account, id).ok().flatten()
     }
 
     fn link(&mut self, account: &[u8], id: &[u8; 32], put: Option<u64>, expires: u64) -> String {
@@ -347,6 +476,14 @@ impl Blobs for FileBlobs {
         let _ = self.files.mark(account, id, now);
     }
 
+    fn try_mark(&mut self, account: &[u8], id: &[u8; 32], now: u64) -> Result<(), String> {
+        self.files.mark(account, id, now).map_err(|e| e.to_string())
+    }
+
+    fn try_unmark(&mut self, account: &[u8], id: &[u8; 32]) -> Result<(), String> {
+        self.files.try_unmark(account, id).map_err(|e| e.to_string())
+    }
+
     fn unmark(&mut self, account: &[u8], id: &[u8; 32]) {
         self.files.unmark(account, id);
     }
@@ -356,25 +493,41 @@ impl Blobs for FileBlobs {
     }
 
     fn owners(&mut self) -> Vec<Vec<u8>> {
-        fs::read_dir(&self.files.root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| unhex(&e.file_name().to_string_lossy()).filter(|a| !a.is_empty()))
-            .collect()
+        self.try_owners().unwrap_or_default()
+    }
+
+    fn try_owners(&mut self) -> Result<Vec<Vec<u8>>, String> {
+        let mut owners = Vec::new();
+        for entry in fs::read_dir(&self.files.root).map_err(|e| e.to_string())? {
+            let e = entry.map_err(|e| e.to_string())?;
+            if e.file_type().map_err(|e| e.to_string())?.is_dir()
+                && let Some(account) = unhex(&e.file_name().to_string_lossy()).filter(|a| !a.is_empty())
+            {
+                owners.push(account);
+            }
+        }
+        Ok(owners)
     }
 
     fn held(&mut self, account: &[u8]) -> Vec<([u8; 32], u64)> {
-        fs::read_dir(self.files.root.join(hex(account)))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let id = <[u8; 32]>::try_from(unhex(&e.file_name().to_string_lossy())?).ok()?;
-                Some((id, e.metadata().ok()?.len()))
-            })
-            .collect()
+        self.try_held(account).unwrap_or_default()
+    }
+
+    fn try_held(&mut self, account: &[u8]) -> Result<Vec<([u8; 32], u64)>, String> {
+        let entries = match fs::read_dir(self.files.root.join(hex(account))) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.files.root.is_dir() => return Ok(Vec::new()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut held = Vec::new();
+        for entry in entries {
+            let e = entry.map_err(|e| e.to_string())?;
+            let Some(id) = unhex(&e.file_name().to_string_lossy()).and_then(|v| <[u8; 32]>::try_from(v).ok()) else { continue };
+            let m = e.metadata().map_err(|e| e.to_string())?;
+            if !m.is_file() { return Err("expected a file at the attachment path".into()); }
+            held.push((id, m.len()));
+        }
+        Ok(held)
     }
 }
 
@@ -498,13 +651,13 @@ pub struct Unowned {
 /// removal isn't recorded here: what a server refuses to start beside
 /// with no account of its own (`server::Start`), its records likely not
 /// put back. `has` is the store's word on each.
-pub fn strangers(blobs: &mut dyn Blobs, has: impl Fn(&[u8]) -> bool) -> Vec<Vec<u8>> {
-    let owners = blobs.owners();
+pub fn strangers(blobs: &mut dyn Blobs, has: impl Fn(&[u8]) -> bool) -> Result<Vec<Vec<u8>>, String> {
+    let owners = blobs.try_owners()?;
     if owners.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let removed = blobs.removed();
-    owners.into_iter().filter(|a| !removed.contains(a) && !has(a)).collect()
+    Ok(owners.into_iter().filter(|a| !removed.contains(a) && !has(a)).collect())
 }
 
 fn unix_now() -> u64 {
@@ -555,23 +708,37 @@ impl<B: Blobs> Worker<B> {
 
     /// Does `job` as of `now`, in seconds since 1970.
     pub fn run_at(&mut self, job: Job, now: u64, out: &mut dyn FnMut(Out)) {
+        let conn = job.request().map(|(conn, _)| conn);
+        if let Err(e) = self.try_run_at(job, now, out) {
+            eprintln!("carnet-server: files: {e}");
+            if let Some(conn) = conn {
+                out(send(conn, Carnet::Refused { reason: "The server couldn't check file storage. Please retry.".into() }));
+            }
+        }
+    }
+
+    fn try_run_at(&mut self, job: Job, now: u64, out: &mut dyn FnMut(Out)) -> Result<(), String> {
         let expires = now + LIFETIME;
         match job {
             Job::Offer { conn, account, ids, sizes, room, writable } => {
                 // With a limit, what's kept is listed once (it's counted
                 // anyway); without, each file is asked after.
-                let held: Option<HashMap<[u8; 32], u64>> = room.map(|_| self.blobs.held(&account).into_iter().collect());
+                let held: Option<HashMap<[u8; 32], u64>> = room.map(|_| self.blobs.try_held(&account)).transpose()?.map(|v| v.into_iter().collect());
                 let pending = self.pending.entry(account.clone()).or_default();
                 pending.retain(|id, (_, until)| *until > now && !held.as_ref().is_some_and(|h| h.contains_key(id)));
                 let mut used = held.as_ref().map_or(0, |h| h.values().sum::<u64>()) + pending.values().map(|(n, _)| n).sum::<u64>();
                 let mut told = HashSet::new();
                 for (i, id) in ids.into_iter().enumerate() {
                     let kept = match &held {
-                        Some(h) => h.contains_key(&id),
-                        None => self.blobs.size(&account, &id).is_some(),
+                        Some(h) => h.get(&id).copied(),
+                        None => self.blobs.try_size(&account, &id)?,
                     };
-                    if kept {
-                        self.blobs.unmark(&account, &id);
+                    if let Some(n) = kept {
+                        self.blobs.try_unmark(&account, &id)?;
+                        self.blobs.verify_held(&account, &id)?;
+                        if sizes.get(i).is_some_and(|size| *size != n) {
+                            return Err("stored file length differs from the offered file, keeping both copies".into());
+                        }
                         out(send(conn, Carnet::BlobStored { id }));
                         continue;
                     }
@@ -597,6 +764,9 @@ impl<B: Blobs> Worker<B> {
                         continue;
                     }
                     let size = size.expect("sized");
+                    // An interrupted sweep may have deleted the object
+                    // but left its old marker. A fresh put must survive.
+                    self.blobs.try_unmark(&account, &id)?;
                     if room.is_some() {
                         // As many as that out already: no answer now, and
                         // the device offers it again later.
@@ -616,26 +786,34 @@ impl<B: Blobs> Worker<B> {
                 }
             }
             Job::Fetch { conn, account, ids } => {
+                let mut failed = None;
                 for id in ids {
-                    if self.blobs.size(&account, &id).is_some() {
-                        self.blobs.unmark(&account, &id);
+                    let found = self.blobs.try_size(&account, &id).and_then(|size| {
+                        if size.is_some() { self.blobs.try_unmark(&account, &id)?; }
+                        Ok(size)
+                    });
+                    if matches!(found, Ok(Some(_))) {
                         let url = self.blobs.link(&account, &id, None, expires);
                         self.counts.links.fetch_add(1, Ordering::Relaxed);
                         out(send(conn, Carnet::BlobLink { id, put: false, url, expires }));
                     } else {
+                        // BlobNone completes the client's pending fetch,
+                        // allowing another attempt without a reconnect.
+                        if let Err(e) = found { failed = Some(e); }
                         out(send(conn, Carnet::BlobNone { id }));
                     }
                 }
+                if let Some(e) = failed { return Err(e); }
             }
             Job::Drop { conn, account, ids } => {
                 for id in &ids {
-                    self.blobs.mark(&account, id, now);
+                    self.blobs.try_mark(&account, id, now)?;
                 }
                 self.counts.dropped.fetch_add(ids.len() as u64, Ordering::Relaxed);
                 out(send(conn, Carnet::BlobDropped { ids }));
             }
             Job::Usage { conn, account, notes, limit } => {
-                let files = self.blobs.usage(&account);
+                let files = self.blobs.try_held(&account)?.iter().map(|(_, n)| n).sum();
                 out(send(conn, Carnet::UsageIs {
                     notes,
                     files,
@@ -650,6 +828,7 @@ impl<B: Blobs> Worker<B> {
                 self.blobs.forget(&account);
             }
         }
+        Ok(())
     }
 
     /// Files marked to go more than [`KEEP`] before `now`, gone; links
@@ -719,7 +898,7 @@ fn send(conn: ConnId, c: Carnet) -> Out {
 mod tests {
     use super::*;
 
-    fn said(w: &mut Worker<MemoryBlobs>, job: Job) -> Vec<Carnet> {
+    fn said(w: &mut Worker<impl Blobs>, job: Job) -> Vec<Carnet> {
         let mut outs = Vec::new();
         w.run(job, &mut |o| outs.push(o));
         outs.iter()
@@ -882,6 +1061,58 @@ mod tests {
 
     /// Files: kept once, moved in whole; links signed for this server.
     #[test]
+    fn a_damaged_drop_marker_never_authorizes_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = BlobFiles::open(dir.path()).unwrap();
+        files.keep(b"acct", &[7; 32], b"irreplaceable").unwrap();
+        for damaged in ["", "oops", "18446744073709551616"] {
+            fs::write(files.mark_path(b"acct", &[7; 32]), damaged).unwrap();
+            assert_eq!(files.sweep(12345), 0);
+            assert_eq!(fs::read(files.path(b"acct", &[7; 32])).unwrap(), b"irreplaceable");
+        }
+    }
+
+    #[test]
+    fn never_confirm_a_same_size_damaged_file_or_sweep_a_new_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = BlobFiles::open(dir.path()).unwrap();
+        let disk = FileBlobs::new(files.clone(), "https://n.example", Arc::new(Signer::new([0; 32])));
+        let mut w = Worker::new(Box::new(disk) as Box<dyn Blobs>);
+        let id = [7; 32];
+        let path = files.path(b"a", &id);
+        let offer = |room| Job::Offer { conn: 1, account: b"a".to_vec(), ids: vec![id], sizes: vec![40], room, writable: true };
+        files.keep(b"a", &id, &[2; 40]).unwrap();
+        assert_eq!(said(&mut w, offer(None)), [Carnet::BlobStored { id }]);
+        files.mark(b"a", &id, 1234).unwrap();
+        fs::write(&path, [1; 40]).unwrap();
+        for room in [None, Some(100)] {
+            assert!(matches!(&said(&mut w, offer(room))[..], [Carnet::Refused { .. }]));
+        }
+        assert_eq!(files.sweep(5000), 0);
+        assert!(path.exists());
+        fs::write(&path, [2; 40]).unwrap();
+        files.mark(b"a", &id, 1234).unwrap();
+        assert_eq!(files.sweep(5000), 1);
+        assert!(!path.with_extension("sha256").exists());
+    }
+
+    #[test]
+    fn a_restored_disk_needs_readable_files_and_valid_removal_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = BlobFiles::open(dir.path()).unwrap();
+        files.keep(b"acct", &[7; 32], b"irreplaceable").unwrap();
+        files.record_removal(b"acct", 1234).unwrap();
+        fs::write(files.removal_path(b"acct"), b"").unwrap();
+        let mut w = Worker::new(FileBlobs::new(files.clone(), "https://n.example", Arc::new(Signer::new([0; 32]))));
+        assert_eq!(w.sweep_unowned(|owners| owners).gone, 0);
+        assert_eq!(fs::read(files.path(b"acct", &[7; 32])).unwrap(), b"irreplaceable");
+        fs::create_dir(files.mark_path(b"acct", &[7; 32])).unwrap();
+        assert!(w.blobs.try_unmark(b"acct", &[7; 32]).is_err());
+        fs::rename(&files.root, dir.path().join("offline")).unwrap();
+        assert!(strangers(&mut w.blobs, |_| false).is_err());
+    }
+
+    #[test]
     fn files_are_kept_whole_and_linked_by_signature() {
         let data = std::env::temp_dir().join(format!("carnet-blobfiles-{}", std::process::id()));
         let _ = fs::remove_dir_all(&data);
@@ -935,7 +1166,7 @@ mod tests {
         // A put by a link given before, after.
         w.blobs.put(b"removed", &[2; 32], b"late");
         let store = |a: &[u8]| a == b"here";
-        assert_eq!(strangers(&mut w.blobs, store), [b"stranger".to_vec()]);
+        assert_eq!(strangers(&mut w.blobs, store).unwrap(), [b"stranger".to_vec()]);
         let swept = w.sweep_unowned(|owners| owners.into_iter().filter(|a| !store(a)).collect());
         assert_eq!(swept, Unowned { gone: 1, kept: 1 });
         assert_eq!(w.blobs.get(b"removed", &[2; 32]), None);

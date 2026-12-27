@@ -34,10 +34,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  NU_VERSION: "0.116.0"
 
 jobs:
   check:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     if: ${{ !inputs.mac_only }}
     # rust-cache hashes CARGO_* when it runs. Match ci.yml's test job.
     env:
@@ -45,12 +46,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: The tag names Cargo.toml's version
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+      - name: Read the release version and check the tag
+        id: version
         run: |
           set -eu
           v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "$GITHUB_REF_NAME" != "v$v" ]; then
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
             echo "the tag is $GITHUB_REF_NAME but Cargo.toml's version is $v"
             exit 1
           fi
@@ -60,7 +63,9 @@ jobs:
           shared-key: test
           save-if: 'false'
       - name: Tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked --manifest-path xtask/Cargo.toml
+          cargo test --locked
 
   packages:
     if: github.event_name == 'push' || inputs.all_platforms
@@ -71,19 +76,18 @@ jobs:
     needs: check
     runs-on: ubuntu-24.04
     container:
-      image: node:24-bookworm
+      image: rust:1.100.1-bookworm
     env:
       CARGO_HOME: /usr/local/cargo
       RUSTUP_HOME: /usr/local/rustup
-      # scripts/package.nu builds Linux and runs NSIS here rather than in
-      # Docker.
+      # Use the image's minimal toolchain without fetching lint components.
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      # Run the same Debian toolchain setup as packaging/Dockerfile.
       CARNET_BUILD_ENV: "1"
     steps:
       - uses: actions/checkout@v7
       - name: Build environment
-        run: |
-          sh packaging/build-env.sh
-          echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
+        run: cargo xtask package setup
       # cargo-xwin's copy of Microsoft's CRT and SDK: minutes to fetch.
       - uses: actions/cache/restore@v6
         if: matrix.platform == 'windows'
@@ -91,7 +95,7 @@ jobs:
           path: /github/home/.cache/cargo-xwin
           key: cargo-xwin-0.23.1
       - name: Build installers
-        run: nu scripts/package.nu ${{ matrix.platform }}
+        run: cargo xtask package ${{ matrix.platform }}
       - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.platform }}
@@ -118,25 +122,19 @@ jobs:
         name: Start the signed Mac build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release-mac.sh start
+        run: cargo xtask ci release-mac start
       - name: Check the Mac rehearsal and retry unassigned jobs
         if: github.event_name == 'workflow_dispatch' && !inputs.all_platforms
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.build.outputs.run_id }}
-        run: bash scripts/release-mac.sh join "$RUN_ID"
+        run: cargo xtask ci release-mac join "$RUN_ID"
 
   macos:
     if: inputs.mac_only
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
-      - name: Nushell
-        run: |
-          set -eu
-          d="nu-${NU_VERSION}-aarch64-apple-darwin"
-          curl -fL --retry 3 "https://github.com/nushell/nushell/releases/download/${NU_VERSION}/${d}.tar.gz" | tar -xz -C /tmp
-          echo "/tmp/${d}" >> "$GITHUB_PATH"
       - run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
@@ -177,7 +175,7 @@ jobs:
               --password "$APPLE_APP_PASSWORD" --keychain "$kc"
           echo "CARNET_NOTARY_PROFILE=carnet" >> "$GITHUB_ENV"
       - name: The .dmg
-        run: nu scripts/package.nu mac
+        run: cargo xtask package mac
       - name: Remove signing credentials
         if: ${{ always() }}
         run: |
@@ -195,7 +193,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' || inputs.all_platforms
-    needs: [packages, mac-build]
+    needs: [check, packages, mac-build]
     runs-on: ubuntu-24.04
     # Allow six 15-minute queues plus the signed build and assembly.
     timeout-minutes: 150
@@ -207,14 +205,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: scripts/release-mac.sh
+          sparse-checkout: |
+            /.cargo/config.toml
+            /rust-toolchain.toml
+            /xtask/
           sparse-checkout-cone-mode: false
       - id: signed
         name: Check the Mac build and retry unassigned jobs
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ needs.mac-build.outputs.run_id }}
-        run: bash scripts/release-mac.sh join "$RUN_ID"
+        run: cargo xtask ci release-mac join "$RUN_ID"
       - uses: actions/download-artifact@v8
         with:
           pattern: packages-*
@@ -227,13 +228,11 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ steps.signed.outputs.run_id }}
       - name: Verify the five packages
-        working-directory: dist
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
-          set -eu
-          dmg=(Carnet-*-macos.dmg)
-          base=${dmg[0]%-macos.dmg}
-          test "$(find . -type f | wc -l)" -eq 5
-          sha256sum "$base"-{macos.dmg,linux-{arm64,x64}.tar.gz,windows-x64-setup.exe,windows-x64.zip} > SHA256SUMS
+          cargo xtask package verify --version "$VERSION"
+          cd dist
           sha256sum -c SHA256SUMS
       - name: A draft release, with every file
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')

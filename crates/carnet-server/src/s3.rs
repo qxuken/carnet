@@ -9,7 +9,7 @@
 //! <prefix><account>/<id>        a file, sealed (account and id in hex)
 //! <prefix>drop/<account>/<id>   a file no note shows: when it was said, in seconds
 //! <prefix>gone/<account>        an account removed: when, in seconds (put before its files go)
-//! <prefix>served                a server has run on this bucket (`migrate` won't copy over it)
+//! <prefix>served                server start time, or "migrating" until the copy is verified
 //! ```
 //!
 //! **A put's size.** A pre-signed `PUT` can't say "at most so many bytes",
@@ -52,7 +52,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use md5::{Digest, Md5};
-use rusty_s3::actions::{ListObjectsV2, ObjectIdentifier};
+use rusty_s3::actions::{DeleteObjectsResponse, ListObjectsV2, ObjectIdentifier};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
 use crate::blobs::{Blobs, MAX};
@@ -60,6 +60,10 @@ use crate::blobs::{Blobs, MAX};
 /// How long a call the server makes itself is good for: signed, then
 /// sent at once.
 const CALL: Duration = Duration::from_secs(60);
+const MIGRATING: &[u8] = b"migrating";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status { Unclaimed, Migrating, Served }
 
 /// The one type a device's put may say, signed into its link: sealed
 /// bytes, never a page.
@@ -224,7 +228,7 @@ impl S3Blobs {
             404 => Ok(None),
             s if (200..300).contains(&s) => {
                 let header = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
-                let size = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let size = header("content-length").and_then(|v| v.parse().ok()).ok_or_else(|| format!("{key}: missing object length"))?;
                 Ok(Some(Object { key: key.to_string(), size, etag: header("etag").unwrap_or_default().trim_matches('"').to_string() }))
             }
             s => Err(format!("{key}: {s}")),
@@ -324,29 +328,87 @@ impl S3Blobs {
             action.set_quiet(true);
             let url = action.sign(CALL);
             let (body, md5) = action.body_with_md5();
-            let r = self.agent.post(url.as_str()).header("Content-MD5", &md5).send(body.as_bytes()).map_err(|e| format!("deleting: {e}"))?;
+            let mut r = self.agent.post(url.as_str()).header("Content-MD5", &md5).send(body.as_bytes()).map_err(|e| format!("deleting: {e}"))?;
             if !r.status().is_success() {
                 return Err(format!("deleting: {}", r.status()));
+            }
+            // S3 reports per-key failures inside a successful HTTP response,
+            // including in quiet mode. A migration must retry them.
+            let body = r.body_mut().with_config().limit(16 << 20).read_to_string().map_err(|e| format!("deleting: {e}"))?;
+            let result = DeleteObjectsResponse::parse(&body).map_err(|e| format!("deleting: {e}"))?;
+            if let Some(e) = result.errors.first() {
+                return Err(format!("deleting {}: {}", e.key, e.code));
             }
         }
         Ok(())
     }
 
-    /// Said once a server runs on it: from then on it holds what no copy
-    /// has.
+    fn status(&self) -> Result<Status, String> {
+        match self.get(&format!("{}served", self.prefix))?.as_deref() {
+            None => Ok(Status::Unclaimed),
+            Some(MIGRATING) => Ok(Status::Migrating),
+            Some(bytes) if crate::blobs::drop_time(bytes).is_some() => Ok(Status::Served),
+            Some(_) => Err("damaged bucket status. Restore a complete copy before starting".into()),
+        }
+    }
+
+    /// Both first starts and migrations claim the same key conditionally.
+    /// A crash leaves the claim in the bucket, so only a migration can
+    /// resume a half-finished copy. Existing server timestamps still work.
+    fn claim(&self, migrating: bool) -> Result<(), String> {
+        let key = format!("{}served", self.prefix);
+        match (migrating, self.status()?) {
+            (_, Status::Unclaimed) => {}
+            (false, Status::Migrating) => return Err("incomplete bucket migration. Finish the stopped migration before serving".into()),
+            (true, Status::Served) => return Err("a server has run on this bucket. Choose another bucket or prefix".into()),
+            _ => return Ok(()),
+        }
+        let timestamp = now().to_string();
+        let bytes = if migrating { MIGRATING } else { timestamp.as_bytes() };
+        let mut put = self.bucket.put_object(Some(&self.creds), &key);
+        put.headers_mut().insert("if-none-match", "*");
+        let url = put.sign(CALL);
+        let r = self.agent.put(url.as_str()).header("If-None-Match", "*")
+            .header("Content-MD5", base64(&Md5::digest(bytes))).send(bytes).map_err(|e| format!("{key}: {e}"))?;
+        if r.status().is_success() { Ok(()) } else { Err(format!("claiming {key}: {}", r.status())) }
+    }
+
+    pub fn check_complete(&self) -> Result<(), String> {
+        if self.status()? == Status::Migrating {
+            return Err("incomplete bucket migration. Finish the stopped migration before serving".into());
+        }
+        Ok(())
+    }
+
+    pub fn begin_migration(&self) -> Result<(), String> {
+        self.claim(true)
+    }
+
+    pub fn finish_migration(&self) -> Result<(), String> {
+        let key = format!("{}served", self.prefix);
+        match self.status()? {
+            Status::Unclaimed => Ok(()),
+            Status::Migrating => self.delete(&key),
+            Status::Served => Err("a server has run on this bucket. Its marker must be kept".into()),
+        }
+    }
+
     pub fn serving(&self) -> Result<(), String> {
-        self.put(&format!("{}served", self.prefix), now().to_string().as_bytes())
+        self.claim(false)
     }
 
     /// Whether a server has run on it.
     pub fn served(&self) -> Result<bool, String> {
-        Ok(self.head(&format!("{}served", self.prefix))?.is_some())
+        Ok(self.status()? == Status::Served)
     }
 
     /// The account's files: each id, its size and ETag.
     pub fn files(&self, account: &[u8]) -> Result<Vec<([u8; 32], Object)>, String> {
         let prefix = format!("{}{}/", self.prefix, hex(account));
-        Ok(self.list(&prefix)?.into_iter().filter_map(|o| Some((<[u8; 32]>::try_from(unhex(o.key.strip_prefix(&prefix)?)?).ok()?, o))).collect())
+        Ok(self.list(&prefix)?.into_iter().filter_map(|o| {
+            let id = <[u8; 32]>::try_from(unhex(o.key.strip_prefix(&prefix)?)?).ok()?;
+            (o.key == self.key(account, &id)).then_some((id, o))
+        }).collect())
     }
 
     /// Every file in the bucket (its folder): account, id, and what
@@ -358,7 +420,7 @@ impl S3Blobs {
             .filter_map(|o| {
                 let (account, id) = o.key.strip_prefix(&self.prefix)?.split_once('/')?;
                 let (account, id) = (unhex(account)?, <[u8; 32]>::try_from(unhex(id)?).ok()?);
-                Some(((account, id), o))
+                (!account.is_empty() && o.key == self.key(&account, &id)).then_some(((account, id), o))
             })
             .collect())
     }
@@ -370,7 +432,10 @@ impl S3Blobs {
         for o in self.list(&prefix)? {
             let Some((account, id)) = o.key.strip_prefix(&prefix).and_then(|rest| rest.split_once('/')) else { continue };
             let (Some(account), Some(id)) = (unhex(account), unhex(id).and_then(|i| <[u8; 32]>::try_from(i).ok())) else { continue };
-            let at = self.get(&o.key)?.and_then(|b| String::from_utf8(b).ok()?.trim().parse().ok()).unwrap_or(0);
+            // S3 keys are case-sensitive. A malformed or renamed marker
+            // must never be normalized into a delete of another key.
+            if account.is_empty() || o.key != self.mark_key(&account, &id) || !(1..=20).contains(&o.size) { continue; }
+            let Some(at) = self.get(&o.key)?.and_then(|b| crate::blobs::drop_time(&b)) else { continue };
             out.push(((account, id), at));
         }
         Ok(out)
@@ -388,7 +453,9 @@ impl S3Blobs {
 
     /// When `id` was marked to go, if it is.
     pub fn marked(&self, account: &[u8], id: &[u8; 32]) -> Result<Option<u64>, String> {
-        Ok(self.get(&self.mark_key(account, id))?.map(|b| String::from_utf8_lossy(&b).trim().parse().unwrap_or(0)))
+        self.get(&self.mark_key(account, id))?.map(|b| {
+            crate::blobs::drop_time(&b).ok_or_else(|| "unreadable file deletion time".to_string())
+        }).transpose()
     }
 
     /// A device's put of `size` bytes at `key`, to be signed: with its
@@ -411,14 +478,18 @@ impl Blobs for S3Blobs {
     }
 
     fn size(&mut self, account: &[u8], id: &[u8; 32]) -> Option<u64> {
+        Self::said(self.try_size(account, id)).flatten()
+    }
+
+    fn try_size(&mut self, account: &[u8], id: &[u8; 32]) -> Result<Option<u64>, String> {
         let key = self.key(account, id);
-        let o = Self::said(self.head(&key))??;
+        let Some(o) = self.head(&key)? else { return Ok(None) };
         if o.size > MAX {
             // Put past what a file may be: not one.
-            let _ = Self::said(self.delete(&key));
-            return None;
+            self.delete(&key)?;
+            return Ok(None);
         }
-        Some(o.size)
+        Ok(Some(o.size))
     }
 
     fn link(&mut self, account: &[u8], id: &[u8; 32], put: Option<u64>, expires: u64) -> String {
@@ -451,10 +522,18 @@ impl Blobs for S3Blobs {
     }
 
     fn mark(&mut self, account: &[u8], id: &[u8; 32], now: u64) {
-        let kept = Self::said(self.head(&self.key(account, id))).flatten().is_some();
-        if kept && Self::said(self.head(&self.mark_key(account, id))).is_some_and(|m| m.is_none()) {
-            let _ = Self::said(self.put_mark(account, id, now));
+        let _ = Self::said(self.try_mark(account, id, now));
+    }
+
+    fn try_mark(&mut self, account: &[u8], id: &[u8; 32], now: u64) -> Result<(), String> {
+        if self.head(&self.key(account, id))?.is_some() && self.marked(account, id)?.is_none() {
+            self.put_mark(account, id, now)?;
         }
+        Ok(())
+    }
+
+    fn try_unmark(&mut self, account: &[u8], id: &[u8; 32]) -> Result<(), String> {
+        self.delete_mark(account, id)
     }
 
     fn unmark(&mut self, account: &[u8], id: &[u8; 32]) {
@@ -475,22 +554,37 @@ impl Blobs for S3Blobs {
 
     fn removed(&mut self) -> std::collections::HashSet<Vec<u8>> {
         let prefix = format!("{}gone/", self.prefix);
-        Self::said(self.list(&prefix)).unwrap_or_default().iter().filter_map(|o| unhex(o.key.strip_prefix(&prefix)?)).filter(|a| !a.is_empty()).collect()
+        // An empty or damaged marker restored from backup cannot authorize
+        // deleting every file of an account missing from the database.
+        Self::said(self.list(&prefix)).unwrap_or_default().iter().filter_map(|o| {
+            let account = unhex(o.key.strip_prefix(&prefix)?)?;
+            if account.is_empty() || o.key != self.removal_key(&account) || !(1..=20).contains(&o.size) { return None; }
+            crate::blobs::drop_time(&Self::said(self.get(&o.key))??)?;
+            Some(account)
+        }).collect()
     }
 
     /// Each account's folder (`drop/`, `gone/` aren't: not hex).
     fn owners(&mut self) -> Vec<Vec<u8>> {
-        Self::said(self.folders(&self.prefix)).unwrap_or_default().iter().filter_map(|f| unhex(f)).filter(|a| !a.is_empty()).collect()
+        Self::said(self.try_owners()).unwrap_or_default()
+    }
+
+    fn try_owners(&mut self) -> Result<Vec<Vec<u8>>, String> {
+        Ok(self.folders(&self.prefix)?.iter().filter_map(|f| unhex(f)).filter(|a| !a.is_empty()).collect())
     }
 
     fn held(&mut self, account: &[u8]) -> Vec<([u8; 32], u64)> {
-        let all = Self::said(self.files(account)).unwrap_or_default();
+        Self::said(self.try_held(account)).unwrap_or_default()
+    }
+
+    fn try_held(&mut self, account: &[u8]) -> Result<Vec<([u8; 32], u64)>, String> {
+        let all = self.files(account)?;
         let (fit, over): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, o)| o.size <= MAX);
         // Put past what a file may be: not one.
         if !over.is_empty() {
-            let _ = Self::said(self.delete_all(&over.into_iter().map(|(_, o)| o.key).collect::<Vec<_>>()));
+            self.delete_all(&over.into_iter().map(|(_, o)| o.key).collect::<Vec<_>>())?;
         }
-        fit.into_iter().map(|(id, o)| (id, o.size)).collect()
+        Ok(fit.into_iter().map(|(id, o)| (id, o.size)).collect())
     }
 }
 

@@ -91,20 +91,22 @@ pub fn moves(before: &Paths, after: &Paths) -> HashMap<String, String> {
     before.iter().filter_map(|(id, old)| after.get(id).filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect()
 }
 
-/// Changes URL bytes alone, preserving labels, titles, fragments, line
-/// endings and examples in code. The paths are from the notes root.
-pub fn rewrite(md: &str, source_before: &str, source_after: &str, moved: &HashMap<String, String>) -> Option<String> {
-    let mut edits = Vec::new();
-    let mut offset = 0;
+/// Lines that can contain links, with their original byte offsets. Both
+/// note moves and attachment imports leave front matter and fences alone.
+fn prose_lines(md: &str) -> impl Iterator<Item = (usize, &str)> {
+    let body = md.strip_prefix('\u{feff}').unwrap_or(md);
+    let mut offset = md.len() - body.len();
     let mut fence: Option<(u8, usize)> = None;
     let mut front = false;
-    let has_front = md.lines().next().is_some_and(|l| l.trim() == "---") && md.lines().skip(1).any(|l| matches!(l.trim(), "---" | "..."));
-    for (line_no, line) in md.split_inclusive('\n').enumerate() {
+    let has_front = body.lines().next().is_some_and(|l| l.trim() == "---") && body.lines().skip(1).any(|l| matches!(l.trim(), "---" | "..."));
+    body.split_inclusive('\n').enumerate().filter_map(move |(line_no, line)| {
+        let at = offset;
+        offset += line.len();
         let trimmed = line.trim();
-        if line_no == 0 && has_front { front = true; offset += line.len(); continue; }
+        if line_no == 0 && has_front { front = true; return None; }
         if front {
             if matches!(trimmed, "---" | "...") { front = false; }
-            offset += line.len(); continue;
+            return None;
         }
         let bytes = trimmed.as_bytes();
         let run = bytes.first().filter(|c| matches!(c, b'`' | b'~')).map(|ch| (*ch, bytes.iter().take_while(|b| *b == ch).count()));
@@ -114,30 +116,62 @@ pub fn rewrite(md: &str, source_before: &str, source_after: &str, moved: &HashMa
                 Some((open, len)) if ch == open && n >= len && bytes[n..].iter().all(u8::is_ascii_whitespace) => fence = None,
                 _ => {}
             }
-            offset += line.len(); continue;
+            return None;
         }
-        if fence.is_none() {
-            for p in inline::pairs(line).into_iter().filter(|p| p.kind == inline::Kind::Link && line.get(p.close.0..p.close.0 + 2) == Some("](")) {
-                let start = p.close.0 + 2;
-                let inner = &line[start..p.close.1 - 1];
-                let (from, to) = if let Some(rest) = inner.strip_prefix('<') {
-                    let Some(end) = rest.find('>') else { continue };
-                    (start + 1, start + 1 + end)
-                } else {
-                    (start, start + inner.find(char::is_whitespace).unwrap_or(inner.len()))
-                };
-                let url = &line[from..to];
-                let Some((target, fragment)) = doc::note_link(folder(source_before), url) else { continue };
-                let target = moved.get(&target).unwrap_or(&target);
-                let new = href(source_after, target, fragment.as_deref());
-                // Preserve the original spelling if the relative destination
-                // did not change, including ./ and existing URL escapes.
-                if doc::note_link(folder(source_after), url).as_ref().map(|(p, _)| p) != Some(target) {
-                    edits.push((offset + from..offset + to, new));
-                }
+        fence.is_none().then_some((at, line))
+    })
+}
+
+/// Visit the parts of the note outside code and front matter, with
+/// their byte offsets, so file links in examples stay as written.
+pub fn visit_link_text(md: &str, mut visit: impl FnMut(usize, &str)) {
+    // A code span may cross a line break. Blank lines and fences leave
+    // gaps in the offsets, so backticks on either side can't pair up.
+    let mut lines = prose_lines(md).filter(|(_, line)| !line.trim().is_empty()).peekable();
+    while let Some((offset, first)) = lines.next() {
+        let mut end = offset + first.len();
+        while let Some((_, next)) = lines.next_if(|(at, _)| *at == end) {
+            end += next.len();
+        }
+        let block = &md[offset..end];
+        let mut start = 0;
+        if block.contains('`') {
+            let mut code = inline::pairs(block);
+            code.retain(|p| p.kind == inline::Kind::Code);
+            code.sort_unstable_by_key(|p| p.open.0);
+            for p in code {
+                visit(offset + start, &block[start..p.open.0]);
+                start = p.close.1;
             }
         }
-        offset += line.len();
+        visit(offset + start, &block[start..]);
+    }
+}
+
+/// Changes URL bytes alone, preserving labels, titles, fragments, line
+/// endings and examples in code. The paths are from the notes root.
+pub fn rewrite(md: &str, source_before: &str, source_after: &str, moved: &HashMap<String, String>) -> Option<String> {
+    let mut edits = Vec::new();
+    for (offset, line) in prose_lines(md) {
+        for p in inline::pairs(line).into_iter().filter(|p| p.kind == inline::Kind::Link && line.get(p.close.0..p.close.0 + 2) == Some("](")) {
+            let start = p.close.0 + 2;
+            let inner = &line[start..p.close.1 - 1];
+            let (from, to) = if let Some(rest) = inner.strip_prefix('<') {
+                let Some(end) = rest.find('>') else { continue };
+                (start + 1, start + 1 + end)
+            } else {
+                (start, start + inner.find(char::is_whitespace).unwrap_or(inner.len()))
+            };
+            let url = &line[from..to];
+            let Some((target, fragment)) = doc::note_link(folder(source_before), url) else { continue };
+            let target = moved.get(&target).unwrap_or(&target);
+            let new = href(source_after, target, fragment.as_deref());
+            // Preserve the original spelling if the relative destination
+            // did not change, including ./ and existing URL escapes.
+            if doc::note_link(folder(source_after), url).as_ref().map(|(p, _)| p) != Some(target) {
+                edits.push((offset + from..offset + to, new));
+            }
+        }
     }
     if edits.is_empty() { return None; }
     let mut out = md.to_string();
@@ -165,6 +199,32 @@ pub fn rewrite_doc(doc: &mut Doc, before: &str, after: &str, moved: &HashMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bom_does_not_hide_a_fence_or_shift_links_after_it() {
+        for raw in ["---\nexample: '[x](A.md)'\n...", "```md\n[x](A.md)\n```"] {
+            let md = format!("\u{feff}{raw}\n[open](A.md)");
+            let mut parts = Vec::new();
+            visit_link_text(&md, |at, part| parts.push(&md[at..at + part.len()]));
+            assert_eq!(parts, ["[open](A.md)"]);
+            let moved = HashMap::from([("A.md".into(), "B.md".into())]);
+            assert_eq!(rewrite(&md, "Index.md", "Index.md", &moved), Some(format!("\u{feff}{raw}\n[open](B.md)")));
+        }
+    }
+
+    #[test]
+    fn attachment_examples_can_span_lines_but_not_paragraphs_or_fences() {
+        for break_between in ["\r\n \r\n", "\r\n~~~\r\nexample\r\n~~~\r\n"] {
+            let md = format!("Try `abc\r\n![x](sample.pdf)\r\nxyz` then `{break_between}[open](real.pdf) `");
+            let mut parts = String::new();
+            visit_link_text(&md, |at, part| {
+                assert_eq!(part, &md[at..at + part.len()]);
+                parts.push_str(part);
+            });
+            assert!(!parts.contains("sample.pdf"), "{parts}");
+            assert!(parts.contains("[open](real.pdf)"), "{parts}");
+        }
+    }
 
     #[test]
     fn links_follow_both_ends_without_rewriting_examples_or_labels() {

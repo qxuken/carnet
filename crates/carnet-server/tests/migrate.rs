@@ -149,7 +149,6 @@ fn migrate_copies_a_folder_whole_and_a_rerun_finds_nothing() {
     let Some((url, _schema)) = database("whole") else { return };
     let data = temp("whole");
     fill(&data);
-    let before = snapshot(&data);
     #[allow(unused_mut)]
     let mut plan = plan(&data, &url);
     #[cfg(feature = "s3")]
@@ -158,6 +157,13 @@ fn migrate_copies_a_folder_whole_and_a_rerun_finds_nothing() {
     {
         plan.s3 = bucket.as_ref().map(|(_, c)| c.clone());
     }
+    #[cfg(feature = "s3")]
+    if plan.s3.is_none() {
+        stage_legacy(&data);
+    }
+    #[cfg(not(feature = "s3"))]
+    stage_legacy(&data);
+    let before = snapshot(&data);
     let mut said = Vec::new();
     let done = migrate::run(&plan, &mut |l| said.push(l.to_string())).unwrap_or_else(|e| panic!("{e}: {said:#?}"));
     assert_eq!(snapshot(&data), before, "the folder as it was, byte for byte");
@@ -641,6 +647,8 @@ async fn migrate_files_first_while_the_server_runs() {
     assert!(e.unwrap_err().0.contains("give a bucket"));
     let (e, _) = migrated(&Plan { verify_only: true, ..first.clone() }).await;
     assert!(e.is_err());
+    assert!(s3.serving().is_err(), "files first still needs a stopped migration");
+    migrated(&plan).await.0.unwrap();
     s3.serving().unwrap();
     let (e, _) = migrated(&Plan { postgres: None, ..first.clone() }).await;
     assert!(e.unwrap_err().0.contains("a server has run"));
@@ -793,6 +801,7 @@ fn migrate_import_never_takes_a_key_from_another_account() {
     let Some((url, _schema)) = database("conflict") else { return };
     let data = temp("conflict");
     fill(&data);
+    stage_legacy(&data);
     migrate::run(&plan(&data, &url), &mut |_| {}).unwrap();
     let pg = Postgres::target(&url).unwrap();
     let alice = pg.rows(b"alice").unwrap().unwrap();
@@ -811,4 +820,188 @@ fn migrate_import_never_takes_a_key_from_another_account() {
     assert_eq!(pg.passkeys(b"alice").len(), 2, "alice's still");
     assert_eq!(pg.rows(b"bob").unwrap().unwrap(), before);
     let _ = std::fs::remove_dir_all(&data);
+}
+
+/// A server start on the SQLite folder would move its last database
+/// attachment to the filesystem before the PostgreSQL-only cutover.
+fn stage_legacy(data: &Path) {
+    let s = Sharded::open(data).unwrap();
+    let files = BlobFiles::open(data).unwrap();
+    for (id, bytes) in s.take_blobs(b"bob").unwrap() {
+        files.keep(b"bob", &id, &bytes).unwrap();
+    }
+    s.drop_blobs(b"bob").unwrap();
+}
+
+#[test]
+fn cutover_without_a_bucket_must_not_leave_legacy_attachments_behind() {
+    let Some((url, _schema)) = database("legacy") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    let p = plan(data.path(), &url);
+    let error = migrate::run(&p, &mut |_| {}).unwrap_err();
+    assert!(error.0.contains("--to-s3"), "{error}");
+    assert!(Postgres::target(&url).unwrap().account_ids().unwrap().is_empty());
+    stage_legacy(data.path());
+    assert_eq!(migrate::run(&p, &mut |_| {}).unwrap().copied, 2);
+}
+
+#[test]
+fn cutover_failed_between_accounts_is_not_served_and_resumes() {
+    let Some((url, _schema)) = database("interrupted") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    stage_legacy(data.path());
+    let p = plan(data.path(), &url);
+    let pg = Postgres::target(&url).unwrap();
+    common::sql(&url, "ALTER TABLE accounts ADD CONSTRAINT reject_bob CHECK (id <> 'bob'::bytea)").unwrap();
+    assert!(migrate::run(&p, &mut |_| {}).is_err());
+    assert_eq!(pg.account_ids().unwrap(), [b"alice".to_vec()]);
+    assert!(Postgres::open(&url).is_err(), "the first account alone is not a complete migration");
+    common::sql(&url, "ALTER TABLE accounts DROP CONSTRAINT reject_bob").unwrap();
+    let done = migrate::run(&p, &mut |_| {}).unwrap();
+    assert_eq!((done.skipped, done.copied), (1, 1));
+    same_answers(&Sharded::open(data.path()).unwrap(), &Postgres::open(&url).unwrap());
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn cutover_missing_source_storage_never_prunes_a_bucket() {
+    let Some((s3, config)) = common::bucket("cutover-missing") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    let p = Plan { from: data.path().to_owned(), s3: Some(config.clone()), ..Plan::default() };
+    migrate::run(&p, &mut |_| {}).unwrap();
+    let blobs = data.path().join("blobs");
+    let detached = data.path().join("detached");
+    std::fs::rename(&blobs, &detached).unwrap();
+    let key = s3.key(b"alice", &[1; 32]);
+    for files_first in [false, true] {
+        assert!(migrate::run(&Plan { files_first, ..p.clone() }, &mut |_| {}).is_err());
+        assert_eq!(s3.get(&key).unwrap().unwrap(), b"FILE-ONE");
+    }
+    std::fs::rename(&detached, &blobs).unwrap();
+    let account = BlobFiles::open(data.path()).unwrap().path(b"alice", &[1; 32]).parent().unwrap().to_owned();
+    std::fs::rename(&account, &detached).unwrap();
+    assert!(migrate::run(&p, &mut |_| {}).is_err());
+    assert_eq!(s3.get(&key).unwrap().unwrap(), b"FILE-ONE");
+    std::fs::rename(&detached, &account).unwrap();
+    migrate::run(&p, &mut |_| {}).unwrap();
+    common::empty(&s3, &config);
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn cutover_conflicting_legacy_file_fails_before_copying() {
+    let Some((s3, config)) = common::bucket("cutover-conflict") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    let disk = BlobFiles::open(data.path()).unwrap();
+    disk.keep(b"bob", &[3; 32], b"FILE-BAD").unwrap();
+    let p = Plan { from: data.path().to_owned(), s3: Some(config.clone()), ..Plan::default() };
+    assert!(migrate::run(&p, &mut |_| {}).is_err());
+    assert!(s3.all_files().unwrap().is_empty());
+    std::fs::remove_file(disk.path(b"bob", &[3; 32])).unwrap();
+    disk.keep(b"bob", &[3; 32], b"FILE-OLD").unwrap();
+    assert_eq!(migrate::run(&p, &mut |_| {}).unwrap().files, 3);
+    assert_eq!(s3.get(&s3.key(b"bob", &[3; 32])).unwrap().unwrap(), b"FILE-OLD");
+    common::empty(&s3, &config);
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn cutover_checks_both_destinations_before_writing_accounts() {
+    let Some((url, _schema)) = database("served_bucket") else { return };
+    let Some((s3, config)) = common::bucket("cutover-served") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    s3.serving().unwrap();
+    let p = Plan { s3: Some(config.clone()), ..plan(data.path(), &url) };
+    assert!(migrate::run(&p, &mut |_| {}).is_err());
+    assert!(Postgres::target(&url).unwrap().account_ids().unwrap().is_empty());
+    common::empty(&s3, &config);
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn cutover_interrupted_after_records_keeps_both_destinations_closed_until_verified() {
+    let Some((url, _schema)) = database("cutover_files") else { return };
+    let Some((s3, config)) = common::bucket("cutover-files") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    let p = Plan { s3: Some(config.clone()), ..plan(data.path(), &url) };
+    let disk = BlobFiles::open(data.path()).unwrap();
+    let file = disk.path(b"alice", &[2; 32]);
+    let offline = data.path().join("detached");
+    let failed = migrate::run(&p, &mut |line| {
+        if line.starts_with("records checked") {
+            std::fs::rename(&file, &offline).unwrap();
+        }
+    });
+    assert!(failed.is_err(), "the staged source file disappeared");
+    assert!(Postgres::open(&url).is_err());
+    assert!(s3.serving().is_err());
+    std::fs::rename(&offline, &file).unwrap();
+    let resumed = migrate::run(&p, &mut |_| {}).unwrap();
+    assert_eq!((resumed.skipped, resumed.files, resumed.marks), (2, 3, 1));
+    migrate::run(&Plan { verify_only: true, ..p }, &mut |_| {}).unwrap();
+    same_answers(&Sharded::open(data.path()).unwrap(), &Postgres::open(&url).unwrap());
+    s3.serving().unwrap();
+    for (account, id, bytes) in [(b"alice".as_slice(), 1, b"FILE-ONE"), (b"alice", 2, b"FILE-TWO"), (b"bob", 3, b"FILE-OLD")] {
+        assert_eq!(s3.get(&s3.key(account, &[id; 32])).unwrap().unwrap(), bytes);
+    }
+    common::empty(&s3, &config);
+}
+
+#[test]
+fn cutover_partial_catalog_never_prunes_a_completed_account() {
+    let Some((url, _schema)) = database("catalog_retry") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    stage_legacy(data.path());
+    let p = plan(data.path(), &url);
+    migrate::run(&p, &mut |_| {}).unwrap();
+    let pg = Postgres::target(&url).unwrap();
+    let bob = pg.rows(b"bob").unwrap().unwrap();
+    let catalog = rusqlite::Connection::open(Sharded::directory_path(data.path())).unwrap();
+    catalog.execute("DELETE FROM accounts WHERE id = ?1", [b"bob".as_slice()]).unwrap();
+    drop(catalog);
+    assert!(migrate::run(&p, &mut |_| {}).is_err());
+    assert_eq!(pg.rows(b"bob").unwrap(), Some(bob));
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn cutover_verifies_same_length_attachment_bytes_and_repairs_mismatches() {
+    let Some((s3, config)) = common::bucket("cutover-bytes") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    let p = Plan { from: data.path().to_owned(), s3: Some(config.clone()), ..Plan::default() };
+    migrate::run(&p, &mut |_| {}).unwrap();
+    let key = s3.key(b"alice", &[1; 32]);
+    s3.put(&key, b"FILE-BAD").unwrap();
+    assert!(migrate::run(&Plan { verify_only: true, ..p.clone() }, &mut |_| {}).is_err());
+    assert_eq!(s3.get(&key).unwrap().unwrap(), b"FILE-BAD", "verify must not write");
+    assert_eq!(migrate::run(&p, &mut |_| {}).unwrap().put, 1);
+    assert_eq!(s3.get(&key).unwrap().unwrap(), b"FILE-ONE");
+    common::empty(&s3, &config);
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn a_damaged_local_source_never_overwrites_the_good_bucket_copy() {
+    let Some((s3, config)) = common::bucket("cutover-local-damage") else { return };
+    let data = tempfile::tempdir().unwrap();
+    fill(data.path());
+    let p = Plan { from: data.path().to_owned(), s3: Some(config.clone()), ..Plan::default() };
+    migrate::run(&p, &mut |_| {}).unwrap();
+    let key = s3.key(b"alice", &[1; 32]);
+    let path = BlobFiles::open(data.path()).unwrap().path(b"alice", &[1; 32]);
+    std::fs::write(&path, b"FILE-BAD").unwrap();
+    assert!(migrate::run(&p, &mut |_| {}).is_err());
+    assert_eq!(s3.get(&key).unwrap().unwrap(), b"FILE-ONE");
+    std::fs::remove_file(&path).unwrap();
+    assert!(migrate::run(&p, &mut |_| {}).is_err());
+    assert_eq!(s3.get(&key).unwrap().unwrap(), b"FILE-ONE");
+    common::empty(&s3, &config);
 }

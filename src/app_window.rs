@@ -100,14 +100,7 @@ impl Carnet {
         if !n.dirty || (n.is_blank() && n.path.is_none()) {
             return;
         }
-        match self.store.save(i, true) {
-            Ok(Saved::Merged | Saved::Conflict(_)) => {
-                self.histories.remove(&note);
-                self.reorder();
-            }
-            Ok(_) => {}
-            Err(e) => self.error = Some(format!("Couldn't save: {e}")),
-        }
+        self.save_note(i, true);
     }
 
     /// The windows whose note has gone — to Deleted, in sync, in another

@@ -33,9 +33,14 @@
     done: () => void;
     deleted: () => void;
   };
-  let { key, back, history, editing, fresh, edit, done, deleted, section = null }: Props & { section?: string | null } = $props();
+  let { key, back, history, editing: write, fresh, edit, done, deleted, section = null }: Props & { section?: string | null } = $props();
   let box: HTMLElement | undefined = $state();
   const note = $derived(sync.notes.find((n) => n.key === key));
+  const folder = $derived(note?.folder ?? sync.draftFolder(key));
+  // Back can revisit a discarded draft. Only mount the editor when
+  // there is a document to receive its edits.
+  const missing = $derived(!note && folder === undefined && !sync.source(key));
+  const editing = $derived(write && !missing && !note?.trashed);
   const html = $derived((sync.version, sync.html(key)));
   function followSection(fragment: string) {
     let id = fragment;
@@ -93,10 +98,14 @@
     };
   });
 
-  let sure = $state(false);
+  let sure = $state<string | null>(null);
   $effect(() => {
     void key;
-    sure = false;
+    sure = null;
+  });
+  $effect(() => {
+    void sync.version;
+    if (sure && (!note?.trashed || sync.source(key)?.[1] !== sure)) sure = null;
   });
 
   function restore() {
@@ -104,6 +113,7 @@
   }
 
   function forever() {
+    if (!sure || !note?.trashed || sync.source(key)?.[1] !== sure) return;
     const title = note?.title ?? 'The note';
     if (!sync.deleteForever(key)) return;
     sync.say(`“${title}” deleted forever`);
@@ -172,22 +182,24 @@
       {#if sure}
         <p><Icon name="trash" size={16} /> Delete this note and its history on every device? This can’t be undone.</p>
         <div class="ways">
-          <button class="pill" onclick={() => (sure = false)}>Cancel</button>
+          <button class="pill" onclick={() => (sure = null)}>Cancel</button>
           <button class="pill danger" onclick={forever}>Yes, delete forever</button>
         </div>
       {:else}
         <p><Icon name="trash" size={16} /> In Deleted. Read only.</p>
         <div class="ways">
           <button class="pill" onclick={restore}><Icon name="undo" size={16} /> Restore</button>
-          <button class="pill danger" onclick={() => (sure = true)}>Delete forever</button>
+          <button class="pill danger" onclick={() => (sure = sync.source(key)?.[1] ?? null)}>Delete forever</button>
         </div>
       {/if}
     </div>
   {/if}
-  {#if editing}
+  {#if missing}
+    <p class="note" role="status">This note isn’t available on this device.</p>
+  {:else if editing}
     <div class="note">
       {#await import('./Editor.svelte') then E}
-        <E.default {key} folder={note?.folder ?? ''} {fresh} addFile={attachFile} />
+        <E.default {key} folder={folder ?? ''} {fresh} addFile={attachFile} />
       {:catch}
         <p class="error">The editor couldn’t load. Check the connection and try again.</p>
       {/await}

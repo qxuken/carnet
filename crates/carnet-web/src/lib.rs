@@ -217,7 +217,7 @@ pub fn server_fit(protocol: u32, oldest: u32, deprecated: u32) -> String {
 }
 
 /// Why state kept by [`Vault::save`] won't open here, in words for the
-/// page: saved by a newer build. Empty when it opens (or starts again).
+/// page. Empty for a known header or a first start.
 #[wasm_bindgen]
 pub fn state_refusal(state: &[u8]) -> String {
     notes::state_body(state).err().map(|e| e.to_string()).unwrap_or_default()
@@ -238,6 +238,26 @@ impl Vault {
         let peer = u64::from_be_bytes(WebRandom.bytes());
         let notes = Notes::open(origin, me, name, state, peer).map_err(|e| JsError::new(&e.to_string()))?;
         Ok(Vault { notes })
+    }
+
+    /// A suspended page must never overwrite a newer device key ring.
+    pub fn can_update_identity(&self, identity: &[u8]) -> Result<bool, JsError> {
+        let current = &self.notes.me;
+        let Some(kept) = Me::from_bytes(identity) else { return Err(JsError::new("Unreadable identity")) };
+        if kept.account != current.account || kept.device != current.device {
+            return Err(JsError::new("Another device is connected in this browser"));
+        }
+        Ok(current.ring.current().0 > kept.ring.current().0)
+    }
+
+    pub fn merge_saved(&mut self, identity: &[u8], state: &[u8]) -> bool {
+        let Some(me) = Me::from_bytes(identity) else { return false };
+        me.account == self.notes.me.account && me.device == self.notes.me.device
+            && self.notes.merge_saved(state, &mut WebRandom)
+    }
+
+    pub fn has_edit(&self, key: &str, version: &str, text: &str) -> bool {
+        self.notes.has_edit(key, version, text)
     }
 
     /// The account, short, for the page to show.
@@ -458,6 +478,11 @@ impl Vault {
         self.notes.create(folder)
     }
 
+    /// A new note's folder until its first words put it in the vault.
+    pub fn draft_folder(&self, key: &str) -> Option<String> {
+        self.notes.draft_folder(key)
+    }
+
     /// A new note left blank, dropped.
     pub fn discard(&mut self, key: &str) -> bool {
         self.notes.discard(key)
@@ -558,6 +583,12 @@ impl Vault {
     /// A name for a new picture in the attachments folder.
     pub fn picture_free(&self, stem: &str, ext: &str) -> String {
         self.notes.picture_free(stem, ext)
+    }
+
+    /// Name the local copy before offering the file. A refused write
+    /// must never leave a transfer queued in this session.
+    pub fn upload_id(&self, bytes: &[u8]) -> Option<String> {
+        (bytes.len() <= carnet_sync::crypto::MAX_BLOB).then(|| notes::hex(&self.notes.session.blob_id(bytes)))
     }
 
     /// A file put in here at `path`: sent, then put in the vault (said

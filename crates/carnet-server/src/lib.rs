@@ -3,6 +3,7 @@
 //! what changed while it was away; and the storage it keeps them in. It
 //! never holds a key: what it stores, a stolen disk shows as noise.
 
+pub mod backup;
 pub mod blobs;
 pub mod hub;
 pub mod limits;

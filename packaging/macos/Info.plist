@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Carnet.app's: scripts/package.nu fills in @VERSION@. -->
+<!-- cargo xtask package mac fills in @VERSION@. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>

@@ -1,0 +1,73 @@
+# Exercise the recovery procedure with generated data on an ephemeral runner.
+# Production archives and server credentials stay off GitHub.
+name: Restore drill
+
+on:
+  schedule:
+    - cron: '43 5 * * 2' # Tuesdays at 05:43 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: restore-drill-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # A broken browser build must not skip verification of backup rotation.
+    strategy:
+      fail-fast: false
+      matrix:
+        drill: [backup, browser]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare disposable PostgreSQL and S3 storage
+        run: |
+          curl --help all | grep -- '--aws-sigv4'
+          docker pull postgres:17
+          docker pull rustfs/rustfs:latest
+      - name: Install Restic and age for off-site and immutable recovery
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/restic/restic/cmd/restic@v0.20.0
+          GOBIN="$RUNNER_TEMP/bin" go install filippo.io/age/cmd/age@v1.3.1 filippo.io/age/cmd/age-keygen@v1.3.1
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Verify backups and protect the last good copy
+        if: matrix.drill == 'backup'
+        timeout-minutes: 25
+        run: cargo xtask test backup
+
+      - uses: actions/setup-node@v7
+        if: matrix.drill == 'browser'
+        with:
+          node-version: 24.24.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the production web app and install Chromium
+        if: matrix.drill == 'browser'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends brotli
+          rustup target add wasm32-unknown-unknown
+          cargo install --locked wasm-bindgen-cli --version 0.2.129
+          npm ci --prefix web
+          npm run build --prefix web
+          npm install --prefix target/browser-tests playwright@1.65.1
+          target/browser-tests/node_modules/.bin/playwright install --with-deps chromium
+      - name: Recover notes, history and attachments on fresh services
+        if: matrix.drill == 'browser'
+        timeout-minutes: 25
+        run: cargo xtask test browser --storage
