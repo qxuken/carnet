@@ -8,7 +8,7 @@ vi.mock('./sealed', () => ({
   put: vi.fn(), get: vi.fn(), drop: vi.fn(),
   snapshot: (bytes: Uint8Array) => sealed.put('state', bytes),
 }));
-vi.mock('./db', () => ({ get: vi.fn(), delMany: vi.fn(), destroy: vi.fn(), Newer: class extends Error {} }));
+vi.mock('./db', () => ({ keys: vi.fn(async () => []), get: vi.fn(), delMany: vi.fn(), destroy: vi.fn(), Newer: class extends Error {} }));
 
 afterEach(async () => {
   await sync.pending.forget();
@@ -246,6 +246,37 @@ it('a clean tab never erases shared storage on remote removal', async () => {
   expect(sync.removed).toBe('Removed');
 });
 
+it('defers forgetting until the first check finishes and warns if it stalls', async () => {
+  Object.assign(sync, { vault: {
+    unsent: () => [], unsent_notes_count: () => 0, files_waiting: () => 0,
+    save: () => new Uint8Array([1]), identity: () => new Uint8Array(),
+  } });
+  let resume!: () => void;
+  const stalled = new Promise<void>((resolve) => { resume = resolve; });
+  const list = vi.spyOn(sync['uploads'], 'list').mockImplementation(async () => {
+    await stalled;
+    return [['attachments/report.pdf', 'id']];
+  });
+  vi.useFakeTimers();
+  try {
+    const checking = sync['turnedAway']('Removed', false);
+    expect(sync.checkingUnsent).toBe(true);
+    sync.forgetRemoved();
+    expect(sync['vault']).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(sync.checkingUnsent).toBe(false);
+    expect(sync.error).toMatch(/check all unsent changes/);
+    resume();
+    await checking;
+    expect(sync.unsentCounts.files).toBe(1);
+    expect(sync.error).toBeNull();
+  } finally {
+    resume();
+    list.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it('consumes the old draft with its replacement when a phone deletes the original before removal', async () => {
   let words = '';
   const vault = {
@@ -286,6 +317,32 @@ it('consumes the old draft with its replacement when a phone deletes the origina
   }
 });
 
+it('rescues a sent edit when another tab’s deletion is first merged during removal', async () => {
+  let deleted = false;
+  let copy = '';
+  Object.assign(sync, { vault: {
+    source: (key: string) => key === 'copy' ? [copy, 'new'] : deleted ? undefined : ['Last words', 'sent'],
+    create: () => 'copy',
+    edit: (_key: string, _base: string, md: string) => {
+      copy = md;
+      return [copy, 'new'];
+    },
+    merge_saved: () => { deleted = true; return true; },
+    has_changed: () => false,
+    unsent: () => copy ? ['copy'] : [], unsent_notes_count: (rooms: string[]) => rooms.length,
+    save: () => new TextEncoder().encode(copy), identity: () => new Uint8Array(),
+    can_update_identity: () => false,
+  } });
+  sync.pending.typed('gone', 'base', 'Last words', null);
+  sync.pending.sent('gone', 'sent', 'Last words');
+  vi.mocked(db.get).mockResolvedValueOnce('deletion');
+  vi.mocked(sealed.get).mockImplementation(async (name) => name === 'state' || name === 'identity' ? new Uint8Array([1]) : null);
+  await sync['turnedAway']('Removed', false);
+  expect(copy).toBe('Last words');
+  expect(sync.unsentCounts.notes).toBe(1);
+  expect(sync.pending.keys()).toEqual([]);
+});
+
 it('offers and exports an offline file from another tab after that tab has closed', async () => {
   const unsent_zip = vi.fn(() => new Uint8Array());
   Object.assign(sync, { vault: {
@@ -304,6 +361,51 @@ it('offers and exports an offline file from another tab after that tab has close
     expect(unsent_zip).toHaveBeenCalledWith([], ['attachments/notes.pdf'], [bytes]);
   } finally {
     vi.unstubAllGlobals();
+  }
+});
+
+it('exports an abandoned tab’s last journal after removal and leaves live drafts alone', async () => {
+  const lost = 'pending:closed:n';
+  const live = 'pending:writing:n';
+  const record = (md: string) => new TextEncoder().encode(JSON.stringify({
+    key: 'n', bases: ['base'], md, folder: null, sent: false,
+  }));
+  vi.mocked(db.keys).mockResolvedValue([lost, live]);
+  vi.mocked(sealed.get).mockImplementation(async (key) => key === lost ? record('Last words')
+    : key === live ? record('In progress') : null);
+  const request = (name: string, work: () => unknown, check?: (lock: object | null) => unknown) =>
+    check ? check(name === 'carnet-drafts-closed' ? {} : null) : work();
+  vi.stubGlobal('navigator', { locks: { request } });
+  let words = 'Before';
+  const unsent_zip = vi.fn(() => new TextEncoder().encode(words));
+  Object.assign(sync, { vault: {
+    unsent: () => words === 'Before' ? [] : ['n'], unsent_notes_count: (rooms: string[]) => rooms.length,
+    save: () => new TextEncoder().encode(words), identity: () => new Uint8Array(),
+    source: () => [words, 'base'],
+    edit: (_key: string, _base: string, md: string) => {
+      words = md;
+      return [words, 'new'];
+    },
+    unsent_zip,
+  } });
+  const commits: [string, string[]][] = [];
+  const snapshot = vi.spyOn(sealed, 'snapshot').mockImplementation(async (bytes, _, remove) => {
+    commits.push([new TextDecoder().decode(bytes), remove()]);
+    return 'saved';
+  }).mockRejectedValueOnce(new Error('No space'));
+  vi.stubGlobal('document', { createElement: () => ({ click: vi.fn() }) });
+  try {
+    await sync['turnedAway']('Removed', false);
+    expect(sync.unsentCounts.notes).toBe(1);
+    expect(sync.error).toMatch(/save/);
+    expect(await sync.keepNow()).toBe(true);
+    expect(vi.mocked(sealed.get).mock.calls.filter(([key]) => key === lost)).toHaveLength(1);
+    expect(commits).toEqual([['Last words', [lost]]]);
+    await sync.downloadUnsent();
+    expect(unsent_zip).toHaveBeenCalledWith(['n'], [], []);
+  } finally {
+    vi.unstubAllGlobals();
+    snapshot.mockRestore();
   }
 });
 

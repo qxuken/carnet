@@ -99,6 +99,7 @@ const PENDING = 'pending:';
 const KEEP_EDITS = 250;
 const SAVE_FAILED = 'This browser couldn’t save your latest changes. Keep Carnet open and check the available storage.';
 const EXPORT_FAILED = 'Some attachments couldn’t be read for download. Keep this browser’s copy and check the original files before forgetting it.';
+const CHECK_INCOMPLETE = 'Carnet couldn’t check all unsent changes. Keep this browser’s copy and reload to try again.';
 /// How long typing pauses before the notes are listed again.
 const TYPING_PAUSE = 1000;
 /// A file's sealed bytes, kept here: this, then its id (`picture:`, as
@@ -269,6 +270,7 @@ class Sync {
   /// here it may not have: why, for the page to say, until this browser
   /// is forgotten. Nothing is wiped on the server's word alone.
   removed = $state<string | null>(null);
+  checkingUnsent = $state(false);
   /// Then: how many notes, and files, weren't sent.
   unsentCounts = $state<{ notes: number; files: number }>({ notes: 0, files: 0 });
 
@@ -426,18 +428,19 @@ class Sync {
     this.vault = Vault.open(location.origin, me, await myName(), state);
     this.account = this.vault.account();
     this.unsent = readList(await sealed.get(UNSENT));
-    await this.recoverTyped();
+    await this.recoverTyped('open');
   }
 
   /// A tab id separates live editors. Older Carnet drafts have no id.
   /// Replay and removal share the snapshot transaction, so another
   /// crash cannot replay a recovered note under a second new key.
-  private async recoverTyped() {
+  private async recoverTyped(when: 'open' | 'removal') {
     const v = this.vault;
     if (!v) return;
     const groups = new Map<string, string[]>();
+    const staged = new Set(this.consumed);
     for (const name of await db.keys()) {
-      if (!name.startsWith(PENDING)) continue;
+      if (!name.startsWith(PENDING) || name.startsWith(this.draftPrefix) || staged.has(name)) continue;
       const prefix = name.slice(0, name.lastIndexOf(':') + 1);
       const keys = groups.get(prefix) ?? [];
       keys.push(name.slice(prefix.length));
@@ -447,16 +450,21 @@ class Sync {
     for (const [prefix, keys] of groups) {
       if (!await this.tabs.abandoned(prefix.slice(PENDING.length, -1))) continue;
       const placed = await recover(keys, v, {
-        read: (key) => sealed.get(prefix + key),
+        read: async (key) => {
+          const bytes = await sealed.get(prefix + key);
+          if (this.vault !== v) throw new Error('not open');
+          return bytes;
+        },
         save: (done) => {
           this.consumed.push(...done.map((k) => prefix + k));
-          return this.keepVault(v);
+          // On removal the caller is already saving under the vault lock.
+          return when === 'removal' ? Promise.resolve(true) : this.keepVault(v);
         },
       });
       if (this.vault !== v) return;
       for (const [key, made] of placed) recovered.set(key, made);
     }
-    this.recovered = recovered;
+    if (when === 'open') this.recovered = recovered;
   }
 
   /// Check the marker under the writer lock even if a notification
@@ -1625,6 +1633,15 @@ class Sync {
     // what's kept then never holds an edit they don't know was made.
     while (this.pending.busy()) await this.pending.settled();
     if (this.vault !== v) return false;
+    if (this.removed) {
+      // The merge may have deleted a note still awaiting its first save
+      // here. Rescue its words under a fresh key.
+      this.finishDrafts(v);
+      // Only Web Locks distinguish a crashed tab's last journal from
+      // another editor's live work.
+      if (navigator.locks) await this.recoverTyped('removal');
+      if (this.vault !== v) return false;
+    }
     // Both taken now: the vault may be gone by the time the first is kept.
     // And the notes' versions with words kept apart, as they are in it.
     const state = v.save();
@@ -1725,6 +1742,10 @@ class Sync {
     await this.leave(null);
   }
 
+  private finishDrafts(v: Vault) {
+    this.consumed.push(...this.pending.finish(v).map((key) => this.draftPrefix + key));
+  }
+
   /// A clean tab cannot tell whether another has edits in flight. A
   /// remote removal alone must never delete the shared database.
   private async turnedAway(why: string, deleting: boolean) {
@@ -1738,16 +1759,37 @@ class Sync {
     // the vault. A draft it couldn't send still belongs in the download.
     this.error = null;
     this.removed = why;
+    this.checkingUnsent = true;
+    // A suspended tab can hold a lock. Don't leave the screen stuck if
+    // we cannot finish checking, or imply that nothing is waiting.
+    const timeout = setTimeout(() => {
+      if (this.vault !== v) return;
+      this.error = CHECK_INCOMPLETE;
+      this.checkingUnsent = false;
+    }, 15_000);
+    try {
+      await this.checkUnsent(v);
+    } catch {
+      if (this.vault === v) this.error = CHECK_INCOMPLETE;
+    } finally {
+      clearTimeout(timeout);
+      if (this.vault === v) this.checkingUnsent = false;
+    }
+  }
+
+  private async checkUnsent(v: Vault) {
     await tick();
     await this.pending.settled();
     if (this.vault !== v) return;
-    this.consumed.push(...this.pending.finish(v).map((key) => this.draftPrefix + key));
+    // Keep the download usable even if reading the shared snapshot fails.
+    this.finishDrafts(v);
     await this.keepNow();
     if (this.vault !== v) return;
     // A closed tab can leave files in the browser's queue that this
     // page has never offered. The download needs every path, too.
     const list = await this.uploads.list().catch(() => null);
     if (this.vault !== v) return;
+    if (this.error === CHECK_INCOMPLETE) this.error = null;
     if (!list) this.error = EXPORT_FAILED;
     // A failed storage read can stop keepNow before it counts the edits.
     const rooms = v.unsent(this.unsent);
@@ -1784,7 +1826,7 @@ class Sync {
 
   /// Removed, and what wasn't sent dealt with: this browser forgotten.
   forgetRemoved() {
-    void this.leave(this.removed);
+    if (!this.checkingUnsent) void this.leave(this.removed);
   }
 
   /// The vault let go of, its keys wiped from the wasm's memory.
