@@ -118,6 +118,10 @@ pub trait Blobs: Send {
         self.mark(account, id, now);
         Ok(())
     }
+    fn try_forget(&mut self, account: &[u8]) -> Result<(), String> {
+        self.forget(account);
+        Ok(())
+    }
     /// Its size, if kept.
     fn size(&mut self, account: &[u8], id: &[u8; 32]) -> Option<u64>;
     /// A link to `PUT` it, of exactly `put` bytes and no other number,
@@ -187,6 +191,9 @@ impl<T: Blobs + ?Sized> Blobs for Box<T> {
     }
     fn forget(&mut self, account: &[u8]) {
         (**self).forget(account)
+    }
+    fn try_forget(&mut self, account: &[u8]) -> Result<(), String> {
+        (**self).try_forget(account)
     }
     fn mark(&mut self, account: &[u8], id: &[u8; 32], now: u64) {
         (**self).mark(account, id, now)
@@ -460,12 +467,19 @@ impl Blobs for FileBlobs {
     }
 
     fn forget(&mut self, account: &[u8]) {
-        // Not recorded, not deleted: the sweep would never finish it.
-        if let Err(e) = self.files.record_removal(account, unix_now()) {
-            eprintln!("carnet-server: files: recording an account's removal: {e}");
-            return;
+        if let Err(e) = self.try_forget(account) {
+            eprintln!("carnet-server: files: {e}");
         }
-        let _ = fs::remove_dir_all(self.files.root.join(hex(account)));
+    }
+
+    fn try_forget(&mut self, account: &[u8]) -> Result<(), String> {
+        // A durable marker lets the sweep finish an interrupted deletion.
+        self.files.record_removal(account, unix_now()).map_err(|e| format!("recording an account's removal: {e}"))?;
+        match fs::remove_dir_all(self.files.root.join(hex(account))) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn removed(&mut self) -> HashSet<Vec<u8>> {
@@ -834,7 +848,7 @@ impl<B: Blobs> Worker<B> {
             }
             Job::Gone { account } => {
                 self.pending.remove(&account);
-                self.blobs.forget(&account);
+                self.counts.marker_write(self.blobs.try_forget(&account))?;
             }
         }
         Ok(())
@@ -870,11 +884,15 @@ impl<B: Blobs> Worker<B> {
         }
         let removed = self.blobs.removed();
         let (gone, kept): (Vec<_>, Vec<_>) = unknown.into_iter().partition(|a| removed.contains(a));
+        let mut completed = 0;
         for account in &gone {
             self.pending.remove(account);
-            self.blobs.forget(account);
+            match self.counts.marker_write(self.blobs.try_forget(account)) {
+                Ok(()) => completed += 1,
+                Err(e) => eprintln!("carnet-server: files: {e}"),
+            }
         }
-        Unowned { gone: gone.len(), kept: kept.len() }
+        Unowned { gone: completed, kept: kept.len() }
     }
 
     /// `outs` with the file work in them done: what the hub sent and
@@ -1119,6 +1137,23 @@ mod tests {
         assert!(w.blobs.try_unmark(b"acct", &[7; 32]).is_err());
         fs::rename(&files.root, dir.path().join("offline")).unwrap();
         assert!(strangers(&mut w.blobs, |_| false).is_err());
+    }
+
+    #[test]
+    fn failed_account_markers_are_counted_and_never_reported_as_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = BlobFiles::open(dir.path()).unwrap();
+        let id = [7; 32];
+        files.keep(b"acct", &id, b"irreplaceable").unwrap();
+        files.record_removal(b"acct", 1234).unwrap();
+        let mut w = Worker::new(Box::new(FileBlobs::new(files.clone(), "https://n.example", Arc::new(Signer::new([0; 32])))));
+        fs::remove_dir(&files.spool).unwrap();
+        w.run(Job::Gone { account: b"acct".to_vec() }, &mut |_| {});
+        assert_eq!(w.sweep_unowned(|owners| owners).gone, 0);
+        assert_eq!(w.counts.marker_failures.load(Ordering::Relaxed), 2);
+        assert_eq!(fs::read(files.path(b"acct", &id)).unwrap(), b"irreplaceable");
+        fs::create_dir(&files.spool).unwrap();
+        assert_eq!(w.sweep_unowned(|owners| owners).gone, 1);
     }
 
     #[test]

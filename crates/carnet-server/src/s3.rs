@@ -508,17 +508,16 @@ impl Blobs for S3Blobs {
     }
 
     fn forget(&mut self, account: &[u8]) {
-        // Recorded first: not recorded, not deleted, or the sweep would
-        // never finish it.
-        if Self::said(self.put(&self.removal_key(account), now().to_string().as_bytes())).is_none() {
-            return;
-        }
+        let _ = Self::said(self.try_forget(account));
+    }
+
+    fn try_forget(&mut self, account: &[u8]) -> Result<(), String> {
+        self.put(&self.removal_key(account), now().to_string().as_bytes())?;
         for prefix in [format!("{}{}/", self.prefix, hex(account)), format!("{}drop/{}/", self.prefix, hex(account))] {
-            if let Some(all) = Self::said(self.list(&prefix)) {
-                let keys: Vec<String> = all.into_iter().map(|o| o.key).collect();
-                let _ = Self::said(self.delete_all(&keys));
-            }
+            let keys: Vec<String> = self.list(&prefix)?.into_iter().map(|o| o.key).collect();
+            self.delete_all(&keys)?;
         }
+        Ok(())
     }
 
     fn mark(&mut self, account: &[u8], id: &[u8; 32], now: u64) {
