@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { sync } from './sync.svelte';
+import * as db from './db';
+import * as sealed from './sealed';
 
 const { vault } = vi.hoisted(() => ({
   vault: {
@@ -14,15 +16,37 @@ vi.mock('../wasm/carnet_web.js', () => ({
   protocol: () => 1, app_version: () => 'test',
 }));
 vi.mock('./sealed', () => ({
-  get: async (name: string) => name === 'identity' ? new Uint8Array([1])
-    : name === 'unsent' ? new TextEncoder().encode('["note"]') : null,
+  get: vi.fn(async (name: string) => name === 'identity' ? new Uint8Array([1])
+    : name === 'unsent' ? new TextEncoder().encode('["note"]') : null),
 }));
 vi.mock('./passkey', () => ({ support: async () => 'no' }));
-vi.mock('./db', () => ({ get: async () => undefined, keys: async () => [], Newer: class extends Error {} }));
+vi.mock('./db', () => ({ get: async () => undefined, keys: vi.fn(async () => []), Newer: class extends Error {} }));
 
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  Object.assign(sync, { phase: 'loading', error: null, vault: null });
+});
+
+async function startWithoutIdentity(keys: string[]) {
+  vi.stubGlobal('navigator', { onLine: false });
+  vi.stubGlobal('location', new URL('http://localhost/'));
+  vi.stubGlobal('addEventListener', vi.fn());
+  vi.mocked(sealed.get).mockResolvedValueOnce(null);
+  vi.mocked(db.keys).mockResolvedValueOnce(keys);
+  await sync.start();
+}
+
+it.each(['state', 'revision', 'pending:old-tab:note', 'uploads'])('protects %s from a new pairing when the identity is missing', async (key) => {
+  await startWithoutIdentity([key]);
+  expect(sync.phase).toBe('loading');
+  expect(sync.error).toMatch(/identity/);
+});
+
+it('allows first pairing when the browser has no account data', async () => {
+  await startWithoutIdentity(['wrap']);
+  expect(sync.phase).toBe('setup');
+  expect(sync.error).toBeNull();
 });
 
 it('retains offline counts at startup and ignores late messages from a replaced socket', async () => {

@@ -84,6 +84,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tests
         run: cargo test --locked
+      # These patched dependencies are outside the workspace.
+      - name: Unix accessibility adapter
+        if: runner.os == 'Linux'
+        run: cargo test --locked -p accesskit_atspi_common -p accesskit_unix
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: carnet-core and carnet-sync for the browser

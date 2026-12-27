@@ -136,6 +136,17 @@ const KEEP_AT_ONCE = 300;
 /// the browser's own if not.
 const NAME = 'name';
 
+/// Without an identity, existing notes and drafts cannot be associated
+/// with a new pairing. Leave them untouched, even on an older setup tab.
+async function setupRefusal(): Promise<string | null> {
+  const keys = await db.keys();
+  if (keys.includes(IDENTITY)) return 'Carnet is already connected in another tab. Reload this page.';
+  if (keys.some((k) => k === STATE || k === 'revision' || k === UPLOADS || k === UNSENT || k.startsWith(PENDING) || k.startsWith(FILE))) {
+    return 'This browser has saved notes or files but no identity. The saved copy has been left untouched.';
+  }
+  return null;
+}
+
 /// What this browser is called in the other devices' lists: the browser
 /// and the system, "Safari on iPhone", "Chrome on Mac".
 function deviceName(): string {
@@ -412,7 +423,8 @@ class Sync {
   private async open() {
     const me = await sealed.get(IDENTITY, true);
     if (!me) {
-      this.phase = 'setup';
+      this.error = await setupRefusal();
+      if (!this.error) this.phase = 'setup';
       return;
     }
     this.linked = null;
@@ -1259,9 +1271,9 @@ class Sync {
     this.joining = true;
     const joining = this.join;
     void this.tabs.setup(async () => {
-      const occupied = await db.get(IDENTITY);
+      const refused = await setupRefusal();
       if (this.join !== joining) return;
-      if (occupied) throw new Error('Carnet is already connected in another tab. Reload this page.');
+      if (refused) throw new Error(refused);
       await new Promise<void>((resolve) => {
         this.finishSetup = resolve;
         this.connect();
@@ -1803,18 +1815,23 @@ class Sync {
     const paths: string[] = [];
     const files: Uint8Array[] = [];
     const list = await this.uploads.list().catch(() => null);
+    if (this.vault !== v) return;
+    // The ZIP includes the open vault's uploads even if storage fails.
+    // Only fetch paths left by other tabs from the shared queue.
+    const local = new Set(v.upload_paths());
+    let incomplete = !list;
     for (const [path, id] of list ?? []) {
+      if (local.has(path)) continue;
       const bytes = await sealed.get(FILE + id).catch(() => null);
       if (this.vault !== v) return;
       if (bytes && v.upload_id(bytes) === id) {
         paths.push(path);
         files.push(bytes);
-      }
+      } else incomplete = true;
     }
-    if (this.vault !== v) return;
-    this.error = paths.length === list?.length ? null : EXPORT_FAILED;
+    this.error = incomplete ? EXPORT_FAILED : null;
     const rooms = v.unsent(this.unsent);
-    if (!paths.length && !v.unsent_notes_count(rooms)) return;
+    if (!local.size && !paths.length && !v.unsent_notes_count(rooms)) return;
     const zip = v.unsent_zip(rooms, paths, files);
     const url = URL.createObjectURL(new Blob([new Uint8Array(zip)], { type: 'application/zip' }));
     const a = document.createElement('a');

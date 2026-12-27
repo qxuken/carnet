@@ -346,7 +346,7 @@ it('rescues a sent edit when another tab’s deletion is first merged during rem
 it('offers and exports an offline file from another tab after that tab has closed', async () => {
   const unsent_zip = vi.fn(() => new Uint8Array());
   Object.assign(sync, { vault: {
-    unsent: () => [], unsent_notes_count: () => 0, files_waiting: () => 0, uploading: () => [],
+    unsent: () => [], unsent_notes_count: () => 0, files_waiting: () => 0, uploading: () => [], upload_paths: () => [],
     save: () => new Uint8Array(), identity: () => new Uint8Array(), upload_id: () => 'id', unsent_zip,
   } });
   const bytes = new Uint8Array([1, 2, 3]);
@@ -379,7 +379,7 @@ it('exports an abandoned tab’s last journal after removal and leaves live draf
   let words = 'Before';
   const unsent_zip = vi.fn(() => new TextEncoder().encode(words));
   Object.assign(sync, { vault: {
-    unsent: () => words === 'Before' ? [] : ['n'], unsent_notes_count: (rooms: string[]) => rooms.length,
+    unsent: () => words === 'Before' ? [] : ['n'], unsent_notes_count: (rooms: string[]) => rooms.length, upload_paths: () => [],
     save: () => new TextEncoder().encode(words), identity: () => new Uint8Array(),
     source: () => [words, 'base'],
     edit: (_key: string, _base: string, md: string) => {
@@ -412,7 +412,7 @@ it('exports an abandoned tab’s last journal after removal and leaves live draf
 it('warns when a queued attachment is damaged and still exports the unsent notes', async () => {
   const unsent_zip = vi.fn(() => new Uint8Array());
   Object.assign(sync, { vault: {
-    unsent: () => ['n'], unsent_notes_count: () => 1, unsent_zip, upload_id: () => 'wrong',
+    unsent: () => ['n'], unsent_notes_count: () => 1, unsent_zip, upload_id: () => 'wrong', upload_paths: () => [],
   } });
   vi.mocked(sealed.get).mockImplementation(async (name) => name === 'uploads'
     ? new TextEncoder().encode('[["attachments/notes.pdf","id"]]')

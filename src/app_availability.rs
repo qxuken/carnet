@@ -86,8 +86,8 @@ impl Carnet {
             let text = if !self.store.blocked_edits.is_empty() {
                 "Some external changes need checking."
             } else if self.store.incomplete.contains(&self.store.dir) {
-                "Your notes folder isn't available on this Mac."
-            } else { "Some notes aren't available on this Mac." };
+                "Your notes folder isn't available on this device."
+            } else { "Some notes aren't available on this device." };
             ui.text(text, TextStyle::new(Type::SMALL.size).color(l.t.fg));
             let status = self.download.status();
             if !status.is_empty() { ui.text(&status, TextStyle::new(Type::SMALL.size).color(l.t.muted)); }
@@ -129,7 +129,7 @@ impl Carnet {
                 if let Some(error) = &self.download.error { ui.text(error, TextStyle::new(Type::SMALL.size).color(l.t.fg)); }
                 return;
             }
-            ui.text("This file or folder isn't available to read. If it's stored in iCloud, download it to continue. Otherwise, check its location and permissions.", TextStyle::new(Type::UI.size).color(l.t.muted));
+            ui.text("This file or folder isn't available to read. If it's stored in the cloud, download it to continue. Otherwise, check its location and permissions.", TextStyle::new(Type::UI.size).color(l.t.muted));
             let status = self.download.status();
             if !status.is_empty() { ui.text(&status, TextStyle::new(Type::SMALL.size).color(l.t.fg)); }
             ui.with(NodeSpec::row().wrap().gap(space::XS), |ui| {
@@ -148,7 +148,7 @@ impl Carnet {
                     format!("modified {date} at {:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60)
                 } else { "modification time unknown".into() };
                 ui.text(&format!("Synced copy available · {when}"), TextStyle::new(Type::SMALL.size).color(l.t.fg));
-                ui.text("Create a separate note from the synced copy. The iCloud original may contain newer edits. Attachments may still need downloading.", TextStyle::new(Type::SMALL.size).color(l.t.muted));
+                ui.text("Create a separate note from the synced copy. The original may contain newer edits. Attachments may still need downloading.", TextStyle::new(Type::SMALL.size).color(l.t.muted));
                 Self::availability_action(ui, l, "recover-synced-copy", "Recover synced copy", Msg::RecoverSyncedCopy);
             }
             #[cfg(target_os = "macos")]

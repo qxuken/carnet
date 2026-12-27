@@ -34,9 +34,19 @@ pub fn linux(root: &Path, binary: &Path, base: &str, output: impl Write) -> Resu
     tar.append_data(&mut dir, format!("{base}/"), io::empty())?;
     for (name, source, mode) in LINUX_FILES {
         let source = source.map_or_else(|| binary.to_owned(), |path| root.join(path));
-        let file = File::open(&source).with_context(|| format!("opening {}", source.display()))?;
-        let mut entry = header(mode, file.metadata()?.len());
-        tar.append_data(&mut entry, format!("{base}/{name}"), file)?;
+        let path = format!("{base}/{name}");
+        // Pulling .gitattributes doesn't refresh unchanged files in an
+        // existing Windows checkout. A CR in the shebang breaks exec.
+        if matches!(name, "install.sh" | "carnet.desktop" | "carnet.svg") {
+            let text = std::fs::read_to_string(&source)
+                .with_context(|| format!("reading {}", source.display()))?
+                .replace("\r\n", "\n");
+            tar.append_data(&mut header(mode, text.len() as u64), path, text.as_bytes())?;
+        } else {
+            let file =
+                File::open(&source).with_context(|| format!("opening {}", source.display()))?;
+            tar.append_data(&mut header(mode, file.metadata()?.len()), path, file)?;
+        }
     }
     tar.into_inner()?.finish()?;
     Ok(())

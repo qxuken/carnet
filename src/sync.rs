@@ -75,8 +75,19 @@ impl Keychain {
     /// secret: a second Carnet with settings of its own (`CARNET_CONFIG`)
     /// is a second device, and must neither read nor delete the first's
     /// keys.
-    fn entry(&self, name: &str) -> Option<keyring::Entry> {
-        keyring::Entry::new("Carnet", &format!("{name} {}", self.dir.display())).ok()
+    fn entry(&self, name: &str) -> Option<keyring_core::Entry> {
+        use keyring_core::api::CredentialStoreApi;
+        #[cfg(target_os = "macos")]
+        use apple_native_keyring_store::keychain::Store;
+        #[cfg(windows)]
+        use windows_native_keyring_store::Store;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        use zbus_secret_service_keyring_store::Store;
+
+        // Open the same native store once, keeping the service and user
+        // names used by keyring 4 so existing devices stay paired.
+        static STORE: std::sync::LazyLock<Option<Arc<Store>>> = std::sync::LazyLock::new(|| Store::new().ok());
+        STORE.as_ref()?.build("Carnet", &format!("{name} {}", self.dir.display()), None).ok()
     }
 }
 

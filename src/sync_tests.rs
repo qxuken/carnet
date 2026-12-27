@@ -1864,6 +1864,56 @@ fn shared_attachment(name: &str) -> (Two, String, String) {
 }
 
 #[test]
+fn attachment_retry_resumes_a_verified_replacement_after_restart() {
+    for truncate in [false, true] {
+        let (mut two, path, original) = shared_attachment("replacement-restart");
+        let a = &mut two.sides[0];
+        let file = a.dir.join(&path);
+        let edited = std::fs::metadata(&file).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+        let write = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(edited).unwrap();
+        };
+        write(b"February");
+        a.files.tick(&mut a.store, &mut a.session);
+        // Stop before the offer reaches the server. The replacement
+        // may have changed again before the app reopens.
+        a.session.take_out();
+        if truncate { write(b"Feb"); }
+        a.files = crate::files::FileSync::open(a.store.replica_dir().as_deref());
+        let replacement = crate::files::hex(&a.session.blob_id(b"February"));
+        two.pump();
+        let expected = if truncate { original } else { replacement };
+        assert_eq!(two.sides[1].store.replica.as_ref().unwrap().vault().files()[&path], expected);
+        assert_eq!(two.sides[0].files.held_why().is_some(), truncate);
+    }
+}
+
+#[test]
+fn attachment_retry_restores_a_dropped_file_after_disconnect() {
+    let (mut two, path, id) = shared_attachment("restore-disconnected");
+    let b = &mut two.sides[1];
+    let file = b.dir.join(&path);
+    std::fs::remove_file(&file).unwrap();
+    assert!(b.store.unname(&path));
+    b.files.want_back(&b.store, &mut b.session, &[path.clone()].into());
+    let conn = b.conn;
+    let out = two.hub.disconnect(conn);
+    b.session.disconnected();
+    for e in b.session.take_events() {
+        b.files.event(&e, &mut b.store, &mut b.session, &mut OsRandom).unwrap();
+    }
+    two.deliver(out);
+    two.sides[1].session.connected();
+    let out = two.hub.connect(conn, &mut OsRandom);
+    two.deliver(out);
+    two.sides[1].files.retry();
+    two.pump();
+    assert_eq!(std::fs::read(file).unwrap(), b"January");
+    assert_eq!(two.sides[1].store.replica.as_ref().unwrap().vault().files()[&path], id);
+}
+
+#[test]
 fn attachment_integrity_a_damaged_cache_cannot_change_the_vault() {
     let (mut two, path, id) = shared_attachment("cache-bitrot");
     let a = &mut two.sides[0];
@@ -1967,7 +2017,22 @@ fn attachment_integrity_cached_old_bytes_never_roll_back_a_remote_update() {
     assert!(!two.worker.blobs.is_marked(ACCOUNT, &unhex(&new)));
 }
 
-#[cfg(unix)]
+#[test]
+fn attachment_integrity_also_checks_files_with_older_dates() {
+    let (mut two, path, id) = shared_attachment("changed-old");
+    let file = two.sides[1].dir.join(&path);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let backdate = || std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+    backdate();
+    two.pump();
+    assert!(two.sides[1].files.held_why().is_none());
+    std::fs::write(&file, b"JanuarZ").unwrap();
+    backdate();
+    two.pump();
+    assert!(two.sides[1].files.held_why().is_some());
+    assert_eq!(two.sides[1].store.replica.as_ref().unwrap().vault().files()[&path], id);
+}
+
 #[test]
 fn attachment_integrity_observes_unchanged_mtime_while_running() {
     let (mut two, path, id) = shared_attachment("changed-live");

@@ -5052,7 +5052,7 @@ impl Carnet {
         if !self.store.blocked_edits.is_empty() {
             self.say = Some("Check the affected files. Carnet paused their external edits.".into());
         } else if !self.store.unavailable.is_empty() {
-            self.say = Some("Some notes aren't available on this Mac. Download or retry to read them.".into());
+            self.say = Some("Some notes aren't available on this device. Download or retry to read them.".into());
         }
     }
 

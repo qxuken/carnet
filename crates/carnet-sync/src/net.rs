@@ -329,14 +329,20 @@ mod tests {
 
     #[test]
     fn a_server_that_is_not_there_is_tried_again_and_the_link_stops() {
-        let link = Link::start("ws://127.0.0.1:9/v1/sync".into(), || {}).unwrap();
+        // Close each attempt before the WebSocket handshake. A fixed
+        // unused port may silently time out under WSL.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}/v1/sync", listener.local_addr().unwrap());
+        let link = Link::start(url, || {}).unwrap();
         let t0 = std::time::Instant::now();
         let mut seen = Vec::new();
-        while t0.elapsed() < Duration::from_secs(5) && seen.is_empty() {
+        while t0.elapsed() < Duration::from_secs(5) && seen.len() < 2 {
+            drop(listener.accept());
             seen.extend(link.poll());
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(matches!(seen.first(), Some(NetEvent::Disconnected(_))), "{seen:?}");
+        assert!(matches!(&seen[..], [NetEvent::Disconnected(_), NetEvent::Disconnected(_), ..]), "{seen:?}");
         drop(link);
     }
 

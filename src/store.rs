@@ -442,9 +442,21 @@ fn replica_dir(notes: &Path) -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?
             .join("carnet")
     };
-    let notes = fs::canonicalize(notes).unwrap_or_else(|_| notes.to_path_buf());
+    Some(replica_location(&data, notes))
+}
+
+fn replica_location(data: &Path, notes: &Path) -> PathBuf {
+    // Keep the same key before the first open creates the folder, and
+    // while it is missing. On Windows even an absolute path can gain a
+    // verbatim prefix when canonicalized.
+    let absolute = std::path::absolute(notes).unwrap_or_else(|_| notes.to_path_buf());
+    let notes = absolute.ancestors().find_map(|parent| {
+        let canonical = fs::canonicalize(parent).ok()?;
+        let rest = absolute.strip_prefix(parent).ok()?;
+        Some(if rest.as_os_str().is_empty() { canonical } else { canonical.join(rest) })
+    }).unwrap_or(absolute);
     let name = format!("{:016x}", carnet_sync::text_hash(&notes.to_string_lossy()));
-    Some(data.join("replica").join(name))
+    data.join("replica").join(name)
 }
 
 const PINS: &str = ".pinned";
@@ -1202,7 +1214,7 @@ impl Store {
         }
         // Changed in another app since it was read (a sync, a pull): that
         // is the version that moves, not ours from before.
-        self.refresh(i);
+        self.try_refresh(i)?;
         fs::create_dir_all(self.inside(self.folder_dir(folder))?)?;
         if let Some(from) = self.notes[i].path.clone() {
             let to = self.inside(self.free_path(&stem_of(&from), None, folder)?)?;
@@ -2658,7 +2670,7 @@ impl Store {
     pub fn recover_synced_copy(&mut self, path: &Path) -> io::Result<usize> {
         let (text, _) = self.recovery_copy(path).ok_or_else(|| io::Error::other("No synced copy is available"))?;
         let folder = path.parent().and_then(|p| p.strip_prefix(&self.dir).ok())
-            .and_then(Path::to_str).ok_or_else(|| io::Error::other("Unknown note folder"))?.to_string();
+            .and_then(Path::to_str).ok_or_else(|| io::Error::other("Unknown note folder"))?.replace('\\', "/");
         if self.is_unavailable(&self.folder_dir(&folder)) {
             return Err(io::Error::other("Download the containing folder first so the recovered copy can be saved"));
         }
@@ -6151,6 +6163,62 @@ mod tests {
         assert!(s.folders.contains(&"home".to_string()));
         assert!(s.rename_folder("home", "attachments").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_move_stops_when_the_external_edit_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Trip.md");
+        fs::write(&path, "# Trip\n\nOriginal").unwrap();
+        let mut store = Store::open_with(root.path().to_owned(), None).unwrap();
+        let folder = store.create_folder("", "Work").unwrap();
+        fs::write(&path, [0xff]).unwrap();
+        assert!(store.move_note(0, &folder).is_err());
+        assert_eq!(store.notes[0].path.as_ref(), Some(&path));
+        assert_eq!(fs::read(path).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn moving_a_note_keeps_its_files_linked_on_disk_and_in_the_editor() {
+        let root = tempfile::tempdir().unwrap();
+        let link = "[Plan](attachments/Plan.pdf)";
+        fs::write(root.path().join("Trip.md"), format!("# Trip\n\n{link}\n")).unwrap();
+        let mut store = Store::open_with(root.path().to_owned(), None).unwrap();
+        store.create_folder("", "Work").unwrap();
+        for (folder, expected) in [("Work", "[Plan](../attachments/Plan.pdf)"), ("", link)] {
+            store.move_note(0, folder).unwrap();
+            let note = &store.notes[0];
+            assert!(note.markdown().contains(expected), "in {folder:?} got {:?}", note.markdown());
+            assert!(fs::read_to_string(note.path.as_ref().unwrap()).unwrap().contains(expected));
+        }
+    }
+
+    #[test]
+    fn the_same_history_is_used_before_creation_and_while_the_folder_is_away() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let dir = PathBuf::from(root.path().file_name().unwrap()).join("notes").join("Work");
+        let first = replica_location(root.path(), &dir);
+        fs::create_dir_all(&dir).unwrap();
+        let normal = replica_location(root.path(), &dir);
+        assert_eq!(first, normal);
+        fs::rename(&dir, root.path().join("away")).unwrap();
+        assert_eq!(replica_location(root.path(), &dir), normal);
+    }
+
+    #[test]
+    fn recovering_a_nested_note_keeps_its_library_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        let sub = dir.join("Work").join("Plans");
+        fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("Trip.md");
+        fs::write(&path, "# Trip\n\nOriginal").unwrap();
+        drop(Store::open(dir.clone()).unwrap());
+        fs::write(&path, [0xff]).unwrap();
+        let mut store = Store::open(dir).unwrap();
+        let copy = store.recover_synced_copy(&path).unwrap();
+        assert_eq!(store.notes[copy].folder, "Work/Plans");
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
     }
 
     #[test]

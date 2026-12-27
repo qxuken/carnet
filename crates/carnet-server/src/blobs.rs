@@ -418,7 +418,11 @@ impl BlobFiles {
 
 /// An absent or unreadable time is never evidence that retention expired.
 pub(crate) fn drop_time(bytes: &[u8]) -> Option<u64> {
-    std::str::from_utf8(bytes).ok()?.trim().parse().ok()
+    // Writers store plain decimal seconds. Other spellings can be a
+    // damaged marker and must leave the file available for recovery.
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    let time: u64 = text.parse().ok()?;
+    (time.to_string() == text).then_some(time)
 }
 
 /// A folder's list of files on the disk: what makes a file moved into it
@@ -597,6 +601,8 @@ impl MemoryBlobs {
 pub const MEMORY_LINKS: &str = "https://blobs.test/";
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
+    // A listing must name the same file that path() will open.
+    if !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) { return None; }
     s.len().is_multiple_of(2).then(|| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect())?
 }
 
@@ -1092,11 +1098,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = BlobFiles::open(dir.path()).unwrap();
         files.keep(b"acct", &[7; 32], b"irreplaceable").unwrap();
-        for damaged in ["", "oops", "18446744073709551616"] {
+        for damaged in ["", "oops", "18446744073709551616", "000000000000000000001", "+1"] {
             fs::write(files.mark_path(b"acct", &[7; 32]), damaged).unwrap();
             assert_eq!(files.sweep(12345), 0);
             assert_eq!(fs::read(files.path(b"acct", &[7; 32])).unwrap(), b"irreplaceable");
         }
+    }
+
+    #[test]
+    fn a_misnamed_file_cannot_confirm_an_upload_under_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = BlobFiles::open(dir.path()).unwrap();
+        let id = [1; 32];
+        let path = files.path(b"a", &id);
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        // A restored name that parses as the id but cannot be fetched at its path.
+        let wrong = path.with_file_name(format!("+1{}", "01".repeat(31)));
+        fs::write(&wrong, [2; 40]).unwrap();
+        let mut worker = Worker::new(FileBlobs::new(files, "https://n.example", Arc::new(Signer::new([0; 32]))));
+        let offer = Job::Offer { conn: 1, account: b"a".to_vec(), ids: vec![id], sizes: vec![40], room: Some(100), writable: true };
+        assert!(matches!(&said(&mut worker, offer)[..], [Carnet::BlobLink { put: true, .. }]));
+        assert!(wrong.exists());
     }
 
     #[test]

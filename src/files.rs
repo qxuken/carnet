@@ -148,19 +148,57 @@ struct Known {
     stored: bool,
     /// Only remembered while running. A copied or restored index must
     /// never count as evidence of the current bytes.
-    checked: Option<(i64, i64)>,
+    checked: Option<Stamp>,
 }
 
-// A local write followed by restoring the old modification date still
-// changes ctime. Elsewhere check once on open and on modification.
-#[cfg(unix)]
-fn stamp(meta: &fs::Metadata) -> (i64, i64) {
-    use std::os::unix::fs::MetadataExt;
-    (meta.ctime(), meta.ctime_nsec())
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stamp {
+    Recent,
+    Stable(i64, i64),
 }
 
-#[cfg(not(unix))]
-fn stamp(_: &fs::Metadata) -> (i64, i64) { (0, 0) }
+// MetadataExt::change_time isn't stable on Windows yet. Ask for the
+// file's attributes alone, so a check doesn't read the whole attachment.
+#[cfg(windows)]
+fn change_time(path: &Path) -> Option<(i64, i64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let file = fs::File::options().access_mode(FILE_READ_ATTRIBUTES).open(path).ok()?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the file stays open and the output is a writable FILE_BASIC_INFO
+    // with the size and alignment required by FileBasicInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo,
+            (&raw mut info).cast(), size_of::<FILE_BASIC_INFO>() as u32)
+    };
+    if ok == 0 || info.ChangeTime <= 0 { return None; }
+    // FILETIME counts 100 ns intervals from 1601.
+    Some((info.ChangeTime / 10_000_000 - 11_644_473_600, info.ChangeTime % 10_000_000 * 100))
+}
+
+// Two writes can land in the same filesystem clock tick, even when
+// timestamps are reported in nanoseconds. Check recently written bytes
+// again after that tick. On Unix ctime also catches a restored mtime.
+fn stamp(_path: &Path, meta: &fs::Metadata) -> Stamp {
+    #[cfg(unix)]
+    let (secs, nanos) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let modified = || {
+        let time = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
+        (time.as_secs() as i64, i64::from(time.subsec_nanos()))
+    };
+    #[cfg(windows)]
+    let (secs, nanos) = change_time(_path).unwrap_or_else(modified);
+    #[cfg(not(any(unix, windows)))]
+    let (secs, nanos) = modified();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    if now.abs_diff(secs) <= 1 { Stamp::Recent } else { Stamp::Stable(secs, nanos) }
+}
 
 fn missing(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -256,6 +294,11 @@ impl FileSync {
                     continue;
                 };
                 let (Ok(size), Ok(modified), Some(id)) = (size.parse(), modified.parse(), unhex(id)) else { continue };
+                // The optional last field names the vault entry a pending
+                // upload may replace. Recheck both ids before publishing.
+                if stored == "0" && let Some(old) = f.next().and_then(unhex) {
+                    p.replacing.insert(path.to_string(), old);
+                }
                 p.index.insert(path.to_string(), Known { size, modified, id, stored: stored == "1", checked: None });
             }
         }
@@ -272,7 +315,10 @@ impl FileSync {
                 self.index
                     .iter()
                     .filter(|(p, _)| !p.contains(['\t', '\n']))
-                    .map(|(p, k)| format!("{p}\t{}\t{}\t{}\t{}\n", k.size, k.modified, hex(&k.id), u8::from(k.stored))),
+                    .map(|(p, k)| {
+                        let pending = self.replacing.get(p).map_or_else(String::new, |old| format!("\t{}", hex(old)));
+                        format!("{p}\t{}\t{}\t{}\t{}{pending}\n", k.size, k.modified, hex(&k.id), u8::from(k.stored))
+                    }),
             )
             .collect();
         let tmp = file.with_extension("tmp");
@@ -299,7 +345,7 @@ impl FileSync {
     pub fn busy(&self) -> bool {
         let now = Instant::now();
         let recent = |at: &Instant| now.duration_since(*at) < RETRY;
-        !self.sending.is_empty() || self.offered.values().any(recent) || !self.reviving.is_empty() || self.asked.values().any(recent)
+        !self.sending.is_empty() || self.offered.values().any(recent) || self.asked.values().any(recent)
     }
 
     /// How many files put in here the server hasn't got yet: offered,
@@ -391,6 +437,7 @@ impl FileSync {
     pub fn retry(&mut self) {
         self.held.clear();
         self.offered.clear();
+        self.asked.clear();
         self.put_went();
     }
 
@@ -489,17 +536,21 @@ impl FileSync {
         let before = self.index.len();
         self.index.retain(|p, _| present.contains(p.as_str()));
         changed_index |= self.index.len() != before;
+        let before = self.replacing.len();
         self.replacing.retain(|p, old| present.contains(p.as_str()) && vault.get(p).and_then(|v| unhex(v)) == Some(*old));
+        changed_index |= self.replacing.len() != before;
         self.conflicts.clear();
         let mut checked_one = false;
         for (rel, path, meta) in &here {
             let size = meta.len();
             let modified = meta.modified().map_or(0, millis);
-            let checked = Some(stamp(meta));
+            let checked = Some(stamp(path, meta));
             let known = self.index.get(rel);
             let remote = || vault.get(rel).and_then(|v| unhex(v));
             if let Some(k) = known.filter(|k| k.size == size && k.modified == modified) {
-                if k.checked == checked || (k.checked.is_none() && checked_one && remote() == Some(k.id)) {
+                if (matches!(k.checked, Some(Stamp::Stable(..))) && k.checked == checked)
+                    || (matches!(k.checked, None | Some(Stamp::Recent)) && checked_one && remote() == Some(k.id))
+                {
                     continue;
                 }
                 checked_one = true;
@@ -569,9 +620,24 @@ impl FileSync {
             session.offer_blobs(offer);
         }
 
-        // In the vault and not here: asked for.
+        // A restored note may only be saved once. Keep asking for its
+        // dropped files on the same schedule as ordinary downloads,
+        // until the file returns or the vault no longer has that drop.
+        let mut wanted = vault;
+        self.reviving.retain(|id, paths| {
+            paths.retain(|path| {
+                if present.contains(path.as_str())
+                    || store.replica.as_ref().and_then(|r| r.vault().dropped_id(path)).and_then(|s| unhex(&s)) != Some(*id)
+                {
+                    return false;
+                }
+                wanted.insert(path.clone(), hex(id));
+                true
+            });
+            !paths.is_empty()
+        });
         self.missing.clear();
-        for (rel, id) in &vault {
+        for (rel, id) in &wanted {
             // One beside a note is the user's, on the device that has it.
             if present.contains(rel.as_str()) || !syncs(rel) {
                 continue;
@@ -607,6 +673,7 @@ impl FileSync {
     /// isn't here: asked for again by the id they had, while the server
     /// still keeps it, and put back when they come.
     pub fn want_back(&mut self, store: &Store, session: &mut Session, paths: &std::collections::BTreeSet<String>) {
+        self.under(session);
         let Some(replica) = store.replica.as_ref() else { return };
         for path in paths {
             if !syncs(path) || store.dir.join(path).exists() {
@@ -617,6 +684,7 @@ impl FileSync {
             if !wanting.contains(path) {
                 wanting.push(path.clone());
             }
+            self.asked.insert(id, Instant::now());
             session.get_blob(id);
         }
     }
@@ -687,18 +755,19 @@ impl FileSync {
                 self.missing.retain(|_, m| m != id);
                 // Brought back: written where it was, and named again.
                 let mut wrote = false;
-                for rel in self.reviving.remove(id).unwrap_or_default().into_iter().filter(|p| syncs(p)) {
-                    if store.replica.as_ref().and_then(|r| r.vault().dropped_id(&rel)).and_then(|s| unhex(&s)) != Some(*id) {
+                for rel in self.reviving.get(id).into_iter().flatten().filter(|p| syncs(p)) {
+                    if store.replica.as_ref().and_then(|r| r.vault().dropped_id(rel)).and_then(|s| unhex(&s)) != Some(*id) {
                         continue;
                     }
-                    let Ok(path) = store.inside(store.dir.join(&rel)) else { continue };
+                    let Ok(path) = store.inside(store.dir.join(rel)) else { continue };
                     if !missing(&path) { continue; }
                     write_received(&path, bytes)?;
                     let meta = fs::metadata(&path)?;
-                    self.index.insert(rel.clone(), Known { size: meta.len(), modified: meta.modified().map_or(0, millis), id: *id, stored: true, checked: Some(stamp(&meta)) });
+                    self.index.insert(rel.clone(), Known { size: meta.len(), modified: meta.modified().map_or(0, millis), id: *id, stored: true, checked: Some(stamp(&path, &meta)) });
                     self.arrived = true;
-                    wrote |= store.set_file(&rel, &hex(id));
+                    wrote |= store.set_file(rel, &hex(id));
                 }
+                self.reviving.remove(id);
 
                 let vault = store.replica.as_ref().map(|r| r.vault().files()).unwrap_or_default();
                 for rel in vault.iter().filter(|(p, v)| unhex(v) == Some(*id) && syncs(p)).map(|(p, _)| p) {
@@ -710,7 +779,7 @@ impl FileSync {
                     }
                     write_received(&path, bytes)?;
                     let meta = fs::metadata(&path)?;
-                    self.index.insert(rel.clone(), Known { size: meta.len(), modified: meta.modified().map_or(0, millis), id: *id, stored: true, checked: Some(stamp(&meta)) });
+                    self.index.insert(rel.clone(), Known { size: meta.len(), modified: meta.modified().map_or(0, millis), id: *id, stored: true, checked: Some(stamp(&path, &meta)) });
                     self.arrived = true;
                 }
                 self.keep();
@@ -727,7 +796,6 @@ impl FileSync {
                 }
                 self.offered.remove(id);
                 self.sending.remove(id);
-                self.reviving.remove(id);
                 Ok(false)
             }
             _ => Ok(false),
