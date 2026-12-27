@@ -278,6 +278,33 @@ fn records_only_backup_reports_external_attachments() {
 }
 
 #[test]
+fn a_partial_sqlite_schema_cannot_be_certified_or_recreated_as_empty() {
+    for (catalog, table) in [(false, "records"), (false, "bases"), (true, "passwords")] {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let mut db = Sharded::open(&data).unwrap();
+        db.add_account(b"a", true).unwrap();
+        db.put(b"a", "note", 1, 0, 1, b"only copy".to_vec()).unwrap();
+        drop(db);
+        fs::create_dir(data.join("blobs")).unwrap();
+        let path = if catalog { Sharded::directory_path(&data) } else { Sharded::account_path(&data, b"a").unwrap() };
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        sql.execute_batch(&format!("ALTER TABLE {table} RENAME TO preserved")).unwrap();
+        assert_eq!(sql.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        drop(sql);
+        let copy = root.path().join("copy");
+        assert!(!backup(&data, &copy).status.success(), "missing {table}");
+        assert!(!verify(&copy).status.success());
+        assert!(Sharded::open(&data).and_then(|db| db.take_blobs(b"a")).is_err());
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        assert!(sql.prepare(&format!("SELECT * FROM {table}")).is_err());
+        if table == "records" {
+            assert_eq!(sql.query_row("SELECT bytes FROM preserved", [], |r| r.get::<_, Vec<u8>>(0)).unwrap(), b"only copy");
+        }
+    }
+}
+
+#[test]
 fn a_valid_but_incomplete_catalog_cannot_hide_a_shard_from_backup() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("source");

@@ -55,7 +55,14 @@ PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 ";
 
-const DIRECTORY: &str = "
+struct Schema {
+    tables: &'static [&'static str],
+    create: &'static str,
+}
+
+const DIRECTORY: Schema = Schema {
+    tables: &["accounts", "invites", "recovery", "passwords", "passkeys"],
+    create: "
 CREATE TABLE IF NOT EXISTS accounts (
     id BLOB PRIMARY KEY,
     owner INTEGER NOT NULL DEFAULT 0,
@@ -86,9 +93,12 @@ CREATE TABLE IF NOT EXISTS passkeys (
     account BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS passkeys_account ON passkeys (account);
-";
+",
+};
 
-const ACCOUNT: &str = "
+const ACCOUNT: Schema = Schema {
+    tables: &["meta", "devices", "rekeys", "records", "bases", "blobs", "removed", "password", "passkeys", "log", "recovery", "rooms"],
+    create: "
 CREATE TABLE IF NOT EXISTS meta (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     seq INTEGER NOT NULL DEFAULT 0,
@@ -176,7 +186,8 @@ CREATE TABLE IF NOT EXISTS recovery (
     created INTEGER NOT NULL DEFAULT (unixepoch()),
     card BLOB NOT NULL DEFAULT x''
 );
-";
+",
+};
 
 /// What each room holds live, kept counted as its records and bases come
 /// and go, set aside or back (schema 9): what [`Storage::live`] and
@@ -293,16 +304,31 @@ fn uint(n: i64) -> u64 {
     n as u64
 }
 
-/// The schema made, or checked: a file from a newer server is not read.
-/// The version it was comes back; it's said to be this one by [`stamp`],
-/// once it is.
-fn prepare(db: &Connection, schema: &str) -> Result<i64, Failed> {
-    db.execute_batch(PRAGMAS).map_err(failed)?;
+/// SQLite's quick_check can pass even when tables are missing. Only
+/// older formats may need new tables. Recreating a current one could
+/// hide the loss of all of an account's records or sign-in details.
+fn check_schema(db: &Connection, schema: &Schema) -> Result<i64, Failed> {
     let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(failed)?;
     if v > VERSION {
         return Err(Failed(format!("a database from a newer carnet-server (schema {v}, this reads {VERSION})")));
     }
-    db.execute_batch(schema).map_err(failed)?;
+    if v == VERSION {
+        let mut query = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").map_err(failed)?;
+        let tables = query.query_map([], |row| row.get::<_, String>(0)).map_err(failed)?
+            .collect::<Result<Vec<_>, _>>().map_err(failed)?;
+        for &name in schema.tables {
+            if !tables.iter().any(|table| table == name) {
+                return Err(Failed(format!("missing {name} table. Restore the complete database before continuing")));
+            }
+        }
+    }
+    Ok(v)
+}
+
+fn prepare(db: &Connection, schema: &Schema) -> Result<i64, Failed> {
+    db.execute_batch(PRAGMAS).map_err(failed)?;
+    let v = check_schema(db, schema)?;
+    db.execute_batch(schema.create).map_err(failed)?;
     Ok(v)
 }
 
@@ -312,7 +338,7 @@ fn stamp(db: &Connection) -> Result<(), Failed> {
 
 /// An account's file made, or brought up to this version.
 fn prepare_account(db: &Connection) -> Result<(), Failed> {
-    let v = prepare(db, ACCOUNT)?;
+    let v = prepare(db, &ACCOUNT)?;
     add_columns(db, ACCOUNT_COLUMNS)?;
     db.execute_batch(ROOMS).map_err(failed)?;
     if v < 9 {
@@ -367,7 +393,7 @@ impl Sharded {
         }
         let directory = Connection::open(&path).map_err(failed)?;
         crate::private::file(&path).map_err(|e| Failed(e.to_string()))?;
-        prepare(&directory, DIRECTORY)?;
+        prepare(&directory, &DIRECTORY)?;
         stamp(&directory)?;
         Ok(Sharded { place: Place::Disk(data.to_path_buf()), directory, open: RefCell::default(), clock: Cell::new(0) })
     }
@@ -376,7 +402,7 @@ impl Sharded {
     /// memory is gone.
     pub fn memory() -> Result<Self, Failed> {
         let directory = Connection::open_in_memory().map_err(failed)?;
-        prepare(&directory, DIRECTORY)?;
+        prepare(&directory, &DIRECTORY)?;
         stamp(&directory)?;
         Ok(Sharded { place: Place::Memory, directory, open: RefCell::default(), clock: Cell::new(0) })
     }
@@ -525,7 +551,7 @@ impl Sharded {
         crate::blobs::sync_dir(to).map_err(io_failed)?;
         crate::private::dir(&to.join("accounts")).map_err(io_failed)?;
         let mut inventory = crate::backup::Inventory::new(!files);
-        let catalog = copy_database(&directory, &Self::directory_path(to))?;
+        let catalog = copy_database(&directory, &Self::directory_path(to), &DIRECTORY)?;
         // Enumerate exactly the accounts in the copy. The live catalog
         // may already have changed by the time the first VACUUM finishes.
         let ids = {
@@ -540,7 +566,7 @@ impl Sharded {
             let name = file_name(id).ok_or_else(|| Failed("invalid account in backup".into()))?;
             let from = data.join("accounts").join(&name);
             let db = read_database(&from)?;
-            let copied = copy_database(&db, &to.join("accounts").join(&name))?;
+            let copied = copy_database(&db, &to.join("accounts").join(&name), &ACCOUNT)?;
             copied.query_row("SELECT seq FROM meta WHERE one = 1", [], |r| r.get::<_, i64>(0)).map_err(failed)?;
             drop(copied);
             inventory.database(to, format!("accounts/{name}"))?;
@@ -596,12 +622,13 @@ fn read_database(path: &Path) -> Result<Connection, Failed> {
 }
 
 /// Open the finished database to check it before declaring success.
-fn copy_database(db: &Connection, path: &Path) -> Result<Connection, Failed> {
+fn copy_database(db: &Connection, path: &Path, schema: &Schema) -> Result<Connection, Failed> {
     let name = path.to_str().ok_or_else(|| Failed("a backup path that is not UTF-8".into()))?;
     let file = crate::private::create().create_new(true).open(path).map_err(io_failed)?;
     db.execute("VACUUM INTO ?1", params![name]).map_err(failed)?;
     file.sync_all().map_err(io_failed)?;
     let copy = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(failed)?;
+    check_schema(&copy, schema).map_err(|e| Failed(format!("{}: {e}", path.display())))?;
     let result: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(failed)?;
     if result != "ok" {
         return Err(Failed(format!("{} failed the SQLite check: {result}", path.display())));
