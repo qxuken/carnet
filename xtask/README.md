@@ -35,7 +35,9 @@ The npm commands in `web/` use the same Rust tasks. Use `--` to pass flags
 through to Vite, svelte-check or Vitest, e.g. `cargo xtask web dev -- --host localhost`.
 See [CONTRIBUTING](../CONTRIBUTING.md) for platform tools,
 browser setup and test services. The runner builds the server with the
-features required by the drill. Set `CARNET_TEST_BINARY` to reuse a particular
+features required by the drill and keeps a private copy for the run so a
+parallel workspace build cannot change it between launches. Set
+`CARNET_TEST_BINARY` to reuse a particular
 server executable. The runner looks for Playwright in the configured Cargo
 target directory's `browser-tests/node_modules`, then in the default
 `target/browser-tests/node_modules` and the existing `NODE_PATH`.
