@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import * as sealed from './sealed';
 import { sync } from './sync.svelte';
 
-vi.mock('../wasm/carnet_web.js', () => ({ is_picture_name: () => false }));
+vi.mock('../wasm/carnet_web.js', () => ({ is_picture_name: () => false, protocol: () => 1, app_version: () => 'test' }));
 vi.mock('./sealed', () => ({ put: vi.fn(), putMany: vi.fn(), get: vi.fn() }));
 vi.mock('./db', () => ({ get: async () => undefined, Newer: class extends Error {} }));
 
@@ -29,7 +29,7 @@ it('downloads unsent work from the open vault even when browser storage stops re
   const click = vi.fn();
   vi.stubGlobal('document', { createElement: () => ({ click }) });
   const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
-  Object.assign(sync, { vault: { ...vault(), unsent_zip: () => zip } });
+  Object.assign(sync, { vault: { ...vault(), unsent: () => [], upload_paths: () => ['attachments/report.pdf'], unsent_zip: () => zip } });
   vi.mocked(sealed.get).mockRejectedValue(new Error('Storage unavailable'));
   await sync.downloadUnsent();
   expect(click).toHaveBeenCalledOnce();
@@ -136,4 +136,39 @@ it('never opens another file from a mismatched offline cache entry', async () =>
   vi.mocked(sealed.get).mockResolvedValue(new Uint8Array([9]));
   await expect(sync.file('attachments/report.pdf')).rejects.toThrow();
   expect(get_picture).toHaveBeenCalledWith('attachments/report.pdf');
+});
+
+it.each(['network', 'server'])('resumes a closed tab’s queued file after a %s outage', async (outage) => {
+  // An acknowledgement could arrive during the scan, before its vault
+  // save. Even if nothing is left in flight, keep the queue entry.
+  const v = { ...vault(), file_id: () => undefined, uploading: () => [], connected: vi.fn(), disconnected: vi.fn() };
+  Object.assign(sync, { vault: v, phase: 'ready' });
+  const flush = vi.spyOn(sync as unknown as { flush(): void }, 'flush').mockImplementation(() => {});
+  vi.mocked(sealed.get).mockImplementation(async (key) => key === 'uploads'
+    ? new TextEncoder().encode('[["attachments/chapter.pdf","id"]]')
+    : new Uint8Array([4]));
+  vi.stubGlobal('WebSocket', class { static OPEN = 1; });
+  vi.stubGlobal('navigator', { onLine: true });
+  vi.stubGlobal('location', { protocol: 'https:', host: 'test.invalid' });
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  vi.useFakeTimers();
+  try {
+    if (outage === 'network') {
+      sync['reconnect']();
+    } else {
+      sync['connect']();
+      sync['ws']!.onclose!(new Event('close') as CloseEvent);
+      vi.advanceTimersByTime(1000);
+    }
+    expect(v.upload).not.toHaveBeenCalled();
+    sync['ws']!.onopen!(new Event('open'));
+    await sync['uploads'].list();
+    expect(v.upload).toHaveBeenCalledWith('attachments/chapter.pdf', new Uint8Array([4]));
+    expect(flush).toHaveBeenCalled();
+    expect(sealed.put).not.toHaveBeenCalled();
+  } finally {
+    Object.assign(sync, { ws: null });
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
 });

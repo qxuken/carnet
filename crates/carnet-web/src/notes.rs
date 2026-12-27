@@ -818,14 +818,21 @@ impl Notes {
         out
     }
 
-    /// Use the verified bytes already waiting to go. A fresh read from
-    /// browser storage can fail or return a different file after removal.
-    pub fn unsent_zip(&self, rooms: &[String]) -> Vec<u8> {
-        let mut files: Vec<_> = self.note_files(rooms).into_iter().map(|(p, t)| (p, t.into_bytes())).collect();
+    /// Paths with verified bytes in memory, including every name for a shared file.
+    pub fn upload_paths(&self) -> Vec<String> {
+        self.uploads.values().flat_map(|(paths, _)| paths.iter().cloned()).collect()
+    }
+
+    /// Include files from closed tabs. Prefer the open vault's verified
+    /// bytes if the shared list still names an older copy.
+    pub fn unsent_zip(&self, rooms: &[String], other: impl Iterator<Item = (String, Vec<u8>)>) -> Vec<u8> {
+        let mut files: BTreeMap<_, _> = other.collect();
         for (paths, bytes) in self.uploads.values() {
             files.extend(paths.iter().map(|p| (p.clone(), bytes.clone())));
         }
-        crate::zip::zip(&files)
+        let mut entries: Vec<_> = self.note_files(rooms).into_iter().map(|(p, t)| (p, t.into_bytes())).collect();
+        entries.extend(files);
+        crate::zip::zip(&entries)
     }
 
     /// The folders, as the vault has them, in the desktop's order.

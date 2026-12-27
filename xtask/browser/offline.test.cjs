@@ -93,6 +93,18 @@ async function run() {
     const recovery = await join('pair', await a.getByLabel('Pairing code', { exact: true }).innerText());
     await offline(recovery, true);
     await recovery.locator('footer .status').filter({ hasText: /Offline/ }).waitFor();
+    // An older worker cached both the host's landing page and the editor
+    // under /. This HTML may also name asset hashes from a previous build.
+    await recovery.evaluate(async () => {
+      const old = await caches.open('carnet-page');
+      await old.put('/', new Response('<h1>Hosted landing page</h1>', {
+        headers: { 'Content-Type': 'text/html' },
+      }));
+    });
+    await recovery.goto(url + '/index.html');
+    assert.equal(await recovery.getByText('Hosted landing page').count(), 0,
+      'Offline navigation served an unrelated page from a previous worker');
+    await recovery.locator('footer .status').filter({ hasText: /Offline/ }).waitFor();
     await click(a, 'New note');
     await a.locator('.cm-content').first().waitFor();
     await a.keyboard.insertText('Train to Exeter');

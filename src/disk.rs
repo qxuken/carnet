@@ -116,6 +116,53 @@ impl Drop for LocalIo {
     }
 }
 
+/// Move a file only if the destination is still free. The file system
+/// must make the decision, even on a share without hard links.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) => Err(io::ErrorKind::Unsupported.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut path = std::path::absolute(path)?;
+        // For long names, obtain a verbatim path without requiring the
+        // destination file to exist or following a link at the final name.
+        if path.as_os_str().encode_wide().count() >= 260
+            && let (Some(dir), Some(name)) = (path.parent(), path.file_name())
+        {
+            path = dir.canonicalize()?.join(name);
+        }
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) { return Err(io::ErrorKind::InvalidInput.into()); }
+        units.push(0);
+        Ok(units)
+    }
+
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both paths are NUL-terminated and live for the call.
+    // Zero flags deliberately omit MOVEFILE_REPLACE_EXISTING.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;

@@ -22,7 +22,7 @@ import * as passkey from './passkey';
 import { AfterQuiet, Coalesced, withCard } from './coalesce';
 import { Shown } from './shown';
 import { type Entry, putFile, Uploads } from './uploads';
-import { Pending, recover, replay } from './pending';
+import { Pending, recover } from './pending';
 import { Tabs } from './tabs';
 import { linkAction, numbered, offlineStatus } from './words';
 import { pastedStem } from './stem';
@@ -98,6 +98,8 @@ const PENDING = 'pending:';
 /// server then (`Sync.flush`).
 const KEEP_EDITS = 250;
 const SAVE_FAILED = 'This browser couldn’t save your latest changes. Keep Carnet open and check the available storage.';
+const EXPORT_FAILED = 'Some attachments couldn’t be read for download. Keep this browser’s copy and check the original files before forgetting it.';
+const CHECK_INCOMPLETE = 'Carnet couldn’t check all unsent changes. Keep this browser’s copy and reload to try again.';
 /// How long typing pauses before the notes are listed again.
 const TYPING_PAUSE = 1000;
 /// A file's sealed bytes, kept here: this, then its id (`picture:`, as
@@ -279,6 +281,7 @@ class Sync {
   /// here it may not have: why, for the page to say, until this browser
   /// is forgotten. Nothing is wiped on the server's word alone.
   removed = $state<string | null>(null);
+  checkingUnsent = $state(false);
   /// Then: how many notes, and files, weren't sent.
   unsentCounts = $state<{ notes: number; files: number }>({ notes: 0, files: 0 });
 
@@ -402,7 +405,18 @@ class Sync {
     if (!this.vault || this.join || this.removed || this.phase !== 'ready') return;
     if (this.ws?.readyState === WebSocket.OPEN) return;
     clearTimeout(this.retryTimer);
-    this.connect();
+    this.connect(true);
+  }
+
+  private resumeSharedUploads() {
+    // Another tab may have attached a file while offline and closed.
+    // Its note merges through the vault, but the upload queue is separate.
+    const v = this.vault;
+    void this.resumeUploads('reconnect').then(() => {
+      if (this.vault === v && !this.removed) this.flush();
+    }).catch((e) => {
+      if (this.vault === v && e instanceof db.Newer) this.halt(e.message);
+    });
   }
 
   /// What this browser keeps, opened, and the socket.
@@ -426,18 +440,19 @@ class Sync {
     this.vault = Vault.open(location.origin, me, await myName(), state);
     this.account = this.vault.account();
     this.unsent = readList(await sealed.get(UNSENT));
-    await this.recoverTyped();
+    await this.recoverTyped('open');
   }
 
   /// A tab id separates live editors. Older Carnet drafts have no id.
   /// Replay and removal share the snapshot transaction, so another
   /// crash cannot replay a recovered note under a second new key.
-  private async recoverTyped() {
+  private async recoverTyped(when: 'open' | 'removal') {
     const v = this.vault;
     if (!v) return;
     const groups = new Map<string, string[]>();
+    const staged = new Set(this.consumed);
     for (const name of await db.keys()) {
-      if (!name.startsWith(PENDING)) continue;
+      if (!name.startsWith(PENDING) || name.startsWith(this.draftPrefix) || staged.has(name)) continue;
       const prefix = name.slice(0, name.lastIndexOf(':') + 1);
       const keys = groups.get(prefix) ?? [];
       keys.push(name.slice(prefix.length));
@@ -447,16 +462,21 @@ class Sync {
     for (const [prefix, keys] of groups) {
       if (!await this.tabs.abandoned(prefix.slice(PENDING.length, -1))) continue;
       const placed = await recover(keys, v, {
-        read: (key) => sealed.get(prefix + key),
+        read: async (key) => {
+          const bytes = await sealed.get(prefix + key);
+          if (this.vault !== v) throw new Error('not open');
+          return bytes;
+        },
         save: (done) => {
           this.consumed.push(...done.map((k) => prefix + k));
-          return this.keepVault(v);
+          // On removal the caller is already saving under the vault lock.
+          return when === 'removal' ? Promise.resolve(true) : this.keepVault(v);
         },
       });
       if (this.vault !== v) return;
       for (const [key, made] of placed) recovered.set(key, made);
     }
-    this.recovered = recovered;
+    if (when === 'open') this.recovered = recovered;
   }
 
   /// Check the marker under the writer lock even if a notification
@@ -490,7 +510,7 @@ class Sync {
   /// Files put in here before a reload and not yet sent: sent again.
   /// Those not on their way after all (sent before the reload, its word
   /// lost) are forgotten from the list.
-  private async resumeUploads() {
+  private async resumeUploads(when: 'open' | 'reconnect' = 'open') {
     const v = this.vault;
     if (!v) return;
     try {
@@ -513,16 +533,16 @@ class Sync {
           }
         },
         (path, bytes) => {
-          if (this.vault !== v) throw new Error('not open');
+          if (this.vault !== v || this.removed) throw new Error('not open');
           return v.upload(path, bytes);
         },
-        () => {
+        when === 'reconnect' ? undefined : () => {
           if (this.vault !== v) throw new Error('not open');
           return v.uploading();
         },
       );
     } catch (e) {
-      if (this.vault !== v) return;
+      if (this.vault !== v || this.removed) return;
       if (e instanceof db.Newer) throw e;
       // A refused cleanup write leaves the old list intact. Keep the
       // notes usable and reconnect so any readable files can still go.
@@ -744,7 +764,7 @@ class Sync {
     return key;
   }
 
-  private connect() {
+  private connect(retrying = false) {
     if (this.removed || (!this.join && !this.vault)) return;
     if (!this.join && !navigator.onLine) {
       this.wentOffline();
@@ -763,6 +783,9 @@ class Sync {
       this.wait = 1000;
       this.updateSoon = null;
       this.vault?.connected();
+      // A server outage can end without an 'online' event. Read the
+      // queue once a retry connects, never on each failed attempt.
+      if (retrying && this.vault) this.resumeSharedUploads();
     };
     ws.onmessage = (e) => {
       if (this.ws === ws && e.data instanceof ArrayBuffer) this.frame(new Uint8Array(e.data));
@@ -785,7 +808,7 @@ class Sync {
       this.status = offlineStatus(navigator.onLine);
       clearTimeout(this.retryTimer);
       if (!navigator.onLine || !this.vault) return;
-      this.retryTimer = setTimeout(() => this.connect(), this.wait);
+      this.retryTimer = setTimeout(() => this.connect(true), this.wait);
       this.wait = Math.min(this.wait * 2, 60_000);
     };
   }
@@ -1622,9 +1645,21 @@ class Sync {
     // what's kept then never holds an edit they don't know was made.
     while (this.pending.busy()) await this.pending.settled();
     if (this.vault !== v) return false;
+    if (this.removed) {
+      // The merge may have deleted a note still awaiting its first save
+      // here. Rescue its words under a fresh key.
+      this.finishDrafts(v);
+      // Only Web Locks distinguish a crashed tab's last journal from
+      // another editor's live work.
+      if (navigator.locks) await this.recoverTyped('removal');
+      if (this.vault !== v) return false;
+    }
     // Both taken now: the vault may be gone by the time the first is kept.
     // And the notes' versions with words kept apart, as they are in it.
     const state = v.save();
+    // Removal can replay more drafts while this snapshot is sealing.
+    // Consume only those already present in the captured state.
+    const consumed = this.consumed.slice();
     const versions = this.pending.checkpoint((k) => v.source(k)?.[1] as string | undefined);
     const edits = this.edits;
     const release = () => {
@@ -1643,10 +1678,10 @@ class Sync {
       }
       if (this.vault !== v) return false;
       this.revision = await sealed.snapshot(state, this.revision, () => [
-        ...this.consumed,
+        ...consumed,
         ...this.pending.included(versions).map((key) => this.draftPrefix + key),
       ]);
-      this.consumed = [];
+      this.consumed.splice(0, consumed.length);
       this.tabs.changed();
       if (this.vault !== v) return false;
       this.pending.kept(versions);
@@ -1719,6 +1754,10 @@ class Sync {
     await this.leave(null);
   }
 
+  private finishDrafts(v: Vault) {
+    this.consumed.push(...this.pending.finish(v).map((key) => this.draftPrefix + key));
+  }
+
   /// A clean tab cannot tell whether another has edits in flight. A
   /// remote removal alone must never delete the shared database.
   private async turnedAway(why: string, deleting: boolean) {
@@ -1730,22 +1769,70 @@ class Sync {
     ws?.close();
     // Close the editor first so its last half-second of typing reaches
     // the vault. A draft it couldn't send still belongs in the download.
+    this.error = null;
     this.removed = why;
-    await tick();
-    if (this.vault !== v) return;
-    for (const [key, made] of replay(this.pending.drafts(), v)) {
-      const source = this.source(made);
-      if (source && made === key) this.pending.sent(key, source[1], source[0]);
+    this.checkingUnsent = true;
+    // A suspended tab can hold a lock. Don't leave the screen stuck if
+    // we cannot finish checking, or imply that nothing is waiting.
+    const timeout = setTimeout(() => {
+      if (this.vault !== v) return;
+      this.error = CHECK_INCOMPLETE;
+      this.checkingUnsent = false;
+    }, 15_000);
+    try {
+      await this.checkUnsent(v);
+    } catch {
+      if (this.vault === v) this.error = CHECK_INCOMPLETE;
+    } finally {
+      clearTimeout(timeout);
+      if (this.vault === v) this.checkingUnsent = false;
     }
+  }
+
+  private async checkUnsent(v: Vault) {
+    await tick();
+    await this.pending.settled();
+    if (this.vault !== v) return;
+    // Keep the download usable even if reading the shared snapshot fails.
+    this.finishDrafts(v);
     await this.keepNow();
-    if (this.vault === v) this.unsentCounts = { notes: v.unsent_notes_count(this.unsent), files: v.files_waiting() };
+    if (this.vault !== v) return;
+    // A closed tab can leave files in the browser's queue that this
+    // page has never offered. The download needs every path, too.
+    const list = await this.uploads.list().catch(() => null);
+    if (this.vault !== v) return;
+    if (this.error === CHECK_INCOMPLETE) this.error = null;
+    if (!list) this.error = EXPORT_FAILED;
+    // A failed storage read can stop keepNow before it counts the edits.
+    const rooms = v.unsent(this.unsent);
+    this.unsentCounts = { notes: v.unsent_notes_count(rooms), files: list?.length ?? v.files_waiting() };
   }
 
   /// The notes and files not sent, as one ZIP file, downloaded.
-  downloadUnsent() {
+  async downloadUnsent() {
     const v = this.vault;
     if (!v) return;
-    const zip = v.unsent_zip(this.unsent);
+    const paths: string[] = [];
+    const files: Uint8Array[] = [];
+    const list = await this.uploads.list().catch(() => null);
+    if (this.vault !== v) return;
+    // The ZIP includes the open vault's uploads even if storage fails.
+    // Only fetch paths left by other tabs from the shared queue.
+    const local = new Set(v.upload_paths());
+    let incomplete = !list;
+    for (const [path, id] of list ?? []) {
+      if (local.has(path)) continue;
+      const bytes = await sealed.get(FILE + id).catch(() => null);
+      if (this.vault !== v) return;
+      if (bytes && v.upload_id(bytes) === id) {
+        paths.push(path);
+        files.push(bytes);
+      } else incomplete = true;
+    }
+    this.error = incomplete ? EXPORT_FAILED : null;
+    const rooms = v.unsent(this.unsent);
+    if (!local.size && !paths.length && !v.unsent_notes_count(rooms)) return;
+    const zip = v.unsent_zip(rooms, paths, files);
     const url = URL.createObjectURL(new Blob([new Uint8Array(zip)], { type: 'application/zip' }));
     const a = document.createElement('a');
     a.href = url;
@@ -1756,7 +1843,7 @@ class Sync {
 
   /// Removed, and what wasn't sent dealt with: this browser forgotten.
   forgetRemoved() {
-    void this.leave(this.removed);
+    if (!this.checkingUnsent) void this.leave(this.removed);
   }
 
   /// The vault let go of, its keys wiped from the wasm's memory.

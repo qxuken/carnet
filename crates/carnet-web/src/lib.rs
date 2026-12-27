@@ -435,9 +435,14 @@ impl Vault {
         self.notes.note_files(&rooms).len() as u32
     }
 
-    /// Unsent notes and pending attachments for a removed browser.
-    pub fn unsent_zip(&self, rooms: Vec<String>) -> Vec<u8> {
-        self.notes.unsent_zip(&rooms)
+    pub fn upload_paths(&self) -> Vec<String> {
+        self.notes.upload_paths()
+    }
+
+    /// Export unsent notes and uploads along with files from other tabs.
+    pub fn unsent_zip(&self, rooms: Vec<String>, file_paths: Vec<String>, file_bytes: js_sys::Array) -> Vec<u8> {
+        let other = file_paths.into_iter().zip(file_bytes.iter()).map(|(path, bytes)| (path, js_sys::Uint8Array::new(&bytes).to_vec()));
+        self.notes.unsent_zip(&rooms, other)
     }
 
     pub fn html(&self, key: &str) -> String {

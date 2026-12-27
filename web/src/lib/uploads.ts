@@ -85,7 +85,9 @@ export class Uploads {
   /// entries safe to forget, including files already in the saved vault.
   /// A missing or damaged pending file returns undefined so its entry
   /// stays protected from pruning. Keep active uploads by their new id.
-  resume(bytes: (id: string, path: string) => Promise<Uint8Array | null | undefined>, upload: (path: string, bytes: Uint8Array) => string | undefined, going: () => string[]): Promise<Entry[]> {
+  /// On reconnect the live vault can have acknowledgements not yet
+  /// saved. Omit `going` then to leave cleanup to the save transaction.
+  resume(bytes: (id: string, path: string) => Promise<Uint8Array | null | undefined>, upload: (path: string, bytes: Uint8Array) => string | undefined, going?: () => string[]): Promise<Entry[]> {
     return this.change(async (list) => {
       const handed: Entry[] = [];
       const unreadable = new Set<string>();
@@ -99,6 +101,7 @@ export class Uploads {
         const as = b ? upload(path, b) : undefined;
         if (as) handed.push([path, as]);
       }
+      if (!going) return null;
       const on = new Set(going());
       const now = handed.filter(([, id]) => on.has(id) || unreadable.has(id));
       return now.length === list.length && now.every(([p, i], n) => p === list[n][0] && i === list[n][1]) ? null : now;

@@ -1289,11 +1289,17 @@ fn the_offline_download_keeps_each_path_and_the_latest_pending_bytes() {
     web.upload("attachments/a.pdf", b"replaced file".to_vec()).unwrap();
     web.upload("attachments/a.pdf", b"new ticket".to_vec()).unwrap();
     web.upload("attachments/b.pdf", b"new ticket".to_vec()).unwrap();
-    let zip = web.unsent_zip(&web.unsent(&[]));
+    assert_eq!(web.upload_paths().len(), 2);
+    let other = [
+        ("attachments/a.pdf".into(), b"replaced file".to_vec()),
+        ("attachments/c.pdf".into(), b"other tab".to_vec()),
+    ];
+    let zip = web.unsent_zip(&web.unsent(&[]), other.into_iter());
     let includes = |entry: &[u8]| zip.windows(entry.len()).any(|w| w == entry);
     assert!(includes(b"Packing.md# Packing\n\nRemember the tickets"));
     assert!(includes(b"attachments/a.pdfnew ticket"));
     assert!(includes(b"attachments/b.pdfnew ticket"));
+    assert!(includes(b"attachments/c.pdfother tab"));
     assert!(!includes(b"replaced file"));
 }
 

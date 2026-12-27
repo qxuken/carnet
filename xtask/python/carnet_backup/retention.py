@@ -9,11 +9,11 @@ import stat
 import uuid
 
 
-_GENERATION = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}")
+GENERATION = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}")
 
 
-def _stamp(name):
-    if not _GENERATION.fullmatch(name):
+def generation_time(name: str) -> datetime:
+    if not GENERATION.fullmatch(name):
         raise ValueError("Invalid backup generation")
     return datetime.strptime(name.split("-")[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
 
@@ -26,10 +26,10 @@ def plan(current: str, earlier: list[str], keep: int, days: int) -> list[str]:
     """
     if keep < 2 or days < 1:
         raise ValueError("Retention requires at least two generations and one day")
-    latest = _stamp(current)
+    latest = generation_time(current)
     if latest > datetime.now(timezone.utc):
         raise ValueError("Cannot rotate with last-good dated in the future")
-    copies = sorted((stamp, name) for name in set(earlier) if (stamp := _stamp(name)) < latest)
+    copies = sorted((stamp, name) for name in set(earlier) if (stamp := generation_time(name)) < latest)
     if len(copies) < keep:
         return []
     boundary = copies[-(keep - 1)][0]  # last-good itself counts toward keep
@@ -68,16 +68,16 @@ def rotate(repo: Path, verified: set[str], keep: int, days: int, apply: bool,
     current = read_archive(repo)
     if current["generation"] not in verified:
         raise ValueError("Cannot rotate without off-site verification of last-good")
-    latest = _stamp(current["generation"])
+    latest = generation_time(current["generation"])
 
     # Verify every candidate and fallback before making any changes.
     earlier = {}
     for entry in repo.iterdir():
         name = entry.name
-        if name not in verified or not _GENERATION.fullmatch(name):
+        if name not in verified or not GENERATION.fullmatch(name):
             continue
         before = entry.lstat()
-        if not stat.S_ISDIR(before.st_mode) or _stamp(name) >= latest:
+        if not stat.S_ISDIR(before.st_mode) or generation_time(name) >= latest:
             continue
         if read_archive(repo, name)["source"] != current["source"]:
             raise ValueError("Cannot rotate across different backup sources")

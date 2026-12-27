@@ -14,6 +14,8 @@ use std::time::Duration;
 
 #[derive(Subcommand)]
 pub enum Task {
+    /// Check that the current release tag still points to the tested commit.
+    CheckTag,
     /// Reuse a recent green PR run only for the identical merge.
     TestedTree {
         workflow: String,
@@ -51,6 +53,12 @@ fn run_id(s: &str) -> Result<u64, String> {
 pub fn run(task: Task) -> Result<()> {
     let repo = env::var("GITHUB_REPOSITORY")?;
     match task {
+        Task::CheckTag => check_tag(
+            &Gh,
+            &repo,
+            &env::var("GITHUB_REF_NAME")?,
+            &env::var("GITHUB_SHA")?,
+        ),
         Task::TestedTree { workflow, paths } => {
             // Reuse is only an optimization. If the comparison cannot be
             // made, leave the output unset and let the normal jobs run.
@@ -81,6 +89,25 @@ pub fn run(task: Task) -> Result<()> {
             append("GITHUB_OUTPUT", &format!("run_id={id}"))
         }
     }
+}
+
+// The tag can move after both builds started. Resolve the live reference,
+// including annotated tags, immediately before each release write.
+fn check_tag(api: &impl Api, repo: &str, tag: &str, expected: &str) -> Result<()> {
+    let mut object = api.request(&[&format!("repos/{repo}/git/ref/tags/{tag}")])?;
+    let mut visited = std::collections::HashSet::new();
+    while object["object"]["type"] == "tag" {
+        let sha = object["object"]["sha"]
+            .as_str()
+            .context("missing tag SHA")?;
+        ensure!(visited.insert(sha.to_owned()), "cyclic release tag");
+        object = api.request(&[&format!("repos/{repo}/git/tags/{sha}")])?;
+    }
+    ensure!(
+        object["object"]["type"] == "commit" && object["object"]["sha"] == expected,
+        "The release tag moved. Refusing to upload packages."
+    );
+    Ok(())
 }
 
 fn append(variable: &str, line: &str) -> Result<()> {

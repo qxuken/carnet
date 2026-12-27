@@ -11,6 +11,20 @@ use flate2::{Compression, write::GzEncoder};
 use tar::{Builder, EntryType, Header};
 use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
+/// Archive path, checkout-relative source (None for the compiled app),
+/// and permissions. Packaging and release verification share this list.
+pub(super) const LINUX_FILES: [(&str, Option<&str>, u32); 5] = [
+    ("carnet", None, 0o755),
+    (
+        "carnet.desktop",
+        Some("packaging/linux/carnet.desktop"),
+        0o644,
+    ),
+    ("carnet.png", Some("assets/icon/carnet-256.png"), 0o644),
+    ("carnet.svg", Some("assets/icon/carnet.svg"), 0o644),
+    ("install.sh", Some("packaging/linux/install.sh"), 0o755),
+];
+
 /// Write the five files in the Linux distribution under one named directory.
 /// Set the installer and binary modes explicitly even on a Windows checkout.
 pub fn linux(root: &Path, binary: &Path, base: &str, output: impl Write) -> Result<()> {
@@ -18,17 +32,8 @@ pub fn linux(root: &Path, binary: &Path, base: &str, output: impl Write) -> Resu
     let mut dir = header(0o755, 0);
     dir.set_entry_type(EntryType::Directory);
     tar.append_data(&mut dir, format!("{base}/"), io::empty())?;
-    for (name, source, mode) in [
-        ("carnet", binary.to_owned(), 0o755),
-        (
-            "carnet.desktop",
-            root.join("packaging/linux/carnet.desktop"),
-            0o644,
-        ),
-        ("carnet.png", root.join("assets/icon/carnet-256.png"), 0o644),
-        ("carnet.svg", root.join("assets/icon/carnet.svg"), 0o644),
-        ("install.sh", root.join("packaging/linux/install.sh"), 0o755),
-    ] {
+    for (name, source, mode) in LINUX_FILES {
+        let source = source.map_or_else(|| binary.to_owned(), |path| root.join(path));
         let path = format!("{base}/{name}");
         // Pulling .gitattributes doesn't refresh unchanged files in an
         // existing Windows checkout. A CR in the shebang breaks exec.

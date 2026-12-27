@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from urllib.parse import unquote, urlsplit
 
-from .retention import plan, rotate
+from .retention import GENERATION, generation_time, plan, rotate
 
 _READY = "carnet-ready-v1"
 _PENDING = "carnet-upload-v1"
@@ -76,11 +76,12 @@ def snapshots(generation=None):
         # have ambiguous tags. Never guess between two matches.
         if generation is not None and generation not in tags:
             continue
-        names = [t for t in tags if re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}", t)]
+        names = [t for t in tags if GENERATION.fullmatch(t)]
         sums = [t for t in tags if _HEX.fullmatch(t)]
         if (len(names) != 1 or len(sums) != 1 or names[0] in items or _READY not in tags
                 or not _HEX.fullmatch(row["id"]) or not _HEX.fullmatch(row["tree"])):
             raise ValueError("Ambiguous or invalid off-site snapshot")
+        generation_time(names[0])  # Reject impossible dates before choosing the latest.
         items[names[0]] = Snapshot(row["id"], row["tree"], names[0], sums[0])
     return items
 
@@ -91,7 +92,8 @@ def select(generation):
         raise ValueError("No verified off-site Carnet snapshots")
     if generation is None:
         generation = max(items)
-        if sum(n[:16] == generation[:16] for n in items) > 1:
+        latest = generation_time(generation)
+        if sum(generation_time(n) == latest for n in items) > 1:
             raise ValueError("Tied off-site timestamps. Select --generation explicitly")
     if generation not in items:
         raise ValueError("Requested generation is not verified off-site")
@@ -115,7 +117,7 @@ def publish(root, info, checksum, verify, previous):
         with tempfile.TemporaryDirectory(dir=root.parent) as temp:
             if fetch(known[max(known)], Path(temp), verify) != previous:
                 raise ValueError("Off-site last-good does not match the local archive")
-    if known and name[:16] <= max(known)[:16]:
+    if known and generation_time(name) <= generation_time(max(known)):
         raise ValueError("Cannot advance off-site backup to an earlier or tied generation")
     output = _run("backup", "--force", "--tag", f"{_PENDING},{name},{checksum}", ".", cwd=root)
     summary = json.loads(output.splitlines()[-1])

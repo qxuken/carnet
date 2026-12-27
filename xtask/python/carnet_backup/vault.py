@@ -20,10 +20,10 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from .offsite import _bucket
+from .retention import GENERATION, generation_time
 from .s3 import _Bucket, _key
 
 _CHUNK = 16 * 1024 * 1024
-_GENERATION = r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}"
 _MEMBER = re.compile(r"manifest\.json|manifest\.sha256|postgres\.dump|objects/[a-f0-9]{64}|server-keys/(?:opaque|links)\.key")
 
 
@@ -207,8 +207,9 @@ def retrieve(repo, args, verify, promote):
     recover = args.action == "unseal"
     minimum = None if recover else datetime.now(timezone.utc) + timedelta(days=args.days)
     pin = json.loads(args.receipt.read_bytes())
-    _require(re.fullmatch(_GENERATION + r"/[a-f0-9]{32}/index", pin["name"]), "Invalid vault receipt")
+    _require(re.fullmatch(GENERATION.pattern + r"/[a-f0-9]{32}/index", pin["name"]), "Invalid vault receipt")
     generation = pin["name"].split("/")[0]
+    generation_time(generation)
     base = pin["name"].rsplit("/", 1)[0]
     index = json.loads(_read(bucket, pin, minimum))
     _require(index["format"] == 1 and index["parts"], "Incomplete vault index")

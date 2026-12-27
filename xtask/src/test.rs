@@ -124,6 +124,31 @@ pub fn command(task: Task, runner: &Path) -> Result<Command> {
     Ok(command)
 }
 
+/// A drill launches the server repeatedly. Another Cargo invocation can
+/// replace the shared executable with a different set of features between
+/// launches. Keep one private copy until the whole drill has finished.
+fn pin_server(child: &mut Command) -> Result<Option<tempfile::TempDir>> {
+    let Some(binary) = child.get_envs().find_map(|(k, v)| {
+        if k == "CARNET_TEST_BINARY" {
+            v.map(PathBuf::from)
+        } else {
+            None
+        }
+    }) else {
+        return Ok(None);
+    };
+    // Stay on the build volume, since the system temp directory may be noexec.
+    let dir = tempfile::Builder::new()
+        .prefix(".carnet-drill-")
+        .tempdir_in(binary.parent().context("missing server build directory")?)?;
+    let copy = dir
+        .path()
+        .join(binary.file_name().context("missing server name")?);
+    std::fs::copy(&binary, &copy).context("copying the server for the recovery drill")?;
+    child.env("CARNET_TEST_BINARY", copy);
+    Ok(Some(dir))
+}
+
 pub fn run(task: Task) -> Result<()> {
     // The fixtures deliberately use --pull=never. Fail once before compiling
     // or creating any services, with the same prerequisites as the CI job.
@@ -170,12 +195,41 @@ pub fn run(task: Task) -> Result<()> {
             }
         }
     }
-    handoff(command(task, &env::current_exe()?)?)
+    let mut child = command(task, &env::current_exe()?)?;
+    // Explicit overrides can be installed in a read-only directory.
+    if env::var_os("CARNET_TEST_BINARY").is_none()
+        && let Some(_server) = pin_server(&mut child)?
+    {
+        return child.run();
+    }
+    handoff(child)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parallel_build_cannot_change_the_server_mid_drill() -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let binary = target.path().join("custom server.exe");
+        std::fs::write(&binary, b"postgres,s3")?;
+        let mut child = Command::new("python3");
+        assert!(pin_server(&mut child)?.is_none());
+        child.env("CARNET_TEST_BINARY", &binary);
+        let guard = pin_server(&mut child)?.unwrap();
+        let copy = guard.path().join(binary.file_name().unwrap());
+        assert!(
+            child
+                .get_envs()
+                .any(|(k, v)| k == "CARNET_TEST_BINARY" && v == Some(copy.as_os_str()))
+        );
+        std::fs::write(binary, b"sqlite")?;
+        assert_eq!(std::fs::read(&copy)?, b"postgres,s3");
+        drop(guard);
+        assert!(!copy.exists());
+        Ok(())
+    }
 
     #[test]
     fn lightweight_suites_need_neither_a_server_nor_an_app_checkout() {
