@@ -91,7 +91,7 @@ pub(crate) fn client_config(trusted: &[Vec<u8>]) -> Arc<rustls::ClientConfig> {
         // then fails to verify, which says so.
         let _ = roots.add(rustls::pki_types::CertificateDer::from(der.clone()));
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
         .with_safe_default_protocol_versions()
         .expect("ring offers TLS 1.2 and 1.3")
         .with_root_certificates(roots)
@@ -275,7 +275,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let der = cert.cert.der().to_vec();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let config = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

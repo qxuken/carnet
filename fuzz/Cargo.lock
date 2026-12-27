@@ -325,6 +325,7 @@ dependencies = [
  "loro-protocol",
  "opaque-ke",
  "rand_core 0.10.1",
+ "rustls",
  "sha2",
  "spake2",
  "zeroize",

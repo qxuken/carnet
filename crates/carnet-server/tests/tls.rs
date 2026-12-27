@@ -19,7 +19,7 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, Extend
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_tungstenite::tungstenite::Message;
 
 fn temp(name: &str) -> PathBuf {
@@ -90,7 +90,7 @@ impl Certs {
     fn client(&self, cert: Option<&(CertificateDer<'static>, KeyPair)>) -> tokio_rustls::TlsConnector {
         let mut roots = RootCertStore::empty();
         roots.add(self.origin_ca.clone()).unwrap();
-        let b = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots);
+        let b = ClientConfig::builder_with_provider(carnet_sync::tls_provider()).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots);
         let config = match cert {
             Some((c, k)) => b.with_client_auth_cert(vec![c.clone()], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(k.serialize_der()))).unwrap(),
             None => b.with_no_client_auth(),

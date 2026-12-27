@@ -49,7 +49,7 @@ impl Tls {
             pem::Error::NoItemsFound => bad(key, &"no private key in it"),
             e => bad(key, &e),
         })?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = carnet_sync::tls_provider();
         let builder = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(io::Error::other)?;
         let builder = match client_ca {
             Some(ca) => {

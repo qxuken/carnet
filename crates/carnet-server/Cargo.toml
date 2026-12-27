@@ -10,7 +10,7 @@ description = "Carnet's sync server: it orders, stores and relays sealed records
 # device's session: the network and the disk are drivers around it, and
 # the simulation in tests/ drives it with neither (docs/SYNC.md §6).
 [dependencies]
-carnet-sync = { path = "../carnet-sync" }
+carnet-sync = { path = "../carnet-sync", features = ["tls"] }
 loro-protocol = "=0.3.0"
 # The binary: one file of SQLite (WAL) for everything, axum for HTTP and
 # the WebSocket, tokio under both.
