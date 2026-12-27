@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "carnet"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "apple-native-keyring-store",
  "arboard",
@@ -739,14 +739,14 @@ dependencies = [
 
 [[package]]
 name = "carnet-core"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "carnet-server"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "axum",
  "carnet-sync",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "carnet-sync"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "aes-gcm",
  "argon2",
