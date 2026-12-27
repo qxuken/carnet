@@ -8,11 +8,11 @@ vi.mock('./sealed', () => ({
   put: vi.fn(), get: vi.fn(), drop: vi.fn(),
   snapshot: (bytes: Uint8Array) => sealed.put('state', bytes),
 }));
-vi.mock('./db', () => ({ get: async () => undefined, delMany: vi.fn(), destroy: vi.fn(), Newer: class extends Error {} }));
+vi.mock('./db', () => ({ get: vi.fn(), delMany: vi.fn(), destroy: vi.fn(), Newer: class extends Error {} }));
 
 afterEach(async () => {
   await sync.pending.forget();
-  Object.assign(sync, { vault: null, unsent: [], removed: null, error: null });
+  Object.assign(sync, { vault: null, unsent: [], removed: null, error: null, revision: undefined });
   vi.resetAllMocks();
 });
 
@@ -244,4 +244,83 @@ it('a clean tab never erases shared storage on remote removal', async () => {
   await sync['turnedAway']('Removed', false);
   expect(db.destroy).not.toHaveBeenCalled();
   expect(sync.removed).toBe('Removed');
+});
+
+it('consumes the old draft with its replacement when a phone deletes the original before removal', async () => {
+  let words = '';
+  const vault = {
+    unsent: () => ['copy'], unsent_notes_count: () => 1, files_waiting: () => 0,
+    save: () => new TextEncoder().encode(words), identity: () => new Uint8Array(),
+    source: (key: string) => key === 'copy' ? [words, 'v1'] : undefined,
+    create: () => 'copy',
+    edit: (_key: string, _base: string, md: string) => {
+      words = md;
+      return [words, 'v1'];
+    },
+  };
+  Object.assign(sync, { vault });
+  sync.pending.typed('gone', 'old', 'Last paragraph', null);
+  const saved: [string, string[]][] = [];
+  // An earlier snapshot is still sealing when the draft is replayed.
+  let resume!: () => void;
+  const slow = new Promise<void>((resolve) => { resume = resolve; });
+  const snapshot = vi.spyOn(sealed, 'snapshot').mockImplementation(async (bytes, _, remove) => {
+    if (!bytes.length) await slow;
+    saved.push([new TextDecoder().decode(bytes), remove()]);
+    const revision = String(saved.length);
+    if (saved.length === 1) vi.mocked(db.get).mockResolvedValueOnce(revision);
+    return revision;
+  });
+  try {
+    const saving = sync.keepNow();
+    await vi.waitFor(() => expect(snapshot).toHaveBeenCalledOnce());
+    const removed = sync['turnedAway']('Removed', false);
+    await vi.waitFor(() => expect(words).toBe('Last paragraph'));
+    resume();
+    await Promise.all([saving, removed]);
+    expect(saved).toEqual([['', []], ['Last paragraph', [sync['draftPrefix'] + 'gone']]]);
+    expect(sync.pending.keys()).toEqual([]);
+  } finally {
+    resume();
+    snapshot.mockRestore();
+  }
+});
+
+it('offers and exports an offline file from another tab after that tab has closed', async () => {
+  const unsent_zip = vi.fn(() => new Uint8Array());
+  Object.assign(sync, { vault: {
+    unsent: () => [], unsent_notes_count: () => 0, files_waiting: () => 0, uploading: () => [],
+    save: () => new Uint8Array(), identity: () => new Uint8Array(), upload_id: () => 'id', unsent_zip,
+  } });
+  const bytes = new Uint8Array([1, 2, 3]);
+  vi.mocked(sealed.get).mockImplementation(async (name) => name === 'uploads'
+    ? new TextEncoder().encode('[["attachments/notes.pdf","id"]]')
+    : name === 'picture:id' ? bytes : null);
+  vi.stubGlobal('document', { createElement: () => ({ click: vi.fn() }) });
+  try {
+    await sync['turnedAway']('Removed', false);
+    expect(sync.unsentCounts.files).toBe(1);
+    await sync.downloadUnsent();
+    expect(unsent_zip).toHaveBeenCalledWith([], ['attachments/notes.pdf'], [bytes]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('warns when a queued attachment is damaged and still exports the unsent notes', async () => {
+  const unsent_zip = vi.fn(() => new Uint8Array());
+  Object.assign(sync, { vault: {
+    unsent: () => ['n'], unsent_notes_count: () => 1, unsent_zip, upload_id: () => 'wrong',
+  } });
+  vi.mocked(sealed.get).mockImplementation(async (name) => name === 'uploads'
+    ? new TextEncoder().encode('[["attachments/notes.pdf","id"]]')
+    : new Uint8Array([9]));
+  vi.stubGlobal('document', { createElement: () => ({ click: vi.fn() }) });
+  try {
+    await sync.downloadUnsent();
+    expect(sync.error).toMatch(/attachments/i);
+    expect(unsent_zip).toHaveBeenCalledWith(['n'], [], []);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

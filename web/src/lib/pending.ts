@@ -89,6 +89,16 @@ export class Pending {
     return [...this.now.values()].filter((e) => !e.sent);
   }
 
+  /// After the editor has closed, hand replayed drafts to the same
+  /// snapshot transaction as startup recovery. A replacement note can
+  /// have a different key, so retire the journal by its original key.
+  finish(notes: Notes): string[] {
+    const entries = [...this.now.values()].filter((e) => !e.sent || !notes.source(e.key));
+    const done = [...replay(entries, notes).keys()];
+    for (const key of done) this.now.delete(key);
+    return done;
+  }
+
   /// After this browser is explicitly forgotten, no edits from the
   /// previous account may remain queued for the next one.
   async forget() {

@@ -270,6 +270,7 @@
     <div class="stopped">
       <p class="error" role="alert"><Icon name="warning" size={16} /> {sync.removed}</p>
       <p class="said">{unsentWords}</p>
+      {#if sync.error}<p class="error" role="alert">{sync.error}</p>{/if}
       {#if sync.unsentCounts.notes || sync.unsentCounts.files}
         <button onclick={() => void sync.downloadUnsent()}>Download what wasn’t sent</button>
       {/if}

@@ -22,7 +22,7 @@ import * as passkey from './passkey';
 import { AfterQuiet, Coalesced, withCard } from './coalesce';
 import { Shown } from './shown';
 import { type Entry, putFile, Uploads } from './uploads';
-import { Pending, recover, replay } from './pending';
+import { Pending, recover } from './pending';
 import { Tabs } from './tabs';
 import { linkAction, numbered, offlineStatus } from './words';
 import { pastedStem } from './stem';
@@ -98,6 +98,7 @@ const PENDING = 'pending:';
 /// server then (`Sync.flush`).
 const KEEP_EDITS = 250;
 const SAVE_FAILED = 'This browser couldn’t save your latest changes. Keep Carnet open and check the available storage.';
+const EXPORT_FAILED = 'Some attachments couldn’t be read for download. Keep this browser’s copy and check the original files before forgetting it.';
 /// How long typing pauses before the notes are listed again.
 const TYPING_PAUSE = 1000;
 /// A file's sealed bytes, kept here: this, then its id (`picture:`, as
@@ -391,7 +392,18 @@ class Sync {
     if (!this.vault || this.join || this.removed || this.phase !== 'ready') return;
     if (this.ws?.readyState === WebSocket.OPEN) return;
     clearTimeout(this.retryTimer);
-    this.connect();
+    this.connect(true);
+  }
+
+  private resumeSharedUploads() {
+    // Another tab may have attached a file while offline and closed.
+    // Its note merges through the vault, but the upload queue is separate.
+    const v = this.vault;
+    void this.resumeUploads('reconnect').then(() => {
+      if (this.vault === v && !this.removed) this.flush();
+    }).catch((e) => {
+      if (this.vault === v && e instanceof db.Newer) this.halt(e.message);
+    });
   }
 
   /// What this browser keeps, opened, and the socket.
@@ -478,7 +490,7 @@ class Sync {
   /// Files put in here before a reload and not yet sent: sent again.
   /// Those not on their way after all (sent before the reload, its word
   /// lost) are forgotten from the list.
-  private async resumeUploads() {
+  private async resumeUploads(when: 'open' | 'reconnect' = 'open') {
     const v = this.vault;
     if (!v) return;
     try {
@@ -501,16 +513,16 @@ class Sync {
           }
         },
         (path, bytes) => {
-          if (this.vault !== v) throw new Error('not open');
+          if (this.vault !== v || this.removed) throw new Error('not open');
           return v.upload(path, bytes);
         },
-        () => {
+        when === 'reconnect' ? undefined : () => {
           if (this.vault !== v) throw new Error('not open');
           return v.uploading();
         },
       );
     } catch (e) {
-      if (this.vault !== v) return;
+      if (this.vault !== v || this.removed) return;
       if (e instanceof db.Newer) throw e;
       // A refused cleanup write leaves the old list intact. Keep the
       // notes usable and reconnect so any readable files can still go.
@@ -732,7 +744,7 @@ class Sync {
     return key;
   }
 
-  private connect() {
+  private connect(retrying = false) {
     if (this.removed || (!this.join && !this.vault)) return;
     if (!this.join && !navigator.onLine) {
       this.wentOffline();
@@ -751,6 +763,9 @@ class Sync {
       this.wait = 1000;
       this.updateSoon = null;
       this.vault?.connected();
+      // A server outage can end without an 'online' event. Read the
+      // queue once a retry connects, never on each failed attempt.
+      if (retrying && this.vault) this.resumeSharedUploads();
     };
     ws.onmessage = (e) => {
       if (this.ws === ws && e.data instanceof ArrayBuffer) this.frame(new Uint8Array(e.data));
@@ -773,7 +788,7 @@ class Sync {
       this.status = offlineStatus(navigator.onLine);
       clearTimeout(this.retryTimer);
       if (!navigator.onLine || !this.vault) return;
-      this.retryTimer = setTimeout(() => this.connect(), this.wait);
+      this.retryTimer = setTimeout(() => this.connect(true), this.wait);
       this.wait = Math.min(this.wait * 2, 60_000);
     };
   }
@@ -1613,6 +1628,9 @@ class Sync {
     // Both taken now: the vault may be gone by the time the first is kept.
     // And the notes' versions with words kept apart, as they are in it.
     const state = v.save();
+    // Removal can replay more drafts while this snapshot is sealing.
+    // Consume only those already present in the captured state.
+    const consumed = this.consumed.slice();
     const versions = this.pending.checkpoint((k) => v.source(k)?.[1] as string | undefined);
     const edits = this.edits;
     const release = () => {
@@ -1631,10 +1649,10 @@ class Sync {
       }
       if (this.vault !== v) return false;
       this.revision = await sealed.snapshot(state, this.revision, () => [
-        ...this.consumed,
+        ...consumed,
         ...this.pending.included(versions).map((key) => this.draftPrefix + key),
       ]);
-      this.consumed = [];
+      this.consumed.splice(0, consumed.length);
       this.tabs.changed();
       if (this.vault !== v) return false;
       this.pending.kept(versions);
@@ -1718,15 +1736,22 @@ class Sync {
     ws?.close();
     // Close the editor first so its last half-second of typing reaches
     // the vault. A draft it couldn't send still belongs in the download.
+    this.error = null;
     this.removed = why;
     await tick();
+    await this.pending.settled();
     if (this.vault !== v) return;
-    for (const [key, made] of replay(this.pending.drafts(), v)) {
-      const source = this.source(made);
-      if (source && made === key) this.pending.sent(key, source[1], source[0]);
-    }
+    this.consumed.push(...this.pending.finish(v).map((key) => this.draftPrefix + key));
     await this.keepNow();
-    if (this.vault === v) this.unsentCounts = { notes: v.unsent_notes_count(this.unsent), files: v.files_waiting() };
+    if (this.vault !== v) return;
+    // A closed tab can leave files in the browser's queue that this
+    // page has never offered. The download needs every path, too.
+    const list = await this.uploads.list().catch(() => null);
+    if (this.vault !== v) return;
+    if (!list) this.error = EXPORT_FAILED;
+    // A failed storage read can stop keepNow before it counts the edits.
+    const rooms = v.unsent(this.unsent);
+    this.unsentCounts = { notes: v.unsent_notes_count(rooms), files: list?.length ?? v.files_waiting() };
   }
 
   /// The notes and files not sent, as one ZIP file, downloaded.
@@ -1735,16 +1760,20 @@ class Sync {
     if (!v) return;
     const paths: string[] = [];
     const files: Uint8Array[] = [];
-    const going = new Set(v.uploading());
-    for (const [path, id] of (await this.uploads.list()).filter(([, id]) => going.has(id))) {
-      const bytes = await sealed.get(FILE + id);
-      if (bytes) {
+    const list = await this.uploads.list().catch(() => null);
+    for (const [path, id] of list ?? []) {
+      const bytes = await sealed.get(FILE + id).catch(() => null);
+      if (this.vault !== v) return;
+      if (bytes && v.upload_id(bytes) === id) {
         paths.push(path);
         files.push(bytes);
       }
     }
     if (this.vault !== v) return;
-    const zip = v.unsent_zip(this.unsent, paths, files);
+    this.error = paths.length === list?.length ? null : EXPORT_FAILED;
+    const rooms = v.unsent(this.unsent);
+    if (!paths.length && !v.unsent_notes_count(rooms)) return;
+    const zip = v.unsent_zip(rooms, paths, files);
     const url = URL.createObjectURL(new Blob([new Uint8Array(zip)], { type: 'application/zip' }));
     const a = document.createElement('a');
     a.href = url;
