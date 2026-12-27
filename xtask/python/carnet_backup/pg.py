@@ -1,5 +1,6 @@
 """Capture and independently restore Carnet's dedicated PostgreSQL database."""
 
+from bisect import bisect_left
 import hashlib
 import json
 import os
@@ -65,15 +66,27 @@ BEGIN
        OR EXISTS (SELECT FROM passkeys, passkeys_n_seq WHERE n > last_value OR (n = last_value AND NOT is_called)) THEN
         RAISE EXCEPTION 'Carnet sequence behind existing rows';
     END IF;
+    -- Each set-aside row points forward to its snapshot. After a clock
+    -- correction purge can expire an intermediate snapshot first, but
+    -- only after making its successor permanent.
+    IF EXISTS (
+        SELECT FROM (
+            SELECT account, room, seq, shelved_by FROM records WHERE shelved_by <> 0
+            UNION ALL SELECT account, room, seq, shelved_by FROM bases WHERE shelved_by <> 0
+        ) s
+        WHERE s.shelved_by <= s.seq OR (
+            NOT EXISTS (SELECT FROM bases b WHERE b.account = s.account AND b.room = s.room AND b.seq = s.shelved_by)
+            AND NOT EXISTS (SELECT FROM bases b WHERE b.account = s.account AND b.room = s.room
+                            AND b.seq > s.shelved_by AND NOT b.undoable))
+    ) THEN
+        RAISE EXCEPTION 'Missing snapshot for shelved Carnet history';
+    END IF;
 END $$;
 SELECT json_build_object(
     'schema', (SELECT version FROM carnet_schema WHERE one = 1),
     'names', (SELECT json_agg(tablename) FROM pg_tables
               WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema'),
     'accounts', (SELECT coalesce(json_object_agg(encode(id, 'hex'), seq), '{{}}'::json) FROM accounts),
-    'base_floors', (SELECT coalesce(json_object_agg({_ROOM}, t.seq), '{{}}'::json)
-                    FROM (SELECT account, room, max(seq) AS seq FROM bases
-                          WHERE NOT undoable GROUP BY account, room) t),
     'live_rooms', (SELECT count(*) FROM rooms WHERE records > 0 OR bases > 0),
     'live', (SELECT json_build_object('records', coalesce(sum(records), 0),
                                       'bases', coalesce(sum(bases), 0)) FROM rooms),
@@ -90,14 +103,21 @@ for _table in _TABLES:
     # Keep the original payload column for legacy archives. Per-room
     # checks also cover the immutable fields used to select sync deltas.
     _metadata = "t.peer, t.span_start, t.span_end" if _table == "records" else "t.vv, t.made_by, t.at"
+    _tracked = "t.shelved_by = 0 OR NOT t.undoable" if _table == "bases" else "t.shelved_by = 0"
     _extra = f"""
         , encode(sha256(convert_to(json_build_array(t.account, t.seq, t.room, t.bytes)::text,
                                     'UTF8')), 'hex')
         , CASE WHEN t.shelved_by = 0 THEN encode(t.account, 'hex') || ':' || {_ROOM} || ':' || t.seq::text
                ELSE '' END
-        , CASE WHEN t.shelved_by = 0 THEN
+        , CASE WHEN {_tracked} THEN
             encode(sha256(convert_to(json_build_array({_metadata})::text, 'UTF8')), 'hex')
                ELSE '' END""" if _payload else ""
+    if _table == "bases":
+        # Even a shelved permanent snapshot can become live again on rollback.
+        _extra += f", CASE WHEN NOT t.undoable THEN {_ROOM} || ':' || t.seq::text ELSE '' END"
+    if _table == "records":
+        _extra += """, CASE WHEN t.shelved_by = 0 THEN
+            t.peer::text || ':' || t.span_start::text || ':' || t.span_end::text ELSE '' END"""
     if _table == "removed":
         _extra = f", {_ROOM}"
     _INVENTORY += f"""
@@ -127,7 +147,47 @@ def _live_row(active, table, location, payload):
         entry["base_seq"] = seq
 
 
-def _inventory(psql: list[str]) -> dict:
+def _track_edits(spans, active, previous, location, span):
+    # The stream is in account/sequence order. At the first appended delta
+    # we still have the digest of exactly the old rows, unless the server
+    # replaced some with a wider delta or a new snapshot.
+    account, room, seq = location.decode("ascii").split(":")
+    before = previous.get("room_state", {}).get("active", {}).get(room)
+    seen = active.get(room)
+    if before and seen and before["records"] and seen["records"] == before["records"]:
+        watermark = previous["accounts"][account]
+        if (seen["latest"] <= watermark < int(seq) and before.get("base_seq") == seen.get("base_seq")
+                and seen["records_hash"].hexdigest() != before["records_hash"]):
+            raise ValueError("changed PostgreSQL records before an appended edit")
+
+    # A covering delta may replace several records, but it must cover
+    # the same operations of the same peer. Keep contiguous ranges compact.
+    peer, start, end = span.split(b":")
+    writer = hashlib.sha256(room.encode("ascii") + peer).hexdigest()
+    ranges = spans.setdefault(room, {}).setdefault(writer, [])
+    start, end = int(start), int(end)
+    i = bisect_left(ranges, [start])
+    if i and ranges[i - 1][1] >= start:
+        i -= 1
+    j = i
+    while j < len(ranges) and ranges[j][0] <= end:
+        start, end = min(start, ranges[j][0]), max(end, ranges[j][1])
+        j += 1
+    ranges[i:j] = [[start, end]]
+
+
+def _check_edits(before, after):
+    for peer, spans in before.items():
+        current = iter(after.get(peer, []))
+        covering = next(current, None)
+        for start, end in spans:
+            while covering and covering[1] < end:
+                covering = next(current, None)
+            if not covering or covering[0] > start:
+                raise ValueError("lost PostgreSQL edit without a new snapshot")
+
+
+def _inventory(psql: list[str], previous=None) -> dict:
     command = [*psql, "-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", _INVENTORY]
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
         try:
@@ -139,6 +199,8 @@ def _inventory(psql: list[str]) -> dict:
             if sorted(report.pop("names")) != sorted(_TABLES):
                 raise RuntimeError("Expected a dedicated Carnet database in the public schema")
             report["tables"] = {}
+            report["base_floors"], report["base_hashes"] = {}, {}
+            report["record_spans"] = {}
             active, removed = {}, []
             line = proc.stdout.readline()
             for table in _TABLES:
@@ -146,21 +208,30 @@ def _inventory(psql: list[str]) -> dict:
                     raise RuntimeError(f"Missing PostgreSQL inventory for {table}")
                 digest = hashlib.sha256()
                 payloads = hashlib.sha256() if table in ("records", "bases") else None
+                width = {"bases": 5, "records": 5, "removed": 2}.get(table, 1)
                 count = 0
                 for line in proc.stdout:
                     if line.startswith(b"#"):
                         break
                     fields = line.removesuffix(b"\n").split(b"\t")
-                    if len(fields) != (4 if payloads else 2 if table == "removed" else 1) or len(fields[0]) != 64:
+                    if len(fields) != width or len(fields[0]) != 64:
                         raise RuntimeError(f"Invalid PostgreSQL inventory for {table}")
                     digest.update(fields[0])
                     if payloads:
                         if len(fields[1]) != 64:
                             raise RuntimeError("Invalid PostgreSQL payload digest")
                         payloads.update(fields[1])
+                        permanent = table == "bases" and fields[4]
+                        if (fields[2] or permanent) and len(fields[3]) != 64:
+                            raise RuntimeError("Invalid PostgreSQL sync metadata digest")
+                        if permanent:
+                            room, seq = permanent.decode("ascii").split(":")
+                            if int(seq) > report["base_floors"].get(room, -1):
+                                report["base_floors"][room] = int(seq)
+                                report["base_hashes"][room] = hashlib.sha256(fields[1] + fields[3]).hexdigest()
                         if fields[2]:
-                            if len(fields[3]) != 64:
-                                raise RuntimeError("Invalid PostgreSQL sync metadata digest")
+                            if table == "records":
+                                _track_edits(report["record_spans"], active, previous or {}, fields[2], fields[4])
                             _live_row(active, table, fields[2], fields[1] + fields[3])
                     elif table == "removed":
                         removed.append(fields[1].decode("ascii"))
@@ -190,10 +261,10 @@ def _inventory(psql: list[str]) -> dict:
                 proc.kill()
 
 
-def _source() -> dict:
+def _source(previous=None) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}", os.getenv("PGDATABASE", "")):
         raise RuntimeError("Set PGDATABASE to the dedicated Carnet database")
-    return _inventory(["psql"])
+    return _inventory(["psql"], previous)
 
 
 def check_source(expected: dict) -> None:
@@ -203,7 +274,7 @@ def check_source(expected: dict) -> None:
 
 def matches(actual: dict, expected: dict) -> bool:
     # An older archive can still be checked against its full table digests.
-    for key in ("room_state", "base_floors"):
+    for key in ("room_state", "base_floors", "base_hashes", "record_spans"):
         if key not in expected:
             actual = {k: v for k, v in actual.items() if k != key}
     return actual == _rows(expected)
@@ -233,8 +304,13 @@ def check_continuity(old: dict, current: dict) -> None:
         # Purge makes a snapshot permanent before deleting its predecessors.
         # Even if later edits arrive or a newer snapshot can be rolled back,
         # this room must retain that snapshot or a newer permanent one.
-        if current["base_floors"].get(room, 0) < old.get("base_floors", {}).get(room, 0):
+        floor = old.get("base_floors", {}).get(room, 0)
+        retained = current["base_floors"].get(room, 0)
+        if retained < floor:
             raise ValueError("lost permanent base since last-good")
+        if retained == floor and room in old.get("base_hashes", {}):
+            if current["base_hashes"][room] != old["base_hashes"][room]:
+                raise ValueError("changed permanent base since last-good")
         # A new delta does not replace the base. A replacement must be
         # newer than the last backup or a rollback to an earlier base.
         if (after["bases"] and before.get("base_seq", 0) <= after["base_seq"] <= watermark
@@ -243,6 +319,8 @@ def check_continuity(old: dict, current: dict) -> None:
         # Only a write to this room can legitimately compact its records.
         # A later sequence in another room is insufficient evidence.
         if after["latest"] > watermark:
+            if before.get("base_seq") == after.get("base_seq"):
+                _check_edits(old.get("record_spans", {}).get(room, {}), current["record_spans"].get(room, {}))
             continue
         # Rolling back an undoable base can bring earlier records or a base back.
         if after["records"] < before["records"]:
@@ -257,9 +335,9 @@ def _rows(expected: dict) -> dict:
     return {key: value for key, value in expected.items() if key != "dump_sha256"}
 
 
-def capture(root: Path) -> dict:
+def capture(root: Path, previous=None) -> dict:
     """Call check_source after the bucket copy for the second inventory."""
-    expected = _source()
+    expected = _source(previous)
     digest = hashlib.sha256()
     with (root / "postgres.dump").open("xb") as dump:
         os.fchmod(dump.fileno(), 0o600)

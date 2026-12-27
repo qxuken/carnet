@@ -26,8 +26,9 @@
 //! of the folder is a backup that can go anywhere.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
@@ -296,33 +297,96 @@ fn uint(n: i64) -> u64 {
 #[derive(Clone, Copy)]
 enum Database { Catalog, Account }
 
+struct Layout {
+    columns: BTreeSet<(String, String)>,
+    triggers: BTreeSet<String>,
+}
+
+impl Layout {
+    fn read(db: &Connection) -> rusqlite::Result<Self> {
+        let mut q = db.prepare(
+            "SELECT s.name, c.name FROM sqlite_schema s JOIN pragma_table_info(s.name) c WHERE s.type = 'table'",
+        )?;
+        let columns = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut q = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'trigger'")?;
+        let triggers = q.query_map([], |r| Ok(r.get::<_, String>(0)?.split_whitespace().collect::<Vec<_>>().join(" ")))?
+            .collect::<Result<_, _>>()?;
+        Ok(Self { columns, triggers })
+    }
+}
+
 impl Database {
-    /// A stamped file must already have every table that version wrote.
-    /// CREATE IF NOT EXISTS would otherwise silently replace lost history.
-    fn check_tables(self, db: &Connection, version: i64) -> Result<(), Failed> {
-        let required: &[(i64, &str)] = match self {
-            Self::Catalog => &[(1, "accounts"), (1, "invites"), (2, "recovery"), (7, "passwords"), (8, "passkeys")],
-            Self::Account => &[
-                (1, "meta"), (1, "devices"), (1, "records"), (2, "recovery"), (3, "rekeys"),
-                (4, "bases"), (4, "log"), (5, "blobs"), (6, "removed"), (7, "password"), (8, "passkeys"), (9, "rooms"),
-            ],
-        };
-        let mut q = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").map_err(failed)?;
-        let tables = q.query_map([], |row| row.get::<_, String>(0)).map_err(failed)?
-            .collect::<Result<std::collections::HashSet<_>, _>>().map_err(failed)?;
-        if version == 0 && tables.is_empty() { return Ok(()); } // Fresh database.
-        for &(since, name) in required {
-            if version.max(1) >= since && !tables.contains(name) {
-                return Err(Failed(format!("missing SQLite table {name} in schema {version}. Restore a complete database")));
+    /// Let SQLite derive the expected columns and trigger definitions from
+    /// the server's own DDL once. A matching trigger name alone says nothing
+    /// about whether it still maintains the counters.
+    fn layout(self) -> Result<&'static Layout, Failed> {
+        static CATALOG_LAYOUT: OnceLock<Result<Layout, Failed>> = OnceLock::new();
+        static ACCOUNT_LAYOUT: OnceLock<Result<Layout, Failed>> = OnceLock::new();
+        let cache = match self { Self::Catalog => &CATALOG_LAYOUT, Self::Account => &ACCOUNT_LAYOUT };
+        cache.get_or_init(|| {
+            let db = Connection::open_in_memory().map_err(failed)?;
+            match self {
+                Self::Catalog => db.execute_batch(DIRECTORY).map_err(failed)?,
+                Self::Account => {
+                    db.execute_batch(ACCOUNT).map_err(failed)?;
+                    add_columns(&db, ACCOUNT_COLUMNS)?;
+                    db.execute_batch(ROOMS).map_err(failed)?;
+                }
             }
+            Layout::read(&db).map_err(failed)
+        }).as_ref().map_err(|e| Failed(e.0.clone()))
+    }
+
+    /// Check before CREATE IF NOT EXISTS or ALTER TABLE can silently
+    /// replace lost data with an empty table or a column of defaults.
+    fn check_layout(self, db: &Connection, version: i64) -> Result<(), Failed> {
+        let actual = Layout::read(db).map_err(failed)?;
+        if version == 0 && actual.columns.is_empty() { return Ok(()); } // Fresh database.
+        let expected = self.layout()?;
+        for (table, column) in expected.columns.difference(&actual.columns) {
+            let since = match (table.as_str(), column.as_str()) {
+                ("rooms", _) | ("meta", "rooms") => 9,
+                ("passkeys", _) => 8,
+                ("password" | "passwords", _) => 7,
+                ("removed", _) => 6,
+                ("blobs", _) => 5,
+                ("bases" | "log", _) | ("records", "shelved_by" | "shelved_at") => 4,
+                ("rekeys", _) | ("meta", "epoch") | ("devices", "card" | "seen") | ("recovery", "card") => 3,
+                ("recovery", _) => 2,
+                _ => 1,
+            };
+            if version.max(1) >= since {
+                return Err(Failed(format!("missing SQLite table or column {table}.{column} in schema {version}. Restore a complete database")));
+            }
+        }
+        if version >= 9 && !expected.triggers.is_subset(&actual.triggers) {
+            return Err(Failed("missing or changed SQLite counter trigger".into()));
         }
         Ok(())
     }
 }
 
-/// Check the stored counters against the actual rows on a frozen copy.
-/// Keep this full scan out of normal account opens and writes.
-fn check_counters(db: &Connection) -> Result<(), Failed> {
+/// Check history and stored counters on a frozen copy. Keep these full
+/// scans out of normal account opens and writes.
+fn check_history(db: &Connection, version: i64) -> Result<(), Failed> {
+    if version < 4 { return Ok(()); }
+    // A set-aside row needs its snapshot. A clock correction can make
+    // purge expire an intermediate snapshot first, but only after
+    // making its successor permanent.
+    let missing: bool = db.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM (
+                SELECT room, seq, shelved_by FROM records WHERE shelved_by <> 0
+                UNION ALL SELECT room, seq, shelved_by FROM bases WHERE shelved_by <> 0
+            ) s
+            WHERE s.shelved_by <= s.seq OR (
+                NOT EXISTS (SELECT 1 FROM bases b WHERE b.room = s.room AND b.seq = s.shelved_by)
+                AND NOT EXISTS (SELECT 1 FROM bases b WHERE b.room = s.room AND b.seq > s.shelved_by AND b.undoable = 0))
+        )",
+        [], |row| row.get(0),
+    ).map_err(failed)?;
+    if missing { return Err(Failed("missing snapshot for shelved SQLite history".into())); }
+    if version < 9 { return Ok(()); }
     let consistent: bool = db.query_row(
         "WITH counts AS (
             SELECT room, SUM(n) AS records, SUM(size) AS bytes, SUM(b) AS bases FROM (
@@ -338,10 +402,6 @@ fn check_counters(db: &Connection) -> Result<(), Failed> {
                 WHERE r.records IS NOT COALESCE(c.records, 0) OR r.bytes IS NOT COALESCE(c.bytes, 0)
                     OR r.bases IS NOT COALESCE(c.bases, 0) OR c.bases > 1)
             AND NOT EXISTS (SELECT 1 FROM counts JOIN removed USING (room))
-            AND 11 = (SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND (
-                (tbl_name = 'records' AND name IN ('records_in','records_out','records_back','records_aside')) OR
-                (tbl_name = 'bases' AND name IN ('bases_in','bases_out','bases_back','bases_aside')) OR
-                (tbl_name = 'rooms' AND name IN ('rooms_in','rooms_changed','rooms_out'))))
         FROM meta WHERE one = 1",
         [], |row| row.get(0),
     ).map_err(failed)?;
@@ -358,7 +418,7 @@ fn prepare(db: &Connection, kind: Database) -> Result<i64, Failed> {
     if v > VERSION {
         return Err(Failed(format!("a database from a newer carnet-server (schema {v}, this reads {VERSION})")));
     }
-    kind.check_tables(db, v)?;
+    kind.check_layout(db, v)?;
     db.execute_batch(match kind { Database::Catalog => DIRECTORY, Database::Account => ACCOUNT }).map_err(failed)?;
     Ok(v)
 }
@@ -685,9 +745,9 @@ pub(crate) fn check_archive(root: &Path) -> Result<(), Failed> {
         }
         let db = read_database(path)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(failed)?;
-        kind.check_tables(&db, version)?;
-        if matches!(kind, Database::Account) && version >= 9 {
-            check_counters(&db)?;
+        kind.check_layout(&db, version)?;
+        if matches!(kind, Database::Account) {
+            check_history(&db, version)?;
         }
         Ok(db)
     }
@@ -741,9 +801,9 @@ fn lock(path: &Path, kind: Database) -> Result<Connection, Failed> {
         let why = if v > VERSION { "a newer carnet-server: migrate with that one" } else { "an older carnet-server: start this one on the data once, stop it, then migrate" };
         return Err(Failed(format!("{} is from {why} (schema {v}, this reads {VERSION})", path.display())));
     }
-    kind.check_tables(&db, v)?;
+    kind.check_layout(&db, v)?;
     if matches!(kind, Database::Account) {
-        check_counters(&db)?;
+        check_history(&db, v)?;
     }
     Ok(db)
 }

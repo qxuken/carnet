@@ -314,12 +314,16 @@ fn a_valid_but_incomplete_catalog_cannot_hide_a_shard_from_backup() {
 }
 
 #[test]
-fn current_schema_must_not_recreate_missing_tables_or_certify_lost_records() {
+fn current_schema_must_not_recreate_missing_tables_or_columns_or_certify_lost_records() {
     for (catalog, damage) in [
         (false, "DROP TABLE records"),
         (false, "DROP TABLE records; PRAGMA user_version = 0"),
         (false, "DROP TABLE bases"),
+        (false, "ALTER TABLE records DROP COLUMN span_start"),
+        (false, "ALTER TABLE meta DROP COLUMN epoch"),
+        (false, "ALTER TABLE bases DROP COLUMN vv"),
         (true, "DROP TABLE passwords"),
+        (true, "ALTER TABLE accounts DROP COLUMN owner"),
     ] {
         let root = tempfile::tempdir().unwrap();
         archive(root.path());
@@ -342,6 +346,7 @@ fn a_valid_sqlite_file_with_inconsistent_room_counters_cannot_be_certified() {
         "UPDATE meta SET rooms = 0",
         "UPDATE meta SET seq = 0",
         "DROP TRIGGER records_out",
+        "DROP TRIGGER records_out; CREATE TRIGGER records_out AFTER DELETE ON records BEGIN SELECT 1; END;",
     ] {
         let root = tempfile::tempdir().unwrap();
         archive(root.path());
@@ -352,6 +357,29 @@ fn a_valid_sqlite_file_with_inconsistent_room_counters_cannot_be_certified() {
         let source = carnet_server::sqlite::Locked::open(&data).unwrap();
         assert!(source.rows(b"a").is_err(), "migration accepted {damage}");
     }
+}
+
+#[test]
+fn a_snapshot_must_cover_the_history_set_aside_for_it() {
+    let root = tempfile::tempdir().unwrap();
+    archive(root.path());
+    let data = root.path().join("source");
+    let mut db = Sharded::open(&data).unwrap();
+    for now in [100, 90] {
+        db.set_base(b"a", "room", vec![(1, 1)], b"snapshot".to_vec(), b"device", now).unwrap();
+    }
+    db.backup(&root.path().join("chain")).unwrap();
+    // After a clock correction the intermediate snapshot can expire
+    // before the record it replaced. The latest base is now permanent.
+    db.purge(95).unwrap();
+    assert!(!db.roll_back(b"a", "room").unwrap());
+    db.backup(&root.path().join("purged")).unwrap();
+    drop(db);
+    let path = Sharded::account_path(&data, b"a").unwrap();
+    rusqlite::Connection::open(path).unwrap().execute_batch("DELETE FROM bases").unwrap();
+    assert!(!backup(&data, &root.path().join("lost")).status.success());
+    let source = carnet_server::sqlite::Locked::open(&data).unwrap();
+    assert!(source.rows(b"a").is_err());
 }
 
 #[test]

@@ -225,7 +225,7 @@ def backup(repo, args):
     stage = repo / (".partial-" + generation)
     stage.mkdir(mode=0o700)
     try:
-        records = pg.capture(stage)
+        records = pg.capture(stage, previous["postgres"] if previous else None)
         objects = s3.capture(stage)
         pg.check_source(records)
         s3.check_source(objects)
