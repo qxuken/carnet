@@ -14,7 +14,7 @@ carnet-sync = { path = "../carnet-sync" }
 loro-protocol = "=0.3.0"
 # The binary: one file of SQLite (WAL) for everything, axum for HTTP and
 # the WebSocket, tokio under both.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time", "fs", "io-util"] }
 serde = { version = "1", features = ["derive"] }
@@ -53,7 +53,7 @@ webpki-roots = { version = "0.26", optional = true }
 rusty-s3 = { version = "0.10", optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 md-5 = { version = "0.11", optional = true }
-url = { version = "2", optional = true }
+url = { version = "2.5.9", optional = true }
 
 # A server of one's own needs neither: SQLite and files on disk. A hosted
 # one past their size turns them on, and moves over with `migrate`.
@@ -64,7 +64,7 @@ s3 = ["dep:rusty-s3", "dep:ureq", "dep:md-5", "dep:url"]
 [dev-dependencies]
 # sqlite.rs: what SQLite steps through for a write, counted (its progress
 # handler), so a write's cost is checked by more than a clock.
-rusqlite = { version = "0.40", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 tokio-tungstenite = "0.30"
 # tests/link.rs: the desktop's own socket against this binary.
 carnet-sync = { path = "../carnet-sync", features = ["net"] }
