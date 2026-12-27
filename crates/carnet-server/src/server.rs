@@ -340,7 +340,7 @@ pub struct Snapshot {
     /// Sockets refused before they opened: too many from one address.
     pub sockets_refused: u64,
     /// Files: kept (put new), their bytes, links given; and over HTTP,
-    /// fetched, put, and puts that failed.
+    /// fetched and put.
     pub blobs_stored: u64,
     pub blob_bytes: u64,
     pub blob_links: u64,
@@ -350,6 +350,7 @@ pub struct Snapshot {
     pub blobs_swept: u64,
     pub blob_gets: u64,
     pub blob_puts: u64,
+    /// Failed storage writes during HTTP puts and worker marker updates.
     pub blob_failures: u64,
     /// Sockets closed for their limits ([`SocketLimits`]): too much
     /// waiting for them, too long to log in, nothing heard.
@@ -1146,7 +1147,7 @@ async fn metrics_route(State(w): State<Watch>) -> impl IntoResponse {
     snapshot.blobs_swept = w.counts.swept.load(Ordering::Relaxed);
     snapshot.blob_gets = w.http.gets.load(Ordering::Relaxed);
     snapshot.blob_puts = w.http.puts.load(Ordering::Relaxed);
-    snapshot.blob_failures = w.http.failures.load(Ordering::Relaxed);
+    snapshot.blob_failures = w.http.failures.load(Ordering::Relaxed) + w.counts.marker_failures.load(Ordering::Relaxed);
     snapshot.closed_budget = w.closes.budget.load(Ordering::Relaxed);
     snapshot.closed_login = w.closes.login.load(Ordering::Relaxed);
     snapshot.closed_idle = w.closes.idle.load(Ordering::Relaxed);
@@ -1385,15 +1386,15 @@ async fn blob_put(
     if !account_here(&l.hub, g.account.clone()).await {
         return (StatusCode::FORBIDDEN, "this link's account is no more").into_response();
     }
-    let failed = |status: StatusCode| {
+    let write_failed = || {
         l.http.failures.fetch_add(1, Ordering::Relaxed);
-        status.into_response()
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
     };
     // The path owns cleanup even if the request times out during open,
     // streaming or sync. Only the commit may take ownership of it.
     let spool = l.files.spool.clone();
     let Ok(Ok(staged)) = tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(spool)).await else {
-        return failed(StatusCode::INTERNAL_SERVER_ERROR);
+        return write_failed();
     };
     let (file, tmp) = staged.into_parts();
     let mut file = tokio::fs::File::from_std(file);
@@ -1402,23 +1403,23 @@ async fn blob_put(
     let mut checksum = Sha256::new();
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else { return failed(StatusCode::BAD_REQUEST) };
+        let Ok(chunk) = chunk else { return StatusCode::BAD_REQUEST.into_response() };
         got += chunk.len() as u64;
         checksum.update(&chunk);
         if got > len {
-            return failed(StatusCode::BAD_REQUEST);
+            return StatusCode::BAD_REQUEST.into_response();
         }
         if file.write_all(&chunk).await.is_err() {
-            return failed(StatusCode::INTERNAL_SERVER_ERROR);
+            return write_failed();
         }
     }
     if got != len {
-        return failed(StatusCode::BAD_REQUEST);
+        return StatusCode::BAD_REQUEST.into_response();
     }
     // On the disk before it's said kept: the 204 is the device's word
     // that the file is safe, and it names it in its notes on that.
     if file.flush().await.is_err() || file.sync_all().await.is_err() {
-        return failed(StatusCode::INTERNAL_SERVER_ERROR);
+        return write_failed();
     }
     drop(file);
     let files = l.files.clone();
@@ -1437,7 +1438,7 @@ async fn blob_put(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => failed(StatusCode::INTERNAL_SERVER_ERROR),
+        _ => write_failed(),
     }
 }
 

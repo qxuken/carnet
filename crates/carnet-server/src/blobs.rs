@@ -671,6 +671,15 @@ pub struct Counts {
     /// Marked to go by a device's word, and gone after.
     pub dropped: AtomicU64,
     pub swept: AtomicU64,
+    pub marker_failures: AtomicU64,
+}
+
+impl Counts {
+    /// Count failed marker writes at the storage boundary. A refused
+    /// request can also mean the device offered a conflicting length.
+    fn marker_write(&self, result: Result<(), String>) -> Result<(), String> {
+        result.inspect_err(|_| { self.marker_failures.fetch_add(1, Ordering::Relaxed); })
+    }
 }
 
 /// An account's links to put out, by file: its length, and when no
@@ -734,7 +743,7 @@ impl<B: Blobs> Worker<B> {
                         None => self.blobs.try_size(&account, &id)?,
                     };
                     if let Some(n) = kept {
-                        self.blobs.try_unmark(&account, &id)?;
+                        self.counts.marker_write(self.blobs.try_unmark(&account, &id))?;
                         self.blobs.verify_held(&account, &id)?;
                         if sizes.get(i).is_some_and(|size| *size != n) {
                             return Err("stored file length differs from the offered file, keeping both copies".into());
@@ -766,7 +775,7 @@ impl<B: Blobs> Worker<B> {
                     let size = size.expect("sized");
                     // An interrupted sweep may have deleted the object
                     // but left its old marker. A fresh put must survive.
-                    self.blobs.try_unmark(&account, &id)?;
+                    self.counts.marker_write(self.blobs.try_unmark(&account, &id))?;
                     if room.is_some() {
                         // As many as that out already: no answer now, and
                         // the device offers it again later.
@@ -789,7 +798,7 @@ impl<B: Blobs> Worker<B> {
                 let mut failed = None;
                 for id in ids {
                     let found = self.blobs.try_size(&account, &id).and_then(|size| {
-                        if size.is_some() { self.blobs.try_unmark(&account, &id)?; }
+                        if size.is_some() { self.counts.marker_write(self.blobs.try_unmark(&account, &id))?; }
                         Ok(size)
                     });
                     if matches!(found, Ok(Some(_))) {
@@ -807,7 +816,7 @@ impl<B: Blobs> Worker<B> {
             }
             Job::Drop { conn, account, ids } => {
                 for id in &ids {
-                    self.blobs.try_mark(&account, id, now)?;
+                    self.counts.marker_write(self.blobs.try_mark(&account, id, now))?;
                 }
                 self.counts.dropped.fetch_add(ids.len() as u64, Ordering::Relaxed);
                 out(send(conn, Carnet::BlobDropped { ids }));
@@ -1110,6 +1119,33 @@ mod tests {
         assert!(w.blobs.try_unmark(b"acct", &[7; 32]).is_err());
         fs::rename(&files.root, dir.path().join("offline")).unwrap();
         assert!(strangers(&mut w.blobs, |_| false).is_err());
+    }
+
+    #[test]
+    fn failed_marker_writes_count_but_refused_lengths_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = BlobFiles::open(dir.path()).unwrap();
+        let id = [7; 32];
+        files.keep(b"acct", &id, &[1; 40]).unwrap();
+        let mut w = Worker::new(FileBlobs::new(files.clone(), "https://n.example", Arc::new(Signer::new([0; 32]))));
+        let offer = |id, size| Job::Offer { conn: 1, account: b"acct".to_vec(), ids: vec![id], sizes: vec![size], room: None, writable: true };
+        assert!(matches!(&said(&mut w, offer(id, 41))[..], [Carnet::Refused { .. }]));
+        assert_eq!(w.counts.marker_failures.load(Ordering::Relaxed), 0);
+
+        fs::remove_dir(&files.spool).unwrap();
+        let drop = Job::Drop { conn: 1, account: b"acct".to_vec(), ids: vec![id] };
+        assert!(matches!(&said(&mut w, drop)[..], [Carnet::Refused { .. }]));
+        assert_eq!(w.counts.marker_failures.load(Ordering::Relaxed), 1);
+
+        // Directories cannot be removed as marker files.
+        for offered in [id, [8; 32]] {
+            fs::create_dir(files.mark_path(b"acct", &offered)).unwrap();
+            assert!(matches!(&said(&mut w, offer(offered, 40))[..], [Carnet::Refused { .. }]));
+        }
+        assert_eq!(w.counts.marker_failures.load(Ordering::Relaxed), 3);
+        let fetch = Job::Fetch { conn: 1, account: b"acct".to_vec(), ids: vec![id] };
+        assert!(matches!(&said(&mut w, fetch)[..], [Carnet::BlobNone { .. }, Carnet::Refused { .. }]));
+        assert_eq!(w.counts.marker_failures.load(Ordering::Relaxed), 4);
     }
 
     #[test]
