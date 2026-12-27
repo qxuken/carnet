@@ -11,7 +11,7 @@ description = "Carnet's notes as CRDTs: each note's file as a Loro text, its his
 # What a name or path in the vault must be (`name::is_plain_path`): the
 # Markdown crate, no dependencies of its own, wasm too.
 carnet-core = { path = "../carnet-core" }
-loro = "=1.16.2"
+loro = "=1.21.3"
 # The wire (docs/SYNC.md §6): the Loro Protocol's frames and `%ELO` records.
 loro-protocol = "=0.3.0"
 # End-to-end encryption (§7): AES-256-GCM records, keys by HKDF-SHA256,

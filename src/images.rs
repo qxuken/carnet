@@ -25,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use kui_native::{Core, ImageId, Waker};
+use resvg::usvg;
 
 /// The longest side a picture is kept at: past it, a phone photo would
 /// cost a screen's worth of memory for pixels no page shows (the page is
@@ -470,7 +471,7 @@ fn size(path: &Path) -> (u32, u32) {
         return (0, 0);
     }
     if is_svg(path) {
-        return svg_tree(path, false).ok().map_or((0, 0), |t| natural(&t));
+        return svg_tree(path, None).ok().map_or((0, 0), |t| natural(&t));
     }
     let fits = |(w, h): (u32, u32)| w <= MAX_PIXELS_SIDE && h <= MAX_PIXELS_SIDE && u64::from(w) * u64::from(h) * 4 <= MAX_ALLOC;
     image::image_dimensions(path).ok().filter(|&wh| fits(wh)).unwrap_or((0, 0))
@@ -495,7 +496,7 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
     // 24px across is widened as much as a photo), within `MAX_SIDE`;
     // laid out at its own size.
     if is_svg(path) {
-        let tree = svg_tree(path, true)?;
+        let tree = svg_tree(path, Some(&usvg::FontdbResolver::system()))?;
         let (w, h) = natural(&tree);
         let long = w.max(h) as f32;
         let side = (2.0 * long).max(SVG_SIDE_LEAST as f32).min(MAX_SIDE as f32);
@@ -588,14 +589,13 @@ const SVG_SIDE_LEAST: u32 = 1200;
 
 /// An SVG read, with nothing run (an SVG's scripts are never read): its
 /// text in the system's fonts, when it's to be drawn; just its size, not.
-fn svg_tree(path: &Path, fonts: bool) -> Result<resvg::usvg::Tree, String> {
-    use resvg::usvg;
+fn svg_tree(path: &Path, fonts: Option<&usvg::FontdbResolver>) -> Result<usvg::Tree, String> {
     let data = std::fs::read(path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "not found".to_string() } else { e.to_string() })?;
-    let mut opt = usvg::Options::default();
-    if fonts {
-        opt.fontdb_mut().load_system_fonts();
+    let mut resolvers = usvg::Resolvers::default();
+    if let Some(font) = fonts {
+        resolvers.font = font;
     }
-    let tree = usvg::Tree::from_data(&data, &opt).map_err(|_| "it isn't a drawing Carnet can read".to_string())?;
+    let tree = usvg::Tree::from_data(&data, &usvg::Options::default(), &resolvers).map_err(|_| "it isn't a drawing Carnet can read".to_string())?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
         return Err("it draws nothing".to_string());
@@ -604,7 +604,7 @@ fn svg_tree(path: &Path, fonts: bool) -> Result<resvg::usvg::Tree, String> {
 }
 
 /// A drawing's own size, in whole pixels.
-fn natural(tree: &resvg::usvg::Tree) -> (u32, u32) {
+fn natural(tree: &usvg::Tree) -> (u32, u32) {
     let s = tree.size();
     ((s.width().round() as u32).max(1), (s.height().round() as u32).max(1))
 }
@@ -614,13 +614,13 @@ fn natural(tree: &resvg::usvg::Tree) -> (u32, u32) {
 /// at the size it will be kept at, never blurred up from a small one. Its
 /// text in the system's fonts.
 fn draw_svg(path: &Path, most_w: u32, most_h: u32) -> Result<Decoded, String> {
-    let tree = svg_tree(path, true)?;
+    let tree = svg_tree(path, Some(&usvg::FontdbResolver::system()))?;
     let size = tree.size();
     draw(&tree, (most_w as f32 / size.width()).min(most_h as f32 / size.height()))
 }
 
 /// A drawing drawn at `k` times its own size, as RGBA.
-fn draw(tree: &resvg::usvg::Tree, k: f32) -> Result<Decoded, String> {
+fn draw(tree: &usvg::Tree, k: f32) -> Result<Decoded, String> {
     use resvg::tiny_skia;
     let size = tree.size();
     let (w, h) = (((size.width() * k).round() as u32).max(1), ((size.height() * k).round() as u32).max(1));
@@ -723,6 +723,27 @@ pub(crate) mod tests {
     #[test]
     fn elsewhere_a_heic_photo_says_where_it_shows() {
         assert_eq!(decode(&heic()).err().as_deref(), Some(HEIC_ELSEWHERE));
+    }
+
+    #[test]
+    fn gzipped_svg_text_is_drawn_with_the_selected_font() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("label.svgz");
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><text y="25" font-family="Inter">Carnet</text></svg>"#).unwrap();
+        std::fs::write(&path, gzip.finish().unwrap()).unwrap();
+        assert_eq!(size(&path), (100, 40));
+
+        let fonts = usvg::FontdbResolver::new(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_font_data(include_bytes!("../assets/fonts/Inter-Regular.ttf").to_vec());
+            db
+        });
+        let tree = svg_tree(&path, Some(&fonts)).unwrap();
+        let drawn = draw(&tree, 1.0).unwrap();
+        assert!(drawn.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     }
 
     /// A drawing in a note: its size from the file before any pixels,

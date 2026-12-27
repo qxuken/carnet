@@ -349,6 +349,26 @@ mod tests {
     const BASE: &str = "# Shop\n\n- [ ] milk\n- [ ] bread\n- [ ] eggs\n";
 
     #[test]
+    fn loro_1_16_2_snapshots_and_updates_keep_history_across_edits() {
+        let loaded = NoteDoc::load(include_bytes!("../protocol/loro-1.16.2.snapshot"), 56).unwrap();
+        let peer = NoteDoc::new(57);
+        peer.import(include_bytes!("../protocol/loro-1.16.2.updates")).unwrap();
+        let history = loaded.history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].device, Some(vec![0xca, 0x40]));
+        assert_eq!(loaded.text_at(&history[1].version).unwrap(), "# Trip\n\nTrain 🚆");
+        assert_eq!(loaded.text(), "# Trip\n\nTrain 🚆 to Zürich");
+        assert_eq!(peer.history(), history);
+        assert_eq!(peer.text(), loaded.text());
+
+        assert!(loaded.record("# Trip\n\nTrain 🚆 to Zürich!", Origin::OtherApp));
+        peer.import(&loaded.updates()).unwrap();
+        assert_eq!(peer.history().len(), 3);
+        assert_eq!(peer.history(), loaded.history());
+        assert_eq!(peer.text(), loaded.text());
+    }
+
+    #[test]
     fn a_note_keeps_every_byte_and_skips_no_op_saves() {
         let n = NoteDoc::new(1);
         assert!(n.record("# Покупки\r\n\r\n- [x] хлеб 🥖\r\n", Origin::Import));
