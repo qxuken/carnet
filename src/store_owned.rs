@@ -224,22 +224,9 @@ impl Store {
         let dir = self.dir.join(ATTACHMENTS);
         fs::create_dir_all(&dir)?;
         let stem = slug(&stem_of(from)).replace(' ', "-");
-        let to = free_file(&dir, &stem, ext);
+        let to = free_file(&dir, &stem, ext)?;
         if !(link && fs::hard_link(from, &to).is_ok()) {
-            fs::copy(from, &to)?;
-            // A copy is a file to open, whatever the one it came from
-            // was: on a Mac or Linux, not a program by its mode (a
-            // `README` that ran). A second name for the user's own file
-            // is that file, left as it is.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&to) {
-                    let mut mode = meta.permissions();
-                    mode.set_mode(mode.mode() & !0o111);
-                    let _ = fs::set_permissions(&to, mode);
-                }
-            }
+            copy_new(from, &to)?;
         }
         Ok(to)
     }

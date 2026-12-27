@@ -1068,7 +1068,7 @@ impl Store {
         let leaf = folder.rsplit('/').next().unwrap_or(folder);
         let mut to = bin.join(leaf);
         let mut n = 2;
-        while to.exists() {
+        while occupied(&to)? {
             to = bin.join(format!("{leaf} {n}"));
             n += 1;
         }
@@ -1206,7 +1206,7 @@ impl Store {
         fs::create_dir_all(self.inside(self.folder_dir(folder))?)?;
         if let Some(from) = self.notes[i].path.clone() {
             let to = self.inside(self.free_path(&stem_of(&from), None, folder)?)?;
-            rename_retrying(&from, &to)?;
+            publish_new(&from, &to)?;
             self.notes[i].renamed_to(to);
         }
         let old = std::mem::replace(&mut self.notes[i].folder, folder.to_string());
@@ -1270,7 +1270,7 @@ impl Store {
     pub fn save_attachment_as(&self, folder: &str, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<String> {
         let dir = self.dir.join(ATTACHMENTS);
         fs::create_dir_all(&dir)?;
-        let path = free_file(&dir, &slug(stem).replace(' ', "-"), ext);
+        let path = free_file(&dir, &slug(stem).replace(' ', "-"), ext)?;
         write_attachment(&path, bytes, |_| {})?;
         Ok(relative(&self.folder_dir(folder), &path))
     }
@@ -1376,13 +1376,12 @@ impl Store {
             }
             let stem = slug(&stem_of(from)).replace(' ', "-");
             let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            let to = free_file(&dir, &stem, &ext);
+            let Ok(to) = free_file(&dir, &stem, &ext) else { continue };
             if named.contains(&file_name(&to).to_lowercase()) {
                 self.gather_seen.insert(from.clone());
                 continue;
             }
-            if fs::hard_link(from, &to).is_err() && fs::copy(from, &to).is_err() {
-                let _ = fs::remove_file(&to);
+            if fs::hard_link(from, &to).is_err() && copy_new(from, &to).is_err() {
                 continue;
             }
             moved.insert(k.clone(), (from.clone(), to));
@@ -2502,7 +2501,7 @@ impl Store {
                     }
                 }
                 let to = self.inside(to)?;
-                rename_retrying(&path, &to)?;
+                publish_new(&path, &to)?;
                 self.notes[i].renamed_to(to);
                 if let (Some(rel), Some(r)) = (self.notes[i].rel_path(), self.replica.as_mut()) {
                     let _ = r.moved(*key, &rel);
@@ -2523,7 +2522,7 @@ impl Store {
         fs::create_dir_all(&bin)?;
         let mut to = bin.join(format!("{}.md", place.name));
         let mut n = 2;
-        while to.exists() {
+        while occupied(&to)? {
             to = bin.join(format!("{} {n}.md", place.name));
             n += 1;
         }
@@ -2563,7 +2562,7 @@ impl Store {
             {
                 let to = self.inside(self.free_path(&place.name, Some(&path), &place.folder)?)?;
                 if !same_path(&to, &path) {
-                    rename_retrying(&path, &to)?;
+                    publish_new(&path, &to)?;
                     self.notes[i].renamed_to(to);
                     if let (Some(rel), Some(r)) = (self.notes[i].rel_path(), self.replica.as_mut()) {
                         let _ = r.moved(key, &rel);
@@ -2603,12 +2602,12 @@ impl Store {
                     let bin = self.dir.join(TRASH);
                     let mut to = bin.join(format!("{}.md", place.name));
                     let mut n = 2;
-                    while to.exists() {
+                    while occupied(&to)? {
                         to = bin.join(format!("{} {n}.md", place.name));
                         n += 1;
                     }
                     let to = self.inside(to)?;
-                    rename_retrying(&from, &to)?;
+                    publish_new(&from, &to)?;
                     if let Some(r) = self.replica.as_mut() {
                         let _ = r.moved(key, &format!("{TRASH}/{}", file_name(&to)));
                     }
@@ -2888,7 +2887,7 @@ impl Store {
         let stem = format!("{} ({label})", slug(&stem_of(path)));
         let mut to = bin.join(format!("{stem}.md"));
         let mut n = 2;
-        while to.try_exists()? {
+        while occupied(&to)? {
             // A failed merge may be retried before the next edit.
             if self.origins().get(&file_name(&to)).is_some_and(|(f, name, _, _)| f == folder && name == &file_name(path))
                 && fs::symlink_metadata(&to)?.is_file() && fs::read(&to)? == before.as_bytes() {
@@ -3016,8 +3015,7 @@ impl Store {
         let to = self.free_path(&format!("{stem} (recovered)"), None, folder).ok()?;
         // No replacement even if another process took the name, and no
         // second copy of the bytes needed on a nearly full disk.
-        fs::hard_link(path, &to).ok()?;
-        let _ = fs::remove_file(path);
+        publish_new(path, &to).ok()?;
         Some(to)
     }
 
@@ -3060,11 +3058,11 @@ impl Store {
             fs::create_dir_all(&bin)?;
             let mut to = bin.join(file_name(&path));
             let mut n = 2;
-            while to.exists() {
+            while occupied(&to)? {
                 to = bin.join(format!("{} {n}.md", stem_of(&path)));
                 n += 1;
             }
-            rename_retrying(&path, &to)?;
+            publish_new(&path, &to)?;
             let photos = self.attachment_snapshot(std::iter::once(&self.notes[i]));
             self.trashed_attachments.insert(to.clone(), photos);
             // Pinned, it comes back pinned.
@@ -3169,7 +3167,7 @@ impl Store {
         let stem = name.strip_suffix(".md").unwrap_or(name);
         fs::create_dir_all(self.inside(self.folder_dir(folder))?)?;
         let to = self.inside(self.free_path(stem, None, folder)?)?;
-        rename_retrying(from, &to)?;
+        publish_new(from, &to)?;
         let pinned = self.origins().get(&file_name(from)).is_some_and(|o| o.3);
         self.trashed_attachments.remove(from);
         self.note_origin(from, None);
@@ -3469,7 +3467,7 @@ impl Store {
                     .as_deref()
                     .is_some_and(|q| same_path(q, &p) && taken_by_other(q))
             });
-            let occupied = p.try_exists()? || crate::disk::has_cloud_placeholder(&p);
+            let occupied = occupied(&p)?;
             if !used_in_memory && (!occupied || !taken_by_other(&p)) {
                 return Ok(p);
             }
@@ -3821,9 +3819,18 @@ fn relative(from: &Path, to: &Path) -> String {
     out.join("/")
 }
 
+/// A dangling symlink or offloaded file still owns its name.
+fn occupied(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(crate::disk::has_cloud_placeholder(path)),
+        Err(e) => Err(e),
+    }
+}
+
 /// `stem.ext`, or `stem-2.ext`, ... — the first name not taken in `dir`.
 /// With no `ext`, `stem`, `stem-2`, ...
-fn free_file(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+fn free_file(dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
     let dot = if ext.is_empty() { "" } else { "." };
     let mut n = 1;
     loop {
@@ -3833,8 +3840,8 @@ fn free_file(dir: &Path, stem: &str, ext: &str) -> PathBuf {
             format!("{stem}-{n}{dot}{ext}")
         };
         let p = dir.join(name);
-        if !p.exists() {
-            return p;
+        if !occupied(&p)? {
+            return Ok(p);
         }
         n += 1;
     }
@@ -3862,44 +3869,36 @@ pub(crate) fn write_attachment(path: &Path, bytes: &[u8], mark: impl FnOnce(&Pat
     })
 }
 
-fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
-    // A local file may have taken the name since the transfer started.
-    // On macOS a new hard link can also announce its parent as a newly
-    // created folder, making the watcher rescan the vault on autosave.
-    #[cfg(target_os = "macos")]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        match renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE) {
-            Ok(()) => {
-                mark_own(path);
-                return Ok(());
+/// A new name can be taken at any point during a save or restore.
+/// Never fall back to a check followed by a replacing rename.
+fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_with_retry(from, to, |from, to| {
+        match crate::disk::rename_new(from, to) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                fs::hard_link(from, to)?;
+                fs::remove_file(from)
             }
-            // Some volumes do not support exclusive rename.
-            Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {}
-            Err(e) => return Err(e.into()),
+            result => result,
         }
-    }
-    match fs::hard_link(tmp, path) {
-        Ok(()) => {
-            let _ = fs::remove_file(tmp);
-            mark_own(path);
-            Ok(())
-        }
-        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) => {
-            // FAT and some cloud folders lack hard links. Recheck even
-            // dangling links immediately before the ordinary rename.
-            match fs::symlink_metadata(path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    fs::rename(tmp, path)?;
-                    mark_own(path);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-                Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+    })
+}
+
+/// Copy only into our staging file. A concurrent import may have claimed
+/// the final name while we were still copying a large attachment.
+fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    write_staged(to, spare_stage(to), publish_new, |_, tmp| {
+        fs::copy(from, tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut mode = fs::metadata(tmp)?.permissions();
+            if mode.mode() & 0o111 != 0 {
+                mode.set_mode(mode.mode() & !0o111);
+                fs::set_permissions(tmp, mode)?;
             }
         }
-        Err(e) => Err(e),
-    }
+        Ok(())
+    })
 }
 
 /// The files the app wrote, renamed or removed itself, each as it left
@@ -4095,15 +4094,19 @@ pub use carnet_core::name::slug;
 /// A rename that rides out the moment another program (a sync client, an
 /// indexer, a virus scanner) holds the file open, as Windows makes it fail.
 fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    rename_with_retry(from, to, |from, to| fs::rename(from, to))
+}
+
+fn rename_with_retry(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
     let mut tries = 0;
     loop {
-        match fs::rename(from, to) {
+        match rename(from, to) {
             Ok(()) => {
                 mark_own(from);
                 mark_own(to);
                 return Ok(());
             }
-            Err(e) if tries < 6 && e.kind() != io::ErrorKind::NotFound => {
+            Err(e) if tries < 6 && !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists | io::ErrorKind::Unsupported) => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(40 * tries));
             }
@@ -4634,6 +4637,39 @@ mod tests {
         }
         drop(writer);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_links_reserve_note_and_attachment_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_with(dir.path().to_owned(), None).unwrap();
+        let files = dir.path().join(ATTACHMENTS);
+        fs::create_dir_all(&files).unwrap();
+        for link in [dir.path().join("Trip.md"), files.join("Trip.pdf")] {
+            std::os::unix::fs::symlink("missing", link).unwrap();
+        }
+        assert_eq!(store.free_path("Trip", None, "").unwrap(), dir.path().join("Trip 2.md"));
+        let from = dir.path().join("Trip.pdf");
+        fs::write(&from, "itinerary").unwrap();
+        assert_eq!(store.copy_in_file(&from).unwrap(), files.join("Trip-2.pdf"));
+        assert!(!files.join("missing").exists());
+        assert!(files.join("Trip.pdf").is_symlink());
+    }
+
+    #[test]
+    fn competing_move_and_attachment_copy_preserve_both_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Résumé.pdf");
+        let target = dir.path().join("Travel.pdf");
+        fs::write(&source, "first").unwrap();
+        fs::write(&target, "second").unwrap();
+        for operation in [copy_new, publish_new] {
+            assert_eq!(operation(&source, &target).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&source).unwrap(), "first");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
     }
 
     #[test]
