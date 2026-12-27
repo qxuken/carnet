@@ -11,11 +11,13 @@ license = "MIT OR Apache-2.0"
 [workspace]
 members = [".", "crates/carnet-core", "crates/carnet-sync", "crates/carnet-server", "crates/carnet-web"]
 default-members = [".", "crates/carnet-core", "crates/carnet-sync", "crates/carnet-server", "crates/carnet-web"]
-exclude = ["fuzz", "third_party/accesskit"]
+exclude = ["fuzz", "third_party/accesskit", "third_party/postcard"]
 
 [patch.crates-io]
 # The published Unix adapter still requires zbus 5. See third_party/accesskit.
 accesskit_unix = { path = "third_party/accesskit/unix" }
+# serde_columnar requests postcard's default embedded vector support.
+postcard = { path = "third_party/postcard" }
 
 [dependencies]
 carnet-core = { path = "crates/carnet-core" }
@@ -86,7 +88,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
 axum = "0.8"
 # src/sync_tests.rs: a vault written as a hostile or older device would,
 # past what carnet-sync writes. The version carnet-sync pins.
-loro = "=1.16.2"
+loro = "=1.21.3"
 
 # The Windows executable's icon and version (packaging/windows/carnet.rc).
 [build-dependencies]

@@ -20,6 +20,9 @@ carnet-server = { path = "../crates/carnet-server" }
 [workspace]
 members = ["."]
 
+[patch.crates-io]
+postcard = { path = "../third_party/postcard" }
+
 [profile.release]
 debug = 1
 
