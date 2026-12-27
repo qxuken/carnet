@@ -286,7 +286,7 @@ impl Store {
             }
             // The attachment may outlive the move in another note
             // or its history. Editing the original must not change it.
-            write_staged(&m.from, spare_stage(&m.from), publish_attachment, |_, tmp| {
+            write_staged(&m.from, spare_stage(&m.from), publish_new, |_, tmp| {
                 fs::copy(&m.to, tmp).map(|_| ())
             })?;
         }

@@ -1682,8 +1682,8 @@ impl Store {
             // The vault can be full or offline while app data is still
             // writable. Don't wait for a clean shutdown to use it.
             let _ = self.keep_crash_copy(i);
-        } else if let Some(copy) = self.crash_copies.remove(&id) {
-            let _ = fs::remove_file(copy.path);
+        } else {
+            self.retire_draft(id);
         }
         result
     }
@@ -1716,7 +1716,8 @@ impl Store {
             }
         };
         let text = note.markdown();
-        write_made(&target, &text, Some(note.created))?;
+        let publish = if current.as_ref() == Some(&target) { rename_retrying } else { publish_new };
+        write_made(&target, &text, Some(note.created), publish)?;
         if let Some(old) = &current
             && *old != target
         {
@@ -2527,7 +2528,7 @@ impl Store {
             n += 1;
         }
         let to = self.inside(to)?;
-        write_atomic(&to, text)?;
+        write_new_note(&to, text)?;
         self.note_origin(&to, Some((&place.folder, &format!("{}.md", place.name), place.pinned)));
         if let Some(r) = self.replica.as_mut() {
             let _ = r.record(key, &format!("{TRASH}/{}", file_name(&to)), text, Origin::OtherApp);
@@ -2766,7 +2767,7 @@ impl Store {
                 self.folders.sort_by_key(|f| f.to_lowercase());
             }
             let path = self.inside(self.free_path(&stem, None, &folder)?)?;
-            write_atomic(&path, &text)?;
+            write_new_note(&path, &text)?;
             self.edited_when(key, &path);
             let (mut note, text) = Note::load_text(&path)?;
             note.key = Some(key);
@@ -2786,8 +2787,16 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        // A failed history index write can leave a note with its key
+        // but no merge base. Neither local writer can safely be replaced.
         let outside = before.as_ref().is_some_and(|file| file != &text
-            && replica.entry(key).is_some_and(|e| e.hash != carnet_sync::text_hash(file)));
+            && replica.entry(key).is_none_or(|e| e.hash != carnet_sync::text_hash(file)));
+        // A pending folder scan may still list a removed file. An empty
+        // incoming note has nothing to put there or to merge on its own.
+        if before.is_none() && text.is_empty() && !self.notes[i].dirty {
+            return Ok(Remote::Same);
+        }
+        let matches_file = before.as_ref() == Some(&text);
         let before = before.unwrap_or_default();
         let editor = self.notes[i].dirty.then(|| self.notes[i].markdown());
         if editor.is_some() || outside {
@@ -2803,24 +2812,34 @@ impl Store {
             if let Some(words) = &editor {
                 edits.push((words.as_str(), Origin::Save));
             }
-            let staged = self.replica.as_mut().unwrap().prepare_merge(key, &edits)?;
-            let merged = staged.as_ref().map_or(text, |m| m.text());
+            let staged = self.replica.as_mut().unwrap().prepare_merge(key, &edits)?
+                .ok_or_else(|| io::Error::other("The previous version is missing. Keep a copy of your edits before retrying sync."))?;
+            let merged = staged.text();
             for (words, _) in edits {
                 self.keep_before_sync(&self.notes[i].folder, &path, words, &merged)?;
             }
             write_atomic(&path, &merged)?;
-            if let Some(m) = staged { m.commit(self.replica.as_mut().unwrap())?; }
+            staged.commit(self.replica.as_mut().unwrap())?;
             let (fresh, written) = self.notes[i].reread(&path)?;
             self.reloaded(i, fresh);
+            self.retire_draft(self.notes[i].id);
             self.track(i, &written, if editor.is_some() { Origin::Save } else { Origin::OtherApp });
             return Ok(if editor.is_some() { Remote::Merged(i) } else { Remote::Updated(i) });
         }
-        if before == text {
-            return Ok(Remote::Same);
+        if matches_file {
+            // A crash can interrupt us between writing Markdown and
+            // recording its version. Leaving the old base would replay
+            // these same edits again on the next incoming change.
+            let rel = self.notes[i].rel_path().expect("note has a path");
+            replica.record(key, &rel, &text, Origin::OtherApp)?;
+            if self.notes[i].disk_hash == Some(carnet_sync::text_hash(&text)) {
+                return Ok(Remote::Same);
+            }
+        } else {
+            self.keep_before_sync(&self.notes[i].folder, &path, &before, &text)?;
+            write_atomic(&path, &text)?;
+            self.edited_when(key, &path);
         }
-        self.keep_before_sync(&self.notes[i].folder, &path, &before, &text)?;
-        write_atomic(&path, &text)?;
-        self.edited_when(key, &path);
         let (fresh, written) = self.notes[i].reread(&path)?;
         self.reloaded(i, fresh);
         self.track(i, &written, Origin::OtherApp);
@@ -2878,7 +2897,7 @@ impl Store {
             to = bin.join(format!("{stem} {n}.md"));
             n += 1;
         }
-        write_staged(&to, spare_stage(&to), publish_attachment, |file, _| file.write_all(before.as_bytes()))?;
+        write_staged(&to, spare_stage(&to), publish_new, |file, _| file.write_all(before.as_bytes()))?;
         if fs::read(&to)? != before.as_bytes() {
             return Err(io::Error::other("Couldn't verify the recovery copy in Deleted."));
         }
@@ -2892,7 +2911,7 @@ impl Store {
         let path = note.path.clone().unwrap_or_default();
         let folder = note.folder.clone();
         let copy = self.free_path(&format!("{} (conflict)", stem_of(&path)), None, &folder)?;
-        write_atomic(&copy, &note.markdown())?;
+        write_new_note(&copy, &note.markdown())?;
         let mut mine = Note::load(&copy)?;
         mine.pinned = false;
         mine.folder = folder.clone();
@@ -2928,6 +2947,12 @@ impl Store {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    fn retire_draft(&mut self, id: u64) {
+        if let Some(copy) = self.crash_copies.remove(&id) {
+            let _ = fs::remove_file(copy.path);
+        }
     }
 
     /// Write a new record before retiring the prior one. A second
@@ -2968,10 +2993,8 @@ impl Store {
         let note = &self.notes[i];
         let stem = format!("{} (unsaved)", slug(note.display_title()));
         let path = self.free_path(&stem, None, &note.folder)?;
-        write_atomic(&path, &note.markdown())?;
-        if let Some(copy) = self.crash_copies.remove(&note.id) {
-            let _ = fs::remove_file(copy.path);
-        }
+        write_new_note(&path, &note.markdown())?;
+        self.retire_draft(note.id);
         Ok(path)
     }
 
@@ -3015,7 +3038,7 @@ impl Store {
             let Ok(dir) = self.inside(self.folder_dir(folder)) else { continue };
             if fs::create_dir_all(dir).is_err() { continue; }
             let Ok(to) = self.free_path(&slug(stem), None, folder) else { continue };
-            if write_atomic(&to, text).is_ok() {
+            if write_new_note(&to, text).is_ok() {
                 recovered.push((to, folder.to_string()));
                 let _ = fs::remove_file(path);
             }
@@ -3200,7 +3223,7 @@ impl Store {
         fs::create_dir_all(&to_dir)?;
         let to = self.inside(self.free_path(&plain(&stem_of(from)), None, folder)?)?;
         // Born when the file was, so it sorts by Created as it was made.
-        write_made(&to, &text, meta.created().or_else(|_| meta.modified()).ok())?;
+        write_made(&to, &text, meta.created().or_else(|_| meta.modified()).ok(), publish_new)?;
         if !folder.is_empty() && !self.folders.iter().any(|f| f == folder) {
             self.folders.push(folder.to_string());
             self.folders.sort_by_key(|f| f.to_lowercase());
@@ -3832,14 +3855,14 @@ fn wall_clock(at: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> String {
 /// A new attachment. Mark downloads on the very file that will be
 /// published, even if an earlier interrupted save took the usual name.
 pub(crate) fn write_attachment(path: &Path, bytes: &[u8], mark: impl FnOnce(&Path)) -> io::Result<()> {
-    write_staged(path, spare_stage(path), publish_attachment, |f, tmp| {
+    write_staged(path, spare_stage(path), publish_new, |f, tmp| {
         f.write_all(bytes)?;
         mark(tmp);
         Ok(())
     })
 }
 
-fn publish_attachment(tmp: &Path, path: &Path) -> io::Result<()> {
+fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     // A local file may have taken the name since the transfer started.
     match fs::hard_link(tmp, path) {
         Ok(()) => {
@@ -4084,7 +4107,13 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    write_made(path, text, None)
+    write_made(path, text, None, rename_retrying)
+}
+
+/// A free name is only a suggestion. Someone else may save a note
+/// there while an import, recovery or sync is writing its staged copy.
+fn write_new_note(path: &Path, text: &str) -> io::Result<()> {
+    write_made(path, text, None, publish_new)
 }
 
 const SAVE_PREFIX: &str = ".carnet-save-";
@@ -4092,7 +4121,7 @@ const SAVE_PREFIX: &str = ".carnet-save-";
 /// [`write_atomic`], the file born at `made` (by default when the one it
 /// replaces was) where the system lets that be set: a save is a new file
 /// taking the old one's place, which would be born anew at every save.
-fn write_made(path: &Path, text: &str, made: Option<SystemTime>) -> io::Result<()> {
+fn write_made(path: &Path, text: &str, made: Option<SystemTime>, publish: fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
     // Never publish a note that the next open would have to quarantine.
     if is_markdown(path) && text.contains('\0') {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Remove the binary data before saving this note."));
@@ -4108,7 +4137,7 @@ fn write_made(path: &Path, text: &str, made: Option<SystemTime>) -> io::Result<(
         path.with_extension("md.tmp")
     };
     let made = made.or_else(|| fs::metadata(path).and_then(|m| m.created()).ok());
-    write_staged(path, tmp, rename_retrying, |f, _| {
+    write_staged(path, tmp, publish, |f, _| {
         if recoverable {
             // On volumes without advisory locks, recovery skips the file.
             if let Err(fs::TryLockError::WouldBlock) = f.try_lock() {
@@ -4593,13 +4622,23 @@ mod tests {
     }
 
     #[test]
+    fn recovery_cannot_overwrite_another_writers_new_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_with(dir.path().to_owned(), None).unwrap();
+        let target = store.free_path("Trip (unsaved)", None, "").unwrap();
+        fs::write(&target, "From a second window").unwrap();
+        assert_eq!(write_new_note(&target, "Draft").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "From a second window");
+    }
+
+    #[test]
     fn interrupted_save_never_truncates_an_existing_sidecar() {
         let dir = temp_dir("interrupted-legacy");
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("Trip.md");
         let sidecar = target.with_extension("md.tmp");
         fs::write(&sidecar, "Unpublished words").unwrap();
-        write_made(&target, "A later edit", Some(SystemTime::now())).unwrap();
+        write_made(&target, "A later edit", Some(SystemTime::now()), publish_new).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "A later edit");
         assert_eq!(fs::read_to_string(&sidecar).unwrap(), "Unpublished words");
         fs::remove_dir_all(dir).unwrap();
@@ -4804,6 +4843,88 @@ mod tests {
         assert!(store.rescan());
         assert_eq!(store.notes[0].title, "Downloaded");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_remote_update_does_not_recreate_a_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        fs::write(&path, "# Trip\n").unwrap();
+        let mut s = Store::open(dir).unwrap();
+        let key = s.notes[0].key.unwrap();
+        fs::remove_file(&path).unwrap();
+        s.replica.as_mut().unwrap().doc(&key.to_string()).record("", Origin::Save);
+        assert!(matches!(s.remote_changed(key), Ok(Remote::Same)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_remote_change_without_a_merge_base_does_not_discard_the_editor() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        let original = "# Trip\n\nStart\n";
+        fs::write(&path, original).unwrap();
+        let mut s = Store::open(dir).unwrap();
+        let key = s.notes[0].key.unwrap();
+        // A failed index append can leave the key without a file version.
+        let r = s.replica.as_mut().unwrap();
+        r.forget(key).unwrap();
+        r.doc(&key.to_string()).record("# Trip\n\nThe train leaves at six.\n", Origin::Save);
+        s.notes[0].doc.push(Block::text("Passport"));
+        s.notes[0].touch();
+        assert!(s.remote_changed(key).is_err());
+        assert!(s.notes[0].dirty && s.notes[0].markdown().contains("Passport"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(s.deferred.contains(&key));
+    }
+
+    #[test]
+    fn a_successful_remote_merge_retires_the_failed_save_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("Trip.md"), "# Trip\n\nStart\n").unwrap();
+        let mut s = Store::open(dir.clone()).unwrap();
+        let key = s.notes[0].key.unwrap();
+        s.notes[0].doc.push(Block::text("Passport"));
+        s.notes[0].touch();
+        s.incomplete.push(dir.clone());
+        assert!(s.save(0, false).is_err());
+        s.incomplete.clear();
+        s.replica.as_mut().unwrap().doc(&key.to_string()).record("# Trip\n\nEarlier\n\nStart\n", Origin::Save);
+        assert!(matches!(s.remote_changed(key), Ok(Remote::Merged(0))));
+        drop(s);
+        let s = Store::open(dir).unwrap();
+        assert_eq!(s.notes.len(), 1);
+        assert!(s.notes[0].markdown().contains("Passport") && s.notes[0].markdown().contains("Earlier"));
+    }
+
+    #[test]
+    fn retry_after_the_remote_file_was_written_advances_the_merge_base() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        fs::write(&path, "# Trip\n\nStart\n").unwrap();
+        let mut s = Store::open(dir.clone()).unwrap();
+        let key = s.notes[0].key.unwrap();
+        let received = "# Trip\n\nStart\n\nTickets\n";
+        s.replica.as_mut().unwrap().doc(&key.to_string()).record(received, Origin::Save);
+        s.unavailable.push(path.clone());
+        assert!(s.remote_changed(key).is_err());
+        // Interrupted after publishing Markdown but before recording its version.
+        fs::write(&path, received).unwrap();
+        drop(s);
+        let mut s = Store::open(dir).unwrap();
+        assert!(s.deferred.is_empty());
+        let next = format!("{received}\nPassport\n");
+        s.replica.as_mut().unwrap().doc(&key.to_string()).record(&next, Origin::Save);
+        s.remote_changed(key).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), next);
     }
 
     #[test]
