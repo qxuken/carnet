@@ -560,7 +560,7 @@ fn kept_state_opens_in_later_builds_and_not_in_earlier_ones() {
     let k = Key::random().to_string();
     let field = |b: &[u8]| [&(b.len() as u32).to_be_bytes()[..], b].concat();
     let old = [b"CRS1".as_slice(), &field(&42u64.to_be_bytes()), &field(k.as_bytes()), &field(&doc.to_bytes())].concat();
-    let web = Notes::open(ORIGIN, me.clone(), "Phone", &old, 99).unwrap();
+    let mut web = Notes::open(ORIGIN, me.clone(), "Phone", &old, 99).unwrap();
     assert_eq!(web.session.cursor(), 42);
     assert_eq!(web.rooms.docs[&k].text(), "# Kept\n");
     let saved = web.save();
@@ -576,6 +576,21 @@ fn kept_state_opens_in_later_builds_and_not_in_earlier_ones() {
     assert!(empty.rooms.docs.is_empty());
     for damaged in [b"not state".as_slice(), b"CRS", b"CRS1", &saved[..saved.len() - 1]] {
         assert_eq!(Notes::open(ORIGIN, me.clone(), "Phone", damaged, 99).err(), Some(StateError::Damaged));
+    }
+    // Complete outer fields can still contain ambiguous notes, unfinished
+    // drafts or invalid deletions. Refuse them before changing a live tab.
+    let duplicate = NoteDoc::new(2);
+    duplicate.record("# Different\n", Origin::Save);
+    for (name, value) in [
+        (k.as_bytes(), duplicate.to_bytes()),
+        (b"~fresh", field(k.as_bytes())),
+        (b"~forgotten", b"room invalid\n".to_vec()),
+        (b"~forgotten", b"picture incomplete\n".to_vec()),
+    ] {
+        let damaged = [saved.as_slice(), &field(name), &field(&value)].concat();
+        assert_eq!(Notes::open(ORIGIN, me.clone(), "Phone", &damaged, 99).err(), Some(StateError::Damaged));
+        assert!(!web.merge_saved(&damaged, &mut rng));
+        assert_eq!(web.save(), saved);
     }
 }
 
@@ -1875,6 +1890,31 @@ fn deletion_keeps_an_attachment_from_before_a_folder_move() {
     assert!(web.set_trashed(&gone, true, &mut rng));
     assert!(web.delete_forever(&gone, &mut rng));
     assert_eq!(web.file_id(path), Some(id));
+}
+
+#[test]
+fn a_tab_merging_an_offline_deletion_keeps_bytes_reused_at_another_path() {
+    let mut rng = Seeded(159);
+    let (mut hub, mut desk, mut web) = two(&mut rng);
+    let bytes = vec![9; 4096];
+    let id = web.upload("attachments/old.pdf", bytes.clone()).unwrap();
+    let key = web.create("");
+    web.edit(&key, &web.source(&key).unwrap().1, "# Old\n\n[File](attachments/old.pdf)", &mut rng).unwrap();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    let mut offline = Notes::open(ORIGIN, web.me.clone(), "Browser", &web.save(), 390).unwrap();
+    assert!(offline.set_trashed(&key, true, &mut rng));
+    assert!(offline.delete_forever(&key, &mut rng));
+    assert_eq!(offline.session.pending_removals().1.len(), 1);
+
+    web.upload("attachments/new.pdf", bytes.clone()).unwrap();
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert!(web.merge_saved(&offline.save(), &mut rng));
+    assert_eq!(web.file_id("attachments/new.pdf"), Some(id.clone()));
+    assert!(web.session.pending_removals().1.is_empty());
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert_eq!(web.get_picture("attachments/new.pdf"), Some(id));
+    pump(&mut hub, &mut desk, &mut web, &mut rng);
+    assert!(web.files.iter().any(|(_, file)| file == &bytes));
 }
 
 #[test]

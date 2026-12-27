@@ -332,36 +332,29 @@ impl Notes {
             name: name.to_string(),
         };
         let mut notes = Notes { session: Session::new(id, snapshot.cursor), me, rooms, changed: BTreeSet::new(), vault_moved: false, layout: RefCell::new(None), vault_reads: Cell::new(0), files: Vec::new(), missing: Vec::new(), errors: Vec::new(), said: Vec::new(), summaries: RefCell::new(HashMap::new()), kept: RefCell::new(kept), fresh: HashMap::new(), trashed_files: HashMap::new(), uploads: HashMap::new(), offered: HashSet::new(), sending: HashSet::new(), reviving: HashMap::new(), held: None };
-        notes.restore_pending(snapshot.fresh, snapshot.forgotten);
+        notes.restore_pending(snapshot);
         notes.forget_gone();
         Ok(notes)
     }
 
-    fn restore_pending(&mut self, mut fresh: &[u8], forgotten: &str) {
+    fn restore_pending(&mut self, snapshot: Snapshot<'_>) {
         // The first words may be waiting for replay. Only an unplaced
         // draft can still be discarded when its editor closes.
-        while let (Some(key), Some(folder)) = (take(&mut fresh), take(&mut fresh)) {
-            let (Ok(key), Ok(folder)) = (std::str::from_utf8(key), std::str::from_utf8(folder)) else { continue };
-            if Key::parse(key).is_some()
-                && self.place(key).is_none()
-                && self.rooms.docs.get(key).is_some_and(|d| blank_draft(&d.text()))
-            {
+        for (key, folder) in snapshot.fresh {
+            if self.place(key).is_none() && self.rooms.docs.get(key).is_some_and(|d| blank_draft(&d.text())) {
                 self.fresh.insert(key.to_string(), folder.to_string());
             }
         }
-        // Deleted forever, and files dropped, the server hasn't said
-        // done: said again once in (`picture <id>`, as kept since only
-        // pictures synced).
-        for line in forgotten.lines() {
-            match line.split_once(' ') {
-                Some(("room", room)) => self.session.remove_room(room),
-                Some(("picture", id)) => {
-                    if let Some(id) = unhex(id).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
-                        self.session.drop_blobs(&[id]);
-                    }
-                }
-                _ => {}
-            }
+        for key in snapshot.removed {
+            self.session.remove_room(key);
+        }
+        // A connected tab sends drops immediately, before another login
+        // could check for bytes reused under a new path in the merged vault.
+        let mut dropped = snapshot.dropped;
+        if !dropped.is_empty() {
+            let live: HashSet<_> = self.file_ids().into_iter().collect();
+            dropped.retain(|id| !live.contains(&hex(id)));
+            self.session.drop_blobs(&dropped);
         }
     }
 
@@ -386,7 +379,7 @@ impl Notes {
         let mut changed: Vec<_> = incoming.keys().cloned().collect();
         changed.sort_by_key(|room| room != vault::ROOM);
         self.rooms.docs.append(&mut incoming);
-        self.restore_pending(snapshot.fresh, snapshot.forgotten);
+        self.restore_pending(snapshot);
         self.forget_gone();
         for room in changed {
             if !self.rooms.docs.contains_key(&room) { continue; }
@@ -1685,23 +1678,43 @@ pub fn state_body(state: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
 #[derive(Default)]
 struct Snapshot<'a> {
     cursor: u64,
-    fresh: &'a [u8],
-    forgotten: &'a str,
+    fresh: HashMap<&'a str, &'a str>,
+    removed: Vec<&'a str>,
+    dropped: Vec<BlobId>,
 }
 
 /// Opening and merging both require complete records all the way to EOF.
 fn read_snapshot(mut body: &[u8], mut room: impl FnMut(&str, &[u8]) -> Option<()>) -> Option<Snapshot<'_>> {
     let cursor = u64::from_be_bytes(take(&mut body)?.try_into().ok()?);
     let mut snapshot = Snapshot { cursor, ..Snapshot::default() };
+    let mut seen = HashSet::new();
     while !body.is_empty() {
         let key = std::str::from_utf8(take(&mut body)?).ok()?;
+        if !seen.insert(key) { return None; }
         let bytes = take(&mut body)?;
         match key {
-            FRESH => snapshot.fresh = bytes,
-            FORGOTTEN => snapshot.forgotten = std::str::from_utf8(bytes).ok()?,
+            FRESH => {
+                let mut drafts = bytes;
+                while !drafts.is_empty() {
+                    let key = std::str::from_utf8(take(&mut drafts)?).ok()?;
+                    let folder = std::str::from_utf8(take(&mut drafts)?).ok()?;
+                    Key::parse(key)?;
+                    if snapshot.fresh.insert(key, folder).is_some() { return None; }
+                }
+            }
+            FORGOTTEN => {
+                for line in std::str::from_utf8(bytes).ok()?.lines() {
+                    match line.split_once(' ')? {
+                        ("room", key) if Key::parse(key).is_some() => snapshot.removed.push(key),
+                        ("picture", id) => snapshot.dropped.push(unhex(id)?.try_into().ok()?),
+                        _ => return None,
+                    }
+                }
+            }
             _ => room(key, bytes)?,
         }
     }
+    if snapshot.fresh.keys().any(|key| !seen.contains(key)) { return None; }
     Some(snapshot)
 }
 
