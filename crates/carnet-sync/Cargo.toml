@@ -23,24 +23,22 @@ sha2 = "0.11"
 ed25519-dalek = "3"
 # Sealed boxes (X25519): a new vault key, sent to each device kept when
 # one is removed. The curve ed25519-dalek is already built on.
-curve25519-dalek = { version = "5", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+curve25519-dalek = { version = "5.1", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 bip39 = { version = "3", default-features = false, features = ["std"] }
 # Secrets wiped from memory as they're dropped: the recovery code, the
 # vault key, a password typed.
 zeroize = "1"
 # Pairing a device (§7): SPAKE2 over the server, keyed by a short code.
-# The stable line; it takes its randomness from us (rand_core 0.6's
-# traits, put on `Random`), so it needs no OS's either.
-spake2 = { version = "=0.4.0", default-features = false }
-rand_core = { version = "0.6", default-features = false }
+# Pin the first lines supporting dalek 5 and RustCrypto 0.14 until
+# the stable releases pass the existing pairing and login fixtures.
+spake2 = { version = "=0.5.0-pre.0", default-features = false }
+rand_core = { version = "0.10", default-features = false }
 # Email and password, for a hosted service (§7): OPAQUE, so the password
 # never reaches the server, not even hashed; Argon2id against guessing.
-opaque-ke = { version = "3", default-features = false, features = ["ristretto255-voprf", "argon2"] }
+opaque-ke = { version = "=5.0.0-pre.0", default-features = false, features = ["ristretto255", "argon2"] }
 # Its password hash, Argon2id at parameters of Carnet's own, pinned
 # (password.rs): the crate's defaults could change under an upgrade.
-argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
-# The arrays opaque-ke's hash trait is written in, at its version.
-generic-array = "0.14"
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 
 # Property tests: random notes and edits, shrunk to the smallest that fails
 # (tests/properties.rs). Failures found are kept in proptest-regressions/.
@@ -60,7 +58,7 @@ getrandom = "0.3"
 # so the Windows and Linux cross builds need nothing more.
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"], optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "0.26", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 # Pictures over HTTP (http.rs): the socket's TLS, and its parser of
@@ -71,5 +69,6 @@ httparse = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 
 [features]
+tls = ["dep:rustls"]
 # The desktop's network driver; the PWA and the server leave it out.
-net = ["dep:tokio", "dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots", "dep:futures-util", "dep:tokio-rustls", "dep:httparse", "dep:serde_json"]
+net = ["dep:tokio", "dep:tokio-tungstenite", "tls", "dep:webpki-roots", "dep:futures-util", "dep:tokio-rustls", "dep:httparse", "dep:serde_json"]

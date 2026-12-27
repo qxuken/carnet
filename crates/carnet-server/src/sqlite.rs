@@ -1772,16 +1772,14 @@ mod tests {
         s.add_account(b"alice", true).unwrap();
         let steps = std::sync::Arc::new(AtomicU64::new(0));
         let counter = steps.clone();
-        s.with(b"alice", |db| {
-            db.progress_handler(
-                1,
-                Some(move || {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    false
-                }),
-            )
-        })
-        .unwrap();
+        let (db, _) = s.open.get_mut().get_mut(b"alice".as_slice()).unwrap();
+        db.progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        ).unwrap();
         let mut n = 0;
         let mut write = |s: &mut Sharded| {
             let before = s.live(b"alice", "r");

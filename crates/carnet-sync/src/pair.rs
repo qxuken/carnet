@@ -36,7 +36,7 @@
 //! code's box key. A password and a passkey each come to a secret that
 //! recovers so, in a slot of its own.
 
-use rand_core::{CryptoRng, RngCore};
+use rand_core::{TryCryptoRng, TryRng};
 use spake2::{Ed25519Group, Identity as SpakeId, Password, Spake2};
 
 use crate::crypto::{DeviceKey, Random, RecoveryCode, Ring, Sealed, VaultKey, recovery_message};
@@ -82,26 +82,25 @@ impl PairCode {
     }
 }
 
-/// Our `Random`, as SPAKE2's (and OPAQUE's) `rand_core` 0.6 wants it.
+/// Both PAKEs use the platform randomness supplied by the caller.
 pub(crate) struct Rng<'a, R: Random>(pub(crate) &'a mut R);
 
-impl<R: Random> RngCore for Rng<'_, R> {
-    fn next_u32(&mut self) -> u32 {
-        u32::from_le_bytes(self.0.bytes())
+impl<R: Random> TryRng for Rng<'_, R> {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(u32::from_le_bytes(self.0.bytes()))
     }
-    fn next_u64(&mut self) -> u64 {
-        u64::from_le_bytes(self.0.bytes())
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(u64::from_le_bytes(self.0.bytes()))
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.0.fill(dest);
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         self.0.fill(dest);
         Ok(())
     }
 }
 
-impl<R: Random> CryptoRng for Rng<'_, R> {}
+impl<R: Random> TryCryptoRng for Rng<'_, R> {}
 
 fn pake(code: &PairCode, rng: &mut impl Random) -> (Spake2<Ed25519Group>, Vec<u8>) {
     Spake2::<Ed25519Group>::start_symmetric_with_rng(
@@ -501,7 +500,7 @@ impl PasswordJoiner {
             }
             Carnet::PasswordLoginReply { response } => {
                 let (Some(state), Some(challenge)) = (self.login.take(), self.challenge.take()) else { return };
-                match crate::password::login_finish(state, &self.id, &self.password, &response) {
+                match crate::password::login_finish(state, &self.id, &self.password, &response, rng) {
                     Ok(code) => {
                         let mut r = Recoverer::new(self.origin.clone(), code, self.device.clone(), self.key.clone());
                         r.receive(&challenge);
@@ -578,6 +577,16 @@ impl Enroller {
 mod tests {
     use super::*;
     use crate::crypto::tests::Seeded;
+
+    #[test]
+    fn a_device_can_still_pair_with_spake2_04() {
+        // Fixed transcript from Carnet 105a0c5.
+        let code = PairCode { nameplate: 3, secret: 123456 };
+        let (a, message) = pake(&code, &mut Seeded(697));
+        let peer = [83, 159, 213, 89, 125, 234, 12, 73, 105, 81, 206, 55, 221, 226, 141, 247, 57, 141, 165, 146, 220, 116, 95, 71, 213, 133, 227, 61, 120, 19, 17, 205, 0];
+        assert_eq!(crate::vault::hex(&message), "53a28f728d3abbe4044ed27f326854b238d98bf2a4f04b4c03dcd906b18fa35edf");
+        assert_eq!(crate::vault::hex(&a.finish(&peer).unwrap()), "8fbaa1011ea6b4c407fc3c99aea05982621378889eb7f7604bb4c6f72411fc2e");
+    }
 
     #[test]
     fn a_code_reads_back_as_typed() {

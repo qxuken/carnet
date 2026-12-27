@@ -34,6 +34,16 @@ pub mod signup;
 pub mod vault;
 pub mod wire;
 
+/// Use the same TLS backend for native clients, the server and Postgres.
+/// Rustls deprecated ring because it lacks post-quantum key exchange.
+/// Keep it explicit until the cross builds can ship another provider.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+pub fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[expect(deprecated, reason = "ring is the TLS backend supported by Carnet's cross builds")]
+    let provider = rustls::crypto::ring::default_provider();
+    std::sync::Arc::new(provider)
+}
+
 pub use note::{Error, Key, NoteDoc, Origin, Revision, Version};
 #[cfg(not(target_arch = "wasm32"))]
 pub use replica::{Entry, LAYOUT, Newer, Replica, text_hash};

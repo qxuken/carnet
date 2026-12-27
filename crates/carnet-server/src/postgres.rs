@@ -336,7 +336,7 @@ pub struct Postgres {
 /// `sslmode` asks (`require`), or offered (`prefer`, the default).
 fn tls() -> MakeRustlsConnect {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ClientConfig::builder_with_provider(carnet_sync::tls_provider())
         .with_safe_default_protocol_versions()
         .expect("ring has TLS 1.2 and 1.3")
         .with_root_certificates(roots)
