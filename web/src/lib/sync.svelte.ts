@@ -134,6 +134,17 @@ const KEEP_AT_ONCE = 300;
 /// the browser's own if not.
 const NAME = 'name';
 
+/// Without an identity, existing notes and drafts cannot be associated
+/// with a new pairing. Leave them untouched, even on an older setup tab.
+async function setupRefusal(): Promise<string | null> {
+  const keys = await db.keys();
+  if (keys.includes(IDENTITY)) return 'Carnet is already connected in another tab. Reload this page.';
+  if (keys.some((k) => k === STATE || k === 'revision' || k === UPLOADS || k === UNSENT || k.startsWith(PENDING) || k.startsWith(FILE))) {
+    return 'This browser has saved notes or files but no identity. The saved copy has been left untouched.';
+  }
+  return null;
+}
+
 /// What this browser is called in the other devices' lists: the browser
 /// and the system, "Safari on iPhone", "Chrome on Mac".
 function deviceName(): string {
@@ -398,7 +409,8 @@ class Sync {
   private async open() {
     const me = await sealed.get(IDENTITY, true);
     if (!me) {
-      this.phase = 'setup';
+      this.error = await setupRefusal();
+      if (!this.error) this.phase = 'setup';
       return;
     }
     this.linked = null;
@@ -1236,9 +1248,9 @@ class Sync {
     this.joining = true;
     const joining = this.join;
     void this.tabs.setup(async () => {
-      const occupied = await db.get(IDENTITY);
+      const refused = await setupRefusal();
       if (this.join !== joining) return;
-      if (occupied) throw new Error('Carnet is already connected in another tab. Reload this page.');
+      if (refused) throw new Error(refused);
       await new Promise<void>((resolve) => {
         this.finishSetup = resolve;
         this.connect();
