@@ -2686,7 +2686,7 @@ impl Store {
     pub fn remote_changed(&mut self, key: Key) -> io::Result<Remote> {
         let Some(replica) = self.replica.as_mut() else { return Ok(Remote::Same) };
         replica.persist(key)?;
-        self.deferred.insert(key);
+        let retry = !self.deferred.insert(key);
         self.keep_deferred()?;
         if !self.unavailable.is_empty() {
             return Err(io::Error::other("Waiting for the notes folder to be downloaded and accessible"));
@@ -2694,7 +2694,7 @@ impl Store {
         // Tracking the successfully applied text must advance the replica's
         // file version. Keep the on-disk retry until the write succeeds.
         self.deferred.remove(&key);
-        let result = self.apply_remote(key);
+        let result = self.apply_remote(key, retry);
         if result.is_ok() {
             self.keep_deferred()?;
         } else {
@@ -2703,8 +2703,16 @@ impl Store {
         result
     }
 
-    fn apply_remote(&mut self, key: Key) -> io::Result<Remote> {
+    fn apply_remote(&mut self, key: Key, retry: bool) -> io::Result<Remote> {
         let Some(replica) = self.replica.as_mut() else { return Ok(Remote::Same) };
+        if retry && let Some(rel) = replica.entry(key).map(|e| e.path.clone()) {
+            let path = self.dir.join(&rel);
+            if within(&self.dir, &path) && replica.recover_merge(key, &rel, || read_markdown(&path))?
+                && !self.changed.contains(&key)
+            {
+                self.changed.push(key);
+            }
+        }
         let text = replica.checked_text(key)?;
         if text.contains('\0') {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "The incoming note contains binary data."));
@@ -2727,12 +2735,10 @@ impl Store {
                         None
                     };
                     let merged = staged.as_ref().map_or(text, |m| m.text());
-                    if before != merged {
-                        self.keep_before_sync(&folder, &path, &before, &merged)?;
-                        write_atomic(&path, &merged)?;
-                    }
+                    let write = || if before == merged { Ok(()) } else { write_atomic(&path, &merged) };
+                    self.keep_before_sync(&folder, &path, &before, &merged)?;
                     if let Some(r) = self.replica.as_mut() {
-                        if let Some(m) = staged { m.commit(r)?; }
+                        if let Some(m) = staged { m.publish(r, write)?; } else { write()?; }
                         r.record(key, &rel, &merged, Origin::OtherApp)?;
                     }
                     if outside && !self.changed.contains(&key) {
@@ -2817,12 +2823,24 @@ impl Store {
             for (words, _) in edits {
                 self.keep_before_sync(&self.notes[i].folder, &path, words, &merged)?;
             }
-            write_atomic(&path, &merged)?;
-            staged.commit(self.replica.as_mut().unwrap())?;
-            let (fresh, written) = self.notes[i].reread(&path)?;
-            self.reloaded(i, fresh);
+            // Once Markdown is published, reload the editor even if
+            // installing its history fails. Retrying the original dirty
+            // text against a recovered merge would undo the remote edit.
+            let mut reload = None;
+            let history = staged.publish(self.replica.as_mut().unwrap(), || {
+                write_atomic(&path, &merged)?;
+                reload = Some(self.notes[i].reread(&path));
+                Ok(())
+            });
+            let written = reload.transpose()?.map(|(fresh, text)| {
+                self.reloaded(i, fresh);
+                text
+            });
+            history?;
             self.retire_draft(self.notes[i].id);
-            self.track(i, &written, if editor.is_some() { Origin::Save } else { Origin::OtherApp });
+            let rel = self.notes[i].rel_path().expect("note has a path");
+            self.replica.as_mut().unwrap().record(key, &rel, &merged, Origin::Save)?;
+            self.track(i, written.as_deref().unwrap_or(&merged), if editor.is_some() { Origin::Save } else { Origin::OtherApp });
             return Ok(if editor.is_some() { Remote::Merged(i) } else { Remote::Updated(i) });
         }
         if matches_file {
@@ -4952,6 +4970,70 @@ mod tests {
         let s = Store::open(dir).unwrap();
         assert_eq!(s.notes.len(), 1);
         assert!(s.notes[0].markdown().contains("Passport") && s.notes[0].markdown().contains("Earlier"));
+    }
+
+    #[test]
+    fn interrupted_remote_merge_recovers_the_written_history_once() {
+        for (published, newer) in [(false, false), (true, false), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("notes");
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("Trip.md");
+            fs::write(&path, "# Trip\n\nStart\n").unwrap();
+            let mut s = Store::open(dir.clone()).unwrap();
+            let key = s.notes[0].key.unwrap();
+            let incoming = "# Trip\n\nTrain\n\nStart\n";
+            let local = "# Trip\n\nStart\n\nPassport\n";
+            fs::write(&path, local).unwrap();
+            s.replica.as_mut().unwrap().doc(&key.to_string()).record(incoming, Origin::Save);
+            s.unavailable.push(path.clone());
+            assert!(s.remote_changed(key).is_err());
+            let replica = s.replica.as_mut().unwrap();
+            let staged = replica.prepare_merge(key, &[(local, Origin::OtherApp)]).unwrap().unwrap();
+            let merged = staged.text();
+            let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                staged.publish(replica, || {
+                    if published { write_atomic(&path, &merged)?; }
+                    panic!("interrupted before committing history")
+                })
+            }));
+            assert!(interrupted.is_err());
+            if newer {
+                replica.doc(&key.to_string()).record(&incoming.replace("Trip", "Holiday"), Origin::Save);
+            }
+            let merged = if newer { merged.replace("Trip", "Holiday") } else { merged };
+            drop(s);
+            let mut s = Store::open(dir.clone()).unwrap();
+            assert!(s.deferred.is_empty());
+            assert_eq!(fs::read_to_string(&path).unwrap(), merged);
+            assert_eq!(s.replica.as_mut().unwrap().text(key), merged);
+            let next = format!("{merged}\nTickets\n");
+            s.replica.as_mut().unwrap().doc(&key.to_string()).record(&next, Origin::Save);
+            s.remote_changed(key).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), next);
+        }
+    }
+
+    #[test]
+    fn a_remote_undo_advances_the_merge_base_even_when_the_file_is_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Trip.md");
+        let base = "# Trip\n\nStart\n";
+        fs::write(&path, base).unwrap();
+        let mut s = Store::open(dir).unwrap();
+        let key = s.notes[0].key.unwrap();
+        let doc = s.replica.as_mut().unwrap().doc(&key.to_string());
+        doc.record("# Trip\n", Origin::Save);
+        doc.record(base, Origin::Save);
+        let restored = doc.version();
+        assert!(matches!(s.remote_changed(key), Ok(Remote::Same)));
+        assert_eq!(s.replica.as_ref().unwrap().entry(key).unwrap().version, restored);
+        fs::write(&path, "# Trip\n\nDone\n").unwrap();
+        s.replica.as_mut().unwrap().doc(&key.to_string()).record("# Train Trip\n\nStart\n", Origin::Save);
+        s.remote_changed(key).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "# Train Trip\n\nDone\n");
     }
 
     #[test]
