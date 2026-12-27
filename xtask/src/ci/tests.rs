@@ -78,6 +78,35 @@ fn unassigned() -> Value {
 }
 
 #[test]
+fn release_writes_require_the_live_tag_to_resolve_to_the_built_commit() {
+    let path = "repos/example/test/git/ref/tags/v1";
+    let object = |kind: &str, sha: &str| Ok(json!({"object": {"type": kind, "sha": sha}}));
+    let check = |api: &Script| check_tag(api, "example/test", "v1", "built");
+    let mut script = Script::default();
+    script.expect(path, object("commit", "built"));
+    check(&script).unwrap();
+    script.expect(path, object("tag", "outer"));
+    script.expect("repos/example/test/git/tags/outer", object("tag", "inner"));
+    script.expect(
+        "repos/example/test/git/tags/inner",
+        object("commit", "built"),
+    );
+    check(&script).unwrap();
+    for result in [
+        object("commit", "moved"),
+        object("tree", "built"),
+        Err(anyhow::anyhow!("tag gone")),
+    ] {
+        script.expect(path, result);
+        assert!(check(&script).is_err());
+    }
+    script.expect(path, object("tag", "cycle"));
+    script.expect("repos/example/test/git/tags/cycle", object("tag", "cycle"));
+    assert!(check(&script).is_err());
+    assert!(script.replies.borrow().is_empty());
+}
+
+#[test]
 fn selects_the_successful_run_and_stops_after_six_misses() {
     for misses in [0, 3, 5, 6] {
         let mut script = Script::default();

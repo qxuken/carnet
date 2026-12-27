@@ -25,6 +25,7 @@ It also works in the release workflow's sparse checkout with just
 | `cargo xtask package verify` | Validate the five release files and write `dist/SHA256SUMS`. Accepts `--directory` and `--version`. |
 | `cargo xtask package setup` | Provision the disposable Debian build container used by Docker and release CI. |
 | `cargo xtask ci tested-tree WORKFLOW [PATHS]...` | Check whether a merge can reuse a recent successful test run. |
+| `cargo xtask ci check-tag` | Resolve the current release tag and require the tested commit before changing a draft. |
 | `cargo xtask ci release-mac start` and `join ID` | Dispatch and supervise the signed Mac job in GitHub Actions. These commands can start real builds. |
 | `cargo xtask test backup [SUITES]...` | Run all backup tests or select `alerts`, `retention`, `continuity`, `restore-guard`, `vault` or `backup`. |
 | `cargo xtask test browser [--storage]` | Run the Playwright offline drill. Add storage to rehearse full disaster recovery. |

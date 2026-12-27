@@ -241,12 +241,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          cd dist
           v=${GITHUB_REF_NAME#v}
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
             pre=""
             case "$v" in *-*) pre="--prerelease" ;; esac
+            cargo xtask ci check-tag
             gh release create "$GITHUB_REF_NAME" --draft $pre --verify-tag --title "Carnet $v" \
                 --notes "Carnet $v. README.md's Installing says what to do with each file."
+          elif [ "$draft" != true ]; then
+            echo "::error::The release is already published. Refusing to replace its assets."
+            exit 1
           fi
+          cargo xtask ci check-tag
+          cd dist
           gh release upload "$GITHUB_REF_NAME" Carnet-* SHA256SUMS --clobber
