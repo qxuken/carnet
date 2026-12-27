@@ -7698,8 +7698,13 @@ fn a_server_that_takes_only_codes_goes_straight_to_the_code() {
     d_frame_twice(&mut a, &mut d);
     assert!(!a.connect.checking() && a.connect.problem.is_none() && drawn(&mut d, &mut a, "Continue"));
     drop(silent);
-    // Nothing answers there.
-    check_server(&mut a, &mut d, "http://127.0.0.1:1");
+    // Drop the connection without responding. WSL can silently filter
+    // connections to unused ports for the full request timeout.
+    let closed = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = closed.local_addr().unwrap();
+    let disconnected = rt.spawn(async move { drop(closed.accept().await.unwrap()); });
+    check_server(&mut a, &mut d, &format!("http://{address}"));
+    rt.block_on(disconnected).unwrap();
     assert_eq!(a.connect.problem, Some(carnet_sync::info::Problem::Unreachable));
     assert_eq!(a.connect.step(), crate::connect::Step::Server);
     assert!(drawn(&mut d, &mut a, &carnet_sync::info::Problem::Unreachable.words()));
