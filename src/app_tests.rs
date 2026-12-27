@@ -141,6 +141,19 @@ fn integrity_a_damaged_known_note_can_be_recovered_offline_without_replacing_the
     assert_eq!(std::fs::read(&file).unwrap(), vec![0; 2048]);
 }
 
+#[test]
+fn unavailable_folder_explains_how_to_retry_on_this_device() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("notes");
+    drop(Store::open(dir.clone()).unwrap());
+    std::fs::rename(&dir, root.path().join("offline")).unwrap();
+    let mut app = Carnet::new(Store::open(dir).unwrap());
+    let mut d = Drive::new(Core::new(), 1100.0, 740.0).framing();
+    d.frame(&mut app);
+    assert!(drawn(&mut d, &mut app, "Your notes folder isn't available on this device."));
+    assert!(drawn(&mut d, &mut app, "Retry"));
+}
+
 #[cfg(unix)]
 #[test]
 fn unavailable_notes_have_a_read_only_page_and_retry_opens_the_real_note() {
