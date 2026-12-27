@@ -16,14 +16,18 @@
 //! recovery's is.
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use generic_array::{ArrayLength, GenericArray};
 use opaque_ke::errors::InternalError;
+use opaque_ke::generic_array::typenum::Unsigned;
+use opaque_ke::hybrid_array::{Array, ArraySize};
+use opaque_ke::key_exchange::group::Group;
+use opaque_ke::keypair::PrivateKey;
 use opaque_ke::ksf::Ksf;
 use opaque_ke::{
     CipherSuite, ClientLogin, ClientLoginFinishParameters, ClientRegistration, ClientRegistrationFinishParameters, CredentialFinalization,
     CredentialRequest, CredentialResponse, Identifiers, RegistrationRequest, RegistrationResponse, RegistrationUpload, ServerLogin,
-    ServerLoginStartParameters, ServerRegistration, ServerSetup,
+    Ristretto255, ServerLoginParameters, ServerRegistration, ServerSetup, TripleDh,
 };
+use zeroize::Zeroizing;
 
 use crate::crypto::{Random, RecoveryCode};
 use crate::pair::Rng;
@@ -42,9 +46,8 @@ const SERVER: &[u8] = b"carnet";
 pub struct Suite;
 
 impl CipherSuite for Suite {
-    type OprfCs = opaque_ke::Ristretto255;
-    type KeGroup = opaque_ke::Ristretto255;
-    type KeyExchange = opaque_ke::key_exchange::tripledh::TripleDh;
+    type OprfCs = Ristretto255;
+    type KeyExchange = TripleDh<Ristretto255, sha2::Sha512>;
     type Ksf = Stretch;
 }
 
@@ -70,7 +73,7 @@ impl Default for Stretch {
 }
 
 impl Ksf for Stretch {
-    fn hash<L: ArrayLength<u8>>(&self, input: GenericArray<u8, L>) -> Result<GenericArray<u8, L>, InternalError> {
+    fn hash<L: ArraySize>(&self, input: Array<u8, L>) -> Result<Array<u8, L>, InternalError> {
         self.0.hash(input)
     }
 }
@@ -84,6 +87,13 @@ fn identifiers(id: &str) -> Identifiers<'_> {
     Identifiers { client: Some(id.as_bytes()), server: Some(SERVER) }
 }
 
+// opaque-ke 5 can decode a prefix of a larger buffer. Each wire field
+// and stored password record must still contain exactly one message.
+fn exact<L: Unsigned>(bytes: &[u8]) -> Result<&[u8], String> {
+    if bytes.len() != L::USIZE { return Err("Wrong OPAQUE message length".into()); }
+    Ok(bytes)
+}
+
 /// The device setting a password: its first message, and what it keeps
 /// for the answer.
 pub fn register_start(password: &str, rng: &mut impl Random) -> Result<(Vec<u8>, ClientRegistration<Suite>), String> {
@@ -94,6 +104,7 @@ pub fn register_start(password: &str, rng: &mut impl Random) -> Result<(Vec<u8>,
 /// The server's answer taken: the record for the server to keep, and the
 /// secret the password comes to.
 pub fn register_finish(state: ClientRegistration<Suite>, id: &str, password: &str, response: &[u8], rng: &mut impl Random) -> Result<(Vec<u8>, RecoveryCode), String> {
+    let response = exact::<opaque_ke::RegistrationResponseLen<Suite>>(response)?;
     let response = RegistrationResponse::<Suite>::deserialize(response).map_err(|e| e.to_string())?;
     let params = ClientRegistrationFinishParameters::new(identifiers(id), None);
     let r = state.finish(&mut Rng(rng), password.as_bytes(), response, params).map_err(|e| e.to_string())?;
@@ -109,10 +120,11 @@ pub fn login_start(password: &str, rng: &mut impl Random) -> Result<(Vec<u8>, Cl
 /// The server's answer taken: the secret, if the password was the one
 /// set (and the record this email's: an unknown email's answer is made
 /// up, and fails here alike).
-pub fn login_finish(state: ClientLogin<Suite>, id: &str, password: &str, response: &[u8]) -> Result<RecoveryCode, String> {
+pub fn login_finish(state: ClientLogin<Suite>, id: &str, password: &str, response: &[u8], rng: &mut impl Random) -> Result<RecoveryCode, String> {
+    let response = exact::<opaque_ke::CredentialResponseLen<Suite>>(response).map_err(|_| WRONG.to_string())?;
     let response = CredentialResponse::<Suite>::deserialize(response).map_err(|_| WRONG.to_string())?;
     let params = ClientLoginFinishParameters::new(None, identifiers(id), None);
-    let r = state.finish(password.as_bytes(), response, params).map_err(|_| WRONG.to_string())?;
+    let r = state.finish(&mut Rng(rng), password.as_bytes(), response, params).map_err(|_| WRONG.to_string())?;
     // OPAQUE's own last message isn't needed: the signature that follows
     // proves the secret.
     let _: CredentialFinalization<Suite> = r.message;
@@ -128,23 +140,41 @@ pub const WRONG: &str = "That email and password don't match: check both, and tr
 /// The server's side: its key, made once and kept (`data/opaque.key`).
 pub struct Server {
     setup: ServerSetup<Suite>,
+    dummy: PrivateKey<Ristretto255>,
 }
+
+// Keep opaque.key in the opaque-ke 3 format for backups and rollbacks.
+// After the 64-byte seed and 32-byte server key it stores a dummy private
+// key for unknown accounts. Newer opaque-ke takes its public half instead.
+const DUMMY: usize = 64 + 32;
+const SETUP_LEN: usize = DUMMY + 32;
 
 impl Server {
     pub fn generate(rng: &mut impl Random) -> Self {
-        Server { setup: ServerSetup::<Suite>::new(&mut Rng(rng)) }
+        let mut rng = Rng(rng);
+        let mut bytes = Zeroizing::new(ServerSetup::<Suite>::new(&mut rng).serialize().to_vec());
+        let dummy = Ristretto255::random_sk(&mut rng);
+        bytes[DUMMY..].copy_from_slice(&Ristretto255::serialize_sk(&dummy));
+        Self::from_bytes(&bytes).expect("fresh OPAQUE setup")
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        ServerSetup::<Suite>::deserialize(b).ok().map(|setup| Server { setup })
+        let mut bytes = Zeroizing::new(<[u8; SETUP_LEN]>::try_from(b).ok()?);
+        let dummy = PrivateKey::<Ristretto255>::deserialize(&bytes[DUMMY..]).ok()?;
+        bytes[DUMMY..].copy_from_slice(&dummy.public_key().serialize());
+        let setup = ServerSetup::<Suite>::deserialize(&bytes[..]).ok()?;
+        Some(Server { setup, dummy })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.setup.serialize().to_vec()
+        let mut bytes = self.setup.serialize().to_vec();
+        bytes[DUMMY..].copy_from_slice(&self.dummy.serialize());
+        bytes
     }
 
     /// The answer to a device setting a password for `id`.
     pub fn register(&self, id: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+        let request = exact::<opaque_ke::RegistrationRequestLen<Suite>>(request)?;
         let request = RegistrationRequest::<Suite>::deserialize(request).map_err(|e| e.to_string())?;
         let r = ServerRegistration::<Suite>::start(&self.setup, request, id.as_bytes()).map_err(|e| e.to_string())?;
         Ok(r.message.serialize().to_vec())
@@ -153,6 +183,7 @@ impl Server {
     /// The record to keep from a device's upload: what a sign-in is
     /// answered from.
     pub fn record(upload: &[u8]) -> Result<Vec<u8>, String> {
+        let upload = exact::<opaque_ke::RegistrationUploadLen<Suite>>(upload)?;
         let upload = RegistrationUpload::<Suite>::deserialize(upload).map_err(|e| e.to_string())?;
         Ok(ServerRegistration::<Suite>::finish(upload).serialize().to_vec())
     }
@@ -160,12 +191,13 @@ impl Server {
     /// The answer to a device signing in as `id`, from its `record` (none:
     /// an answer made up, that looks the same and fails on the device).
     pub fn login(&self, id: &str, record: Option<&[u8]>, request: &[u8], rng: &mut impl Random) -> Result<Vec<u8>, String> {
+        let request = exact::<opaque_ke::CredentialRequestLen<Suite>>(request)?;
         let request = CredentialRequest::<Suite>::deserialize(request).map_err(|e| e.to_string())?;
-        let record = match record {
+        let record = match record.map(exact::<opaque_ke::ServerRegistrationLen<Suite>>).transpose()? {
             Some(r) => Some(ServerRegistration::<Suite>::deserialize(r).map_err(|e| e.to_string())?),
             None => None,
         };
-        let params = ServerLoginStartParameters { context: None, identifiers: identifiers(id) };
+        let params = ServerLoginParameters { context: None, identifiers: identifiers(id) };
         let r = ServerLogin::start(&mut Rng(rng), &self.setup, record, request, id.as_bytes(), params).map_err(|e| e.to_string())?;
         Ok(r.message.serialize().to_vec())
     }
@@ -181,7 +213,7 @@ mod tests {
         let fixture = |name: &str| {
             let hex = include_str!("../protocol/password-v3.txt").lines()
                 .filter_map(|line| line.split_once(' ')).find(|(key, _)| *key == name).unwrap().1;
-            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect::<Vec<_>>()
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect::<Vec<_>>()
         };
         let setup = fixture("setup");
         let server = Server::from_bytes(&setup).unwrap();
@@ -189,15 +221,25 @@ mod tests {
         let email = "test@example.org";
         let pass = "fixture password";
         let mut rng = Seeded(935);
-        let (request, state) = login_start(pass, &mut rng).unwrap();
-        assert_eq!(request, fixture("request"));
-        let code = login_finish(state, email, pass, &fixture("reply")).unwrap();
+        // The two clients consume randomness differently. Replay each
+        // one's exchange with the other version of the server.
+        let (_, state) = login_start(pass, &mut rng).unwrap();
+        let new_reply = server.login(email, Some(&fixture("record")), &fixture("old-request"), &mut Seeded(454)).unwrap();
+        assert_eq!(new_reply, fixture("new-reply"));
+        let code = login_finish(state, email, pass, &fixture("old-reply"), &mut rng).unwrap();
         assert_eq!(code.signing_key().public().as_slice(), fixture("public"));
 
         let (request, state) = login_start(pass, &mut rng).unwrap();
         let reply = server.login(email, Some(&fixture("record")), &request, &mut rng).unwrap();
-        let code = login_finish(state, email, pass, &reply).unwrap();
+        let code = login_finish(state, email, pass, &reply, &mut rng).unwrap();
         assert_eq!(code.signing_key().public().as_slice(), fixture("public"));
+
+        let mut extra = fixture("record");
+        extra.push(0);
+        assert!(server.login(email, Some(&extra), &request, &mut rng).is_err());
+        assert!(Server::record(&extra).is_err());
+        assert!(Server::from_bytes(&setup[..setup.len() - 1]).is_none());
+        assert!(Server::from_bytes(&[setup, vec![0]].concat()).is_none());
     }
 
     /// Set, then signed in with: the same secret both times; a wrong
@@ -220,7 +262,7 @@ mod tests {
         let sign_in = |password: &str, email: &str, record: Option<&[u8]>, server: &Server, rng: &mut Seeded| {
             let (request, state) = login_start(password, rng).unwrap();
             let response = server.login(email, record, &request, rng).unwrap();
-            login_finish(state, email, password, &response)
+            login_finish(state, email, password, &response, rng)
         };
         let got = sign_in("correct horse", &ann, Some(&record), &server, &mut rng).unwrap();
         assert_eq!(got.signing_key().public(), set.signing_key().public(), "the same secret");
@@ -243,7 +285,7 @@ mod tests {
         let Stretch(a) = Stretch::default();
         let p = a.params();
         assert_eq!((p.m_cost(), p.t_cost(), p.p_cost()), (65536, 3, 1));
-        let out = Stretch::default().hash(GenericArray::<u8, generic_array::typenum::U16>::default()).unwrap();
+        let out = Stretch::default().hash(opaque_ke::hybrid_array::ArrayN::<u8, 16>::default()).unwrap();
         assert_eq!(out.as_slice(), &PINNED[..]);
     }
 }
