@@ -119,7 +119,6 @@ pub struct Replica {
     /// Lowercased path to key: file systems people use compare names
     /// without case.
     by_path: HashMap<String, Key>,
-    log: File,
     cache: HashMap<Key, NoteDoc>,
     /// Each cached doc's version as its file has it (or will, once the
     /// writer is done): a doc sync changed since is written before it
@@ -227,12 +226,11 @@ impl Replica {
             peer,
             entries,
             by_path,
-            log,
             cache: HashMap::new(),
             clean: HashMap::new(),
             unreadable: HashMap::new(),
             known,
-            writer: Writer::start(dir.join(NOTES)),
+            writer: Writer::start(dir.join(NOTES), log),
             strays: HashMap::new(),
             vault,
             applied,
@@ -355,17 +353,16 @@ impl Replica {
     /// sends. For a note that was never anyone's but this device's own,
     /// such as an untouched welcome note on a device joining an account.
     pub fn forget(&mut self, key: Key) -> io::Result<()> {
-        if let Some(old) = self.entries.remove(&key) {
-            self.log.write_all(format!("{key}\t-\n").as_bytes())?;
-            if self.by_path.get(&old.path.to_lowercase()) == Some(&key) {
-                self.by_path.remove(&old.path.to_lowercase());
-            }
+        self.writer.forget(key, self.entries.contains_key(&key))?;
+        if let Some(old) = self.entries.remove(&key)
+            && self.by_path.get(&old.path.to_lowercase()) == Some(&key)
+        {
+            self.by_path.remove(&old.path.to_lowercase());
         }
         self.cache.remove(&key);
         self.clean.remove(&key);
         self.unreadable.remove(&key);
         self.known.remove(&key);
-        self.writer.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         match fs::remove_file(self.doc_path(key)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -595,7 +592,7 @@ impl Replica {
     }
 
     fn set(&mut self, key: Key, entry: Entry) -> io::Result<()> {
-        self.log.write_all(format_line(key, &entry).as_bytes())?;
+        self.writer.index(key, &entry, self.entries.get(&key))?;
         if let Some(old) = self.entries.get(&key)
             && self.by_path.get(&old.path.to_lowercase()) == Some(&key)
         {
@@ -641,22 +638,44 @@ impl Docs for Replica {
 /// while it waits, so a burst of saves to one note is one write.
 struct Writer {
     dir: PathBuf,
-    waiting: Arc<Mutex<HashMap<Key, Vec<u8>>>>,
+    queue: Arc<Mutex<Queue>>,
     tx: Option<mpsc::Sender<Key>>,
     thread: Option<JoinHandle<()>>,
 }
 
+struct Queue {
+    log: File,
+    waiting: HashMap<Key, Pending>,
+}
+
+#[derive(Default)]
+struct Pending {
+    bytes: Vec<u8>,
+    /// The version already on disk and the line to publish once the
+    /// newest snapshot is there. A sync-only write has no new line.
+    index: Option<(Entry, String)>,
+}
+
+impl Pending {
+    fn publish(&self, log: &mut File) -> io::Result<()> {
+        if let Some((_, line)) = &self.index {
+            log.write_all(line.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
 impl Writer {
-    fn start(dir: PathBuf) -> Self {
-        let waiting: Arc<Mutex<HashMap<Key, Vec<u8>>>> = Arc::default();
+    fn start(dir: PathBuf, log: File) -> Self {
+        let queue = Arc::new(Mutex::new(Queue { log, waiting: HashMap::new() }));
         let (tx, rx) = mpsc::channel::<Key>();
-        let shared = waiting.clone();
+        let shared = queue.clone();
         let notes = dir.clone();
         let thread = std::thread::Builder::new()
             .name("carnet-replica".into())
             .spawn(move || {
                 for key in rx {
-                    let Some(bytes) = shared.lock().map_or(None, |w| w.get(&key).cloned()) else {
+                    let Some(bytes) = shared.lock().ok().and_then(|q| q.waiting.get(&key).map(|p| p.bytes.clone())) else {
                         continue;
                     };
                     let path = notes.join(format!("{key}.loro"));
@@ -666,10 +685,11 @@ impl Writer {
                     // Done, unless newer bytes came while it was written;
                     // and taken off again if the note was forgotten
                     // meanwhile (`forget` found no file to remove yet).
-                    if let Ok(mut w) = shared.lock() {
-                        match w.get(&key) {
-                            Some(newest) if *newest == bytes => {
-                                w.remove(&key);
+                    if let Ok(mut q) = shared.lock() {
+                        let Queue { log, waiting } = &mut *q;
+                        match waiting.get(&key) {
+                            Some(newest) if newest.bytes == bytes && newest.publish(log).is_ok() => {
+                                waiting.remove(&key);
                             }
                             Some(_) => {}
                             None => {
@@ -680,7 +700,36 @@ impl Writer {
                 }
             })
             .ok();
-        Writer { dir, waiting, tx: thread.is_some().then_some(tx), thread }
+        Writer { dir, queue, tx: thread.is_some().then_some(tx), thread }
+    }
+
+    /// Never advance the on-disk version before its snapshot. Keep the
+    /// key and path current even for a new or renamed note. After a crash
+    /// the Markdown can then be recorded from the last durable version.
+    fn index(&self, key: Key, entry: &Entry, previous: Option<&Entry>) -> io::Result<()> {
+        let line = format_line(key, entry);
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let Queue { log, waiting } = &mut *q;
+        let Some(pending) = waiting.get_mut(&key) else { return log.write_all(line.as_bytes()) };
+        let base = pending.index.as_ref().map(|(base, _)| base).or(previous);
+        let mut disk = base.cloned().unwrap_or_else(|| Entry {
+            path: String::new(), hash: text_hash(""), version: Version::default(),
+        });
+        if base.is_none() || disk.path != entry.path {
+            disk.path.clone_from(&entry.path);
+            log.write_all(format_line(key, &disk).as_bytes())?;
+        }
+        pending.index = Some((disk, line));
+        Ok(())
+    }
+
+    fn forget(&self, key: Key, indexed: bool) -> io::Result<()> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if indexed {
+            q.log.write_all(format!("{key}\t-\n").as_bytes())?;
+        }
+        q.waiting.remove(&key);
+        Ok(())
     }
 
     fn write(&self, key: Key, bytes: Vec<u8>) -> io::Result<()> {
@@ -688,9 +737,7 @@ impl Writer {
         if self.tx.is_none() {
             return write_note(&self.dir.join(format!("{key}.loro")), &bytes);
         }
-        if let Ok(mut w) = self.waiting.lock() {
-            w.insert(key, bytes);
-        }
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.entry(key).or_default().bytes = bytes;
         if let Some(tx) = &self.tx {
             let _ = tx.send(key);
         }
@@ -699,7 +746,7 @@ impl Writer {
 
     /// A doc handed over and not on disk yet.
     fn waiting(&self, key: Key) -> Option<Vec<u8>> {
-        self.waiting.lock().ok()?.get(&key).cloned()
+        self.queue.lock().ok()?.waiting.get(&key).map(|p| p.bytes.clone())
     }
 }
 
@@ -717,8 +764,11 @@ impl Drop for Writer {
             let _ = t.join();
         }
         // One final retry after transient failures, with no racing writer.
-        for (key, bytes) in self.waiting.lock().unwrap_or_else(|e| e.into_inner()).drain() {
-            let _ = write_note(&self.dir.join(format!("{key}.loro")), &bytes);
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let Queue { log, waiting } = &mut *q;
+        for (key, pending) in waiting.drain() {
+            let _ = write_note(&self.dir.join(format!("{key}.loro")), &pending.bytes)
+                .and_then(|()| pending.publish(log));
         }
     }
 }
@@ -977,11 +1027,17 @@ mod tests {
         let k = Key::random();
         {
             let mut r = Replica::open(&dir).unwrap();
+            // A burst of saves may be coalesced. Each new path, though,
+            // must reach the log even while its snapshot is waiting.
             for i in 0..200 {
-                r.record(k, "Log.md", &format!("line {i}\n"), Origin::Save).unwrap();
+                r.record(k, &format!("Log {i}.md"), &format!("line {i}\n"), Origin::Save).unwrap();
             }
         }
-        let _ = Replica::open(&dir).unwrap();
+        assert!(fs::read_to_string(dir.join(INDEX)).unwrap().lines().count() >= 200);
+        let mut r = Replica::open(&dir).unwrap();
+        assert_eq!(r.key_at_path("Log 199.md"), Some(k));
+        assert_eq!(r.checked_text(k).unwrap(), "line 199\n");
+        drop(r);
         let lines = fs::read_to_string(dir.join(INDEX)).unwrap().lines().count();
         assert_eq!(lines, 1);
         fs::write(dir.join(NOTES).join(format!("{k}.loro")), b"not a doc").unwrap();
@@ -1116,6 +1172,61 @@ mod tests {
     }
 
     #[test]
+    fn pending_snapshots_follow_moves_and_never_undo_a_forget() {
+        let dir = temp("writer-move");
+        let (moved, gone) = (Key::random(), Key::random());
+        let mut r = Replica::open(&dir).unwrap();
+        let blocked = r.doc_path(moved).with_extension("loro.tmp");
+        let forgotten = r.doc_path(gone).with_extension("loro.tmp");
+        fs::create_dir(&blocked).unwrap();
+        fs::create_dir(&forgotten).unwrap();
+        r.record(moved, "One.md", "new", Origin::Save).unwrap();
+        r.moved(moved, "Work/One.md").unwrap();
+        r.record(gone, "Two.md", "temporary", Origin::Save).unwrap();
+        r.forget(gone).unwrap();
+        fs::remove_dir(forgotten).unwrap();
+        drop(r);
+        fs::remove_dir(blocked).unwrap();
+        let mut r = Replica::open(&dir).unwrap();
+        assert_eq!(r.key_at_path("Work/One.md"), Some(moved));
+        assert_eq!(r.key_at_path("One.md"), None);
+        assert!(!r.rooms().contains(&gone.to_string()));
+        r.record(moved, "Work/One.md", "new", Origin::OtherApp).unwrap();
+        assert_eq!(r.checked_text(moved).unwrap(), "new");
+        drop(r);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_write_blocked_through_exit_can_catch_up_from_markdown() {
+        let dir = temp("writer-restart");
+        let key = Key::random();
+        let mut r = Replica::open(&dir).unwrap();
+        r.record(key, "One.md", "before", Origin::Save).unwrap();
+        let original = r.entry(key).unwrap().version.clone();
+        let tmp = r.doc_path(key).with_extension("loro.tmp");
+        drop(r);
+
+        fs::create_dir(&tmp).unwrap();
+        let mut r = Replica::open(&dir).unwrap();
+        r.record(key, "One.md", "after", Origin::Save).unwrap();
+        r.record(key, "One.md", "after again", Origin::Save).unwrap();
+        assert_eq!(r.checked_text(key).unwrap(), "after again");
+        drop(r);
+
+        fs::remove_dir(tmp).unwrap();
+        let mut r = Replica::open(&dir).unwrap();
+        // Startup records the current file against the last durable
+        // snapshot. Both the old history and new words remain usable.
+        r.record(key, "One.md", "after again", Origin::OtherApp).unwrap();
+        assert_eq!(r.checked_text(key).unwrap(), "after again");
+        assert_eq!(r.text_at(key, &original).unwrap(), "before");
+        drop(r);
+        assert_eq!(Replica::open(&dir).unwrap().checked_text(key).unwrap(), "after again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_failed_background_write_still_serves_the_newest_history() {
         let dir = temp("failed-writer");
         let key = Key::random();
@@ -1163,7 +1274,7 @@ mod tests {
         {
             let mut r = Replica::open(&dir).unwrap();
             for i in 0..80 {
-                r.record(key, "Trip.md", &format!("revision {i}"), Origin::Save).unwrap();
+                r.record(key, &format!("Trip {i}.md"), &format!("revision {i}"), Origin::Save).unwrap();
             }
         }
         let original = fs::read_to_string(dir.join(INDEX)).unwrap();
