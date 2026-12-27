@@ -57,7 +57,10 @@ jobs:
             echo "the tag is $GITHUB_REF_NAME but Cargo.toml's version is $v"
             exit 1
           fi
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev \
+            libfontconfig-dev libfreetype-dev
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test

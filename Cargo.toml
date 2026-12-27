@@ -1,6 +1,6 @@
 [package]
 name = "carnet"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -14,13 +14,10 @@ default-members = [".", "crates/carnet-core", "crates/carnet-sync", "crates/carn
 exclude = ["fuzz", "third_party/*"]
 
 [patch.crates-io]
-# The published Unix adapter still requires zbus 5. See third_party/accesskit.
-accesskit_unix = { path = "third_party/accesskit/unix" }
+# The published Unix adapter still requires zbus 5. See third_party/README.md.
+accesskit_unix = { git = "https://github.com/qxuken/kui", rev = "f1bcf5311e34c0af2bd5b684df2234c0d33395fe" }
 # serde_columnar requests postcard's default embedded vector support.
 postcard = { path = "third_party/postcard" }
-# Keep kui's font lookups and winit's Wayland titles off ttf-parser.
-fontdb = { path = "third_party/fontdb" }
-sctk-adwaita = { path = "third_party/sctk-adwaita" }
 
 [dependencies]
 carnet-core = { path = "crates/carnet-core" }
@@ -29,7 +26,7 @@ carnet-sync = { path = "crates/carnet-sync", features = ["net"] }
 # Manager, the Secret Service on Linux (over zbus, as kui already is).
 keyring-core = "1"
 # Pin the native host and editor together across desktop platforms.
-kui-native = "=0.1.0-alpha.93"
+kui-native = "=0.1.0-alpha.94"
 # Pictures in notes: what a paste brings beyond text (kui puts a picture on
 # the clipboard but reads only text back) and the files'. Both are already
 # in kui-native's tree; these name them for Carnet's use.

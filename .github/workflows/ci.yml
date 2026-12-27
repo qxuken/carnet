@@ -17,8 +17,8 @@
 # A main merge can reuse a green PR run with the same tree and parents.
 # A dependency change still runs on main to prime the branch caches.
 #
-# Workspace tests run on Ubuntu and Windows. Ubuntu also needs ALSA's
-# headers (kui's sound links libasound). Swatinem/rust-cache keeps the registry and the target dir
+# Workspace tests run on Ubuntu and Windows.
+# Swatinem/rust-cache keeps the registry and the target dir
 # per job, saved from main only, so pull requests start from main's and
 # don't crowd it out. Debug info is off: with it, the test build of kui's
 # tree (wgpu, naga, winit, all at opt-level 2) fills more disk than the
@@ -75,16 +75,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      # kui's sound links ALSA.
+      # Native audio, spelling and Wayland window titles.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev \
+            libfontconfig-dev libfreetype-dev
       - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tests
         run: cargo test --locked
-      # These patched dependencies are outside the workspace.
+      # The AccessKit patches and upstream Wayland frame live outside the workspace.
       - name: Unix accessibility and Wayland title rendering
         if: runner.os == 'Linux'
         run: cargo test --locked -p accesskit_atspi_common -p accesskit_unix -p sctk-adwaita

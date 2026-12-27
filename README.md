@@ -59,7 +59,7 @@ Download the installer for your system from [GitHub Releases](https://github.com
 
 - **macOS 11 or later** on Apple silicon (Intel Macs are not supported): open `Carnet-<version>-macos.dmg` and drag Carnet onto Applications. Starting with 0.1.11, macOS releases are signed with Developer ID and notarized by Apple. If you used sync with an older build, macOS may ask for your login password once to give the signed app access to your existing sync keys. Choose **Always Allow** to remember that decision. The first time Carnet opens `Documents/Carnet`, macOS asks whether it may.
 - **Windows 10 or later** (x64): run `Carnet-<version>-windows-x64-setup.exe`. It installs for you alone, without asking for an administrator, into `%LOCALAPPDATA%\Programs\Carnet`, with a Start menu entry; **Settings → Apps** uninstalls it, and a newer setup upgrades it in place. The installer is not signed yet, so SmartScreen stops it first: click **More info**, then **Run anyway**. `Carnet-<version>-windows-x64.zip` holds the bare `carnet.exe`, for running without installing.
-- **Linux** (x64 or arm64, glibc 2.28 or later: Debian 10, Ubuntu 20.04, Fedora, Arch and their kin): unpack `Carnet-<version>-linux-<arch>.tar.gz` and run `./install.sh`, which puts `carnet` in `~/.local/bin` and Carnet in the applications menu. `./install.sh --uninstall` takes them away again, and `PREFIX=/usr/local` installs for everyone. The binary also runs on its own from the unpacked folder. Install the ALSA and Hunspell runtime libraries (`libasound2` and `libhunspell-1.7-0` on Debian). To use spelling, also install a Hunspell dictionary for your language.
+- **Linux** (x64 or arm64, glibc 2.28 or later: Debian 10, Ubuntu 20.04, Fedora, Arch and their kin): unpack `Carnet-<version>-linux-<arch>.tar.gz` and run `./install.sh`, which puts `carnet` in `~/.local/bin` and Carnet in the applications menu. `./install.sh --uninstall` takes them away again, and `PREFIX=/usr/local` installs for everyone. The binary also runs on its own from the unpacked folder. Install the ALSA, Hunspell, Fontconfig and FreeType runtime libraries (`libasound2`, `libhunspell-1.7-0`, `libfontconfig1` and `libfreetype6` on Debian). To use spelling, also install a Hunspell dictionary for your language.
 
 Uninstalling removes the program only: your notes and settings stay where they are.
 
@@ -238,7 +238,7 @@ The first account on a server is its owner's: the owner's devices can invite oth
 
 ## Building from source
 
-Install [rustup](https://rustup.rs). The checkout selects Rust 1.100.1 through [rust-toolchain.toml](rust-toolchain.toml), matching CI and the build containers. On Linux, also install `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu, `alsa-lib-devel` and `hunspell-devel` on Fedora).
+Install [rustup](https://rustup.rs). The checkout selects Rust 1.100.1 through [rust-toolchain.toml](rust-toolchain.toml), matching CI and the build containers. On Linux, also install `pkg-config` and the ALSA, Hunspell, Fontconfig and FreeType headers (`libasound2-dev`, `libhunspell-dev`, `libfontconfig-dev` and `libfreetype-dev` on Debian and Ubuntu, `alsa-lib-devel`, `hunspell-devel`, `fontconfig-devel` and `freetype-devel` on Fedora).
 
 ```bash
 git clone https://github.com/qxuken/carnet.git
