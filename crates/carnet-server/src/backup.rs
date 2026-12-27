@@ -151,6 +151,7 @@ fn verify_files(root: &Path) -> Result<Verified, Failed> {
     if let Some((name, _)) = manifest.files.first_key_value() {
         return Err(failed(format!("missing {name}")));
     }
+    crate::sqlite::check_archive(root)?;
     Ok(report)
 }
 

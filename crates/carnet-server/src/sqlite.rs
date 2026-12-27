@@ -293,16 +293,73 @@ fn uint(n: i64) -> u64 {
     n as u64
 }
 
+#[derive(Clone, Copy)]
+enum Database { Catalog, Account }
+
+impl Database {
+    /// A stamped file must already have every table that version wrote.
+    /// CREATE IF NOT EXISTS would otherwise silently replace lost history.
+    fn check_tables(self, db: &Connection, version: i64) -> Result<(), Failed> {
+        let required: &[(i64, &str)] = match self {
+            Self::Catalog => &[(1, "accounts"), (1, "invites"), (2, "recovery"), (7, "passwords"), (8, "passkeys")],
+            Self::Account => &[
+                (1, "meta"), (1, "devices"), (1, "records"), (2, "recovery"), (3, "rekeys"),
+                (4, "bases"), (4, "log"), (5, "blobs"), (6, "removed"), (7, "password"), (8, "passkeys"), (9, "rooms"),
+            ],
+        };
+        let mut q = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").map_err(failed)?;
+        let tables = q.query_map([], |row| row.get::<_, String>(0)).map_err(failed)?
+            .collect::<Result<std::collections::HashSet<_>, _>>().map_err(failed)?;
+        if version == 0 && tables.is_empty() { return Ok(()); } // Fresh database.
+        for &(since, name) in required {
+            if version.max(1) >= since && !tables.contains(name) {
+                return Err(Failed(format!("missing SQLite table {name} in schema {version}. Restore a complete database")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check the stored counters against the actual rows on a frozen copy.
+/// Keep this full scan out of normal account opens and writes.
+fn check_counters(db: &Connection) -> Result<(), Failed> {
+    let consistent: bool = db.query_row(
+        "WITH counts AS (
+            SELECT room, SUM(n) AS records, SUM(size) AS bytes, SUM(b) AS bases FROM (
+                SELECT room, 1 AS n, LENGTH(bytes) AS size, 0 AS b FROM records WHERE shelved_by = 0
+                UNION ALL SELECT room, 0, 0, 1 FROM bases WHERE shelved_by = 0)
+            GROUP BY room
+        )
+        SELECT rooms = (SELECT COUNT(*) FROM counts)
+            AND seq >= COALESCE((SELECT MAX(seq) FROM records), 0)
+            AND seq >= COALESCE((SELECT MAX(seq) FROM bases), 0)
+            AND NOT EXISTS (
+                SELECT 1 FROM rooms r FULL JOIN counts c USING (room)
+                WHERE r.records IS NOT COALESCE(c.records, 0) OR r.bytes IS NOT COALESCE(c.bytes, 0)
+                    OR r.bases IS NOT COALESCE(c.bases, 0) OR c.bases > 1)
+            AND NOT EXISTS (SELECT 1 FROM counts JOIN removed USING (room))
+            AND 11 = (SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND (
+                (tbl_name = 'records' AND name IN ('records_in','records_out','records_back','records_aside')) OR
+                (tbl_name = 'bases' AND name IN ('bases_in','bases_out','bases_back','bases_aside')) OR
+                (tbl_name = 'rooms' AND name IN ('rooms_in','rooms_changed','rooms_out'))))
+        FROM meta WHERE one = 1",
+        [], |row| row.get(0),
+    ).map_err(failed)?;
+    if !consistent { return Err(Failed("inconsistent SQLite room counters or sequence".into())); }
+    Ok(())
+}
+
 /// The schema made, or checked: a file from a newer server is not read.
 /// The version it was comes back; it's said to be this one by [`stamp`],
 /// once it is.
-fn prepare(db: &Connection, schema: &str) -> Result<i64, Failed> {
+fn prepare(db: &Connection, kind: Database) -> Result<i64, Failed> {
     db.execute_batch(PRAGMAS).map_err(failed)?;
     let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(failed)?;
     if v > VERSION {
         return Err(Failed(format!("a database from a newer carnet-server (schema {v}, this reads {VERSION})")));
     }
-    db.execute_batch(schema).map_err(failed)?;
+    kind.check_tables(db, v)?;
+    db.execute_batch(match kind { Database::Catalog => DIRECTORY, Database::Account => ACCOUNT }).map_err(failed)?;
     Ok(v)
 }
 
@@ -312,7 +369,7 @@ fn stamp(db: &Connection) -> Result<(), Failed> {
 
 /// An account's file made, or brought up to this version.
 fn prepare_account(db: &Connection) -> Result<(), Failed> {
-    let v = prepare(db, ACCOUNT)?;
+    let v = prepare(db, Database::Account)?;
     add_columns(db, ACCOUNT_COLUMNS)?;
     db.execute_batch(ROOMS).map_err(failed)?;
     if v < 9 {
@@ -367,7 +424,7 @@ impl Sharded {
         }
         let directory = Connection::open(&path).map_err(failed)?;
         crate::private::file(&path).map_err(|e| Failed(e.to_string()))?;
-        prepare(&directory, DIRECTORY)?;
+        prepare(&directory, Database::Catalog)?;
         stamp(&directory)?;
         Ok(Sharded { place: Place::Disk(data.to_path_buf()), directory, open: RefCell::default(), clock: Cell::new(0) })
     }
@@ -376,7 +433,7 @@ impl Sharded {
     /// memory is gone.
     pub fn memory() -> Result<Self, Failed> {
         let directory = Connection::open_in_memory().map_err(failed)?;
-        prepare(&directory, DIRECTORY)?;
+        prepare(&directory, Database::Catalog)?;
         stamp(&directory)?;
         Ok(Sharded { place: Place::Memory, directory, open: RefCell::default(), clock: Cell::new(0) })
     }
@@ -508,15 +565,35 @@ impl Sharded {
         }
         let source = Self::directory_path(data);
         let directory = read_database(&source)?;
+        // Resolve existing parents before creating anything. Even a failed
+        // backup under accounts/ can leave a stray shard in the live store.
+        let blobs = data.join("blobs");
+        let mut sources = vec![data.canonicalize().map_err(io_failed)?];
+        // An operator can mount a separate storage volume through a link.
+        for folder in [data.join("accounts"), blobs.clone()] {
+            if folder.try_exists().map_err(io_failed)? {
+                sources.push(folder.canonicalize().map_err(io_failed)?);
+            }
+        }
+        let mut ancestor = std::path::absolute(to).map_err(io_failed)?;
+        while !ancestor.try_exists().map_err(io_failed)? {
+            // Missing components followed by .. cannot be resolved safely.
+            if ancestor.file_name().is_none() || !ancestor.pop() {
+                return Err(Failed("Cannot resolve the backup folder".into()));
+            }
+        }
+        let outside = |path: &Path| {
+            let resolved = path.canonicalize().map_err(io_failed)?;
+            if sources.iter().any(|root| resolved.starts_with(root)) {
+                return Err(Failed("Choose a backup folder outside the server data folder".into()));
+            }
+            Ok(())
+        };
+        outside(&ancestor)?;
         crate::private::dir(to).map_err(io_failed)?;
+        outside(to)?;
         if std::fs::read_dir(to).map_err(io_failed)?.next().transpose().map_err(io_failed)?.is_some() {
             return Err(Failed(format!("{} is there already and isn't empty", to.display())));
-        }
-        let blobs = data.join("blobs");
-        if files && blobs.try_exists().map_err(io_failed)?
-            && to.canonicalize().map_err(io_failed)?.starts_with(blobs.canonicalize().map_err(io_failed)?)
-        {
-            return Err(Failed("Choose a backup folder outside the files being copied".into()));
         }
         // Make an interrupted backup unmistakable, including after a
         // process crash. Never restore, migrate or back up a partial copy.
@@ -595,6 +672,34 @@ fn read_database(path: &Path) -> Result<Connection, Failed> {
     Ok(db)
 }
 
+/// Inspect only files already matched against the manifest. VACUUM INTO
+/// writes standalone databases. Reject WAL headers before opening SQLite
+/// so even a read-only check cannot create shared-memory side files.
+pub(crate) fn check_archive(root: &Path) -> Result<(), Failed> {
+    fn inspect(path: &Path, kind: Database) -> Result<Connection, Failed> {
+        use std::io::Read;
+        let mut header = [0; 20];
+        std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).map_err(io_failed)?;
+        if header[18..] != [1, 1] {
+            return Err(Failed(format!("{} is not a standalone SQLite backup", path.display())));
+        }
+        let db = read_database(path)?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(failed)?;
+        kind.check_tables(&db, version)?;
+        if matches!(kind, Database::Account) && version >= 9 {
+            check_counters(&db)?;
+        }
+        Ok(db)
+    }
+    let catalog = inspect(&Sharded::directory_path(root), Database::Catalog)?;
+    let mut q = catalog.prepare("SELECT id FROM accounts").map_err(failed)?;
+    for row in q.query_map([], |r| r.get::<_, Vec<u8>>(0)).map_err(failed)? {
+        let path = Sharded::account_path(root, &row.map_err(failed)?).ok_or_else(|| Failed("invalid account in backup".into()))?;
+        inspect(&path, Database::Account).map_err(|e| Failed(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
 /// Open the finished database to check it before declaring success.
 fn copy_database(db: &Connection, path: &Path) -> Result<Connection, Failed> {
     let name = path.to_str().ok_or_else(|| Failed("a backup path that is not UTF-8".into()))?;
@@ -620,7 +725,7 @@ pub struct Locked {
 
 /// `path` opened alone: refused if anything else has it open (a server),
 /// or it's from another version of this server.
-fn lock(path: &Path) -> Result<Connection, Failed> {
+fn lock(path: &Path, kind: Database) -> Result<Connection, Failed> {
     if !path.exists() {
         return Err(Failed(format!("{}: not there", path.display())));
     }
@@ -636,13 +741,17 @@ fn lock(path: &Path) -> Result<Connection, Failed> {
         let why = if v > VERSION { "a newer carnet-server: migrate with that one" } else { "an older carnet-server: start this one on the data once, stop it, then migrate" };
         return Err(Failed(format!("{} is from {why} (schema {v}, this reads {VERSION})", path.display())));
     }
+    kind.check_tables(&db, v)?;
+    if matches!(kind, Database::Account) {
+        check_counters(&db)?;
+    }
     Ok(db)
 }
 
 impl Locked {
     pub fn open(data: &Path) -> Result<Self, Failed> {
         crate::backup::check_source(data)?;
-        let directory = lock(&Sharded::directory_path(data))?;
+        let directory = lock(&Sharded::directory_path(data), Database::Catalog)?;
         Ok(Locked { data: data.to_path_buf(), directory })
     }
 
@@ -664,7 +773,7 @@ impl Locked {
     /// `f` on the account's own file, locked while it runs.
     fn with_account<T>(&self, account: &[u8], f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, Failed> {
         let path = Sharded::account_path(&self.data, account).ok_or_else(|| Failed("an account id past 64 bytes".into()))?;
-        let db = lock(&path)?;
+        let db = lock(&path, Database::Account)?;
         let out = f(&db).map_err(failed);
         let _ = db.execute_batch("ROLLBACK");
         out

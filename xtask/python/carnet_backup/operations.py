@@ -16,6 +16,7 @@ from . import pg
 from . import restore as replacement
 from . import s3
 from . import vault
+from .retention import generation_time
 from .alerts import monitor, StaleBackup
 
 
@@ -145,7 +146,7 @@ def read_archive(repo, generation=None):
         pointer = json.loads((repo / "last-good").read_bytes())
         generation, expected = pointer["generation"], pointer["sha256"]
         require(re.fullmatch("[a-f0-9]{64}", expected), "invalid last-good checksum")
-    require(re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}", generation), "invalid generation name")
+    generation_time(generation)  # Validate before using the name as a path.
     return verify(repo / generation, generation, expected)
 
 
@@ -220,7 +221,7 @@ def backup(repo, args):
                 "last-good is missing in a nonempty repository. Inspect the retained generations first")
     generation = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex
     if previous:
-        require(generation[:16] >= previous["generation"][:16], "Local clock is behind last-good")
+        require(generation_time(generation) >= generation_time(previous["generation"]), "Local clock is behind last-good")
     stage = repo / (".partial-" + generation)
     stage.mkdir(mode=0o700)
     try:
@@ -299,8 +300,7 @@ def download(repo, args):
 
 def freshness(generation, args):
     if args.max_age_hours is not None:
-        stamp = datetime.strptime(generation.split("-")[0], "%Y%m%dT%H%M%SZ")
-        age = datetime.now(timezone.utc) - stamp.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - generation_time(generation)
         if not 0 <= age.total_seconds() <= args.max_age_hours * 3600:
             raise StaleBackup(f"{generation} is stale or dated in the future")
 

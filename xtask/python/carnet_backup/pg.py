@@ -16,7 +16,11 @@ _TABLES = (
     "opened", "passkeys", "passwords", "records", "recovery", "rekeys",
     "removed", "rooms",
 )
-_INVENTORY = """
+# A room name can recur under different accounts. Keep names out of the
+# manifest and use the same account-scoped identity for deletion records.
+_ROOM = "encode(sha256(convert_to(json_build_array(t.account, t.room)::text, 'UTF8')), 'hex')"
+
+_INVENTORY = f"""
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL search_path = pg_catalog, public;
 SET LOCAL bytea_output = 'hex';
@@ -57,22 +61,25 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Inconsistent Carnet room or account counters';
     END IF;
+    IF EXISTS (SELECT FROM log, log_n_seq WHERE n > last_value OR (n = last_value AND NOT is_called))
+       OR EXISTS (SELECT FROM passkeys, passkeys_n_seq WHERE n > last_value OR (n = last_value AND NOT is_called)) THEN
+        RAISE EXCEPTION 'Carnet sequence behind existing rows';
+    END IF;
 END $$;
 SELECT json_build_object(
     'schema', (SELECT version FROM carnet_schema WHERE one = 1),
     'names', (SELECT json_agg(tablename) FROM pg_tables
               WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema'),
-    'accounts', (SELECT coalesce(json_object_agg(encode(id, 'hex'), seq), '{}'::json) FROM accounts),
+    'accounts', (SELECT coalesce(json_object_agg(encode(id, 'hex'), seq), '{{}}'::json) FROM accounts),
+    'base_floors', (SELECT coalesce(json_object_agg({_ROOM}, t.seq), '{{}}'::json)
+                    FROM (SELECT account, room, max(seq) AS seq FROM bases
+                          WHERE NOT undoable GROUP BY account, room) t),
     'live_rooms', (SELECT count(*) FROM rooms WHERE records > 0 OR bases > 0),
     'live', (SELECT json_build_object('records', coalesce(sum(records), 0),
                                       'bases', coalesce(sum(bases), 0)) FROM rooms),
     'log_seq', (SELECT json_build_array(last_value, is_called) FROM log_n_seq),
     'passkeys_seq', (SELECT json_build_array(last_value, is_called) FROM passkeys_n_seq));
 """
-
-# A room name can recur under different accounts. Keep names out of the
-# manifest and use the same account-scoped identity for deletion records.
-_ROOM = "encode(sha256(convert_to(json_build_array(t.account, t.room)::text, 'UTF8')), 'hex')"
 
 # Sort fixed-width digests rather than sealed notes. COPY streams the
 # multiset, including duplicate rows, irrespective of physical row order.
@@ -169,6 +176,9 @@ def _inventory(psql: list[str]) -> dict:
                 raise RuntimeError("Incomplete PostgreSQL room inventory")
             if not active.keys().isdisjoint(removed):
                 raise RuntimeError("PostgreSQL has live data in a removed room")
+            if any(active.get(room, {}).get("base_seq", 0) < seq
+                   for room, seq in report["base_floors"].items()):
+                raise RuntimeError("PostgreSQL lost a live base above a permanent snapshot")
             for entry in active.values():
                 for k in ("records_hash", "bases_hash"):
                     if k in entry:
@@ -193,12 +203,20 @@ def check_source(expected: dict) -> None:
 
 def matches(actual: dict, expected: dict) -> bool:
     # An older archive can still be checked against its full table digests.
-    if "room_state" not in expected:
-        actual = {k: v for k, v in actual.items() if k != "room_state"}
+    for key in ("room_state", "base_floors"):
+        if key not in expected:
+            actual = {k: v for k, v in actual.items() if k != key}
     return actual == _rows(expected)
 
 
 def check_continuity(old: dict, current: dict) -> None:
+    # setval(n, false) returns n on the next call, setval(n, true)
+    # returns n + 1. Deleted rows need not appear in either inventory.
+    for sequence in ("log_seq", "passkeys_seq"):
+        last, called = old[sequence]
+        value, used = current[sequence]
+        if value + int(used) < last + int(called):
+            raise ValueError(f"PostgreSQL sequence rollback for {sequence}")
     if "room_state" not in old:
         return
     previous, now = old["room_state"], current["room_state"]
@@ -212,6 +230,11 @@ def check_continuity(old: dict, current: dict) -> None:
                 raise ValueError("lost live room without a matching recorded deletion")
             continue
         watermark = old["accounts"][before["account"]]
+        # Purge makes a snapshot permanent before deleting its predecessors.
+        # Even if later edits arrive or a newer snapshot can be rolled back,
+        # this room must retain that snapshot or a newer permanent one.
+        if current["base_floors"].get(room, 0) < old.get("base_floors", {}).get(room, 0):
+            raise ValueError("lost permanent base since last-good")
         # A new delta does not replace the base. A replacement must be
         # newer than the last backup or a rollback to an earlier base.
         if (after["bases"] and before.get("base_seq", 0) <= after["base_seq"] <= watermark

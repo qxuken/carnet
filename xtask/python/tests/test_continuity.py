@@ -19,6 +19,31 @@ class Continuity(unittest.TestCase):
     def inventory(self):
         return pg._inventory(["docker", "exec", "-i", self.s.pg, "psql", "-U", "postgres"])
 
+    def test_serial_rollback_never_replaces_last_good(self):
+        self.s.sql("SELECT setval('log_n_seq', 8, true), setval('passkeys_n_seq', 8, true)")
+        self.s.cli("capture")
+        first = self.pointer.read_bytes()
+        for sequence, value in (("log_n_seq", 6), ("passkeys_n_seq", 8)):
+            with self.subTest(sequence=sequence):
+                self.s.sql(f"SELECT setval('{sequence}', {value}, false)")
+                self.s.cli("capture", failure="sequence rollback")
+                self.assertEqual(first, self.pointer.read_bytes())
+                # The effective next value is still 9.
+                self.s.sql(f"SELECT setval('{sequence}', 9, false)")
+        self.s.cli("capture")
+
+    def test_first_inventory_requires_sequences_ahead_of_existing_rows(self):
+        for table, insert in (
+            ("log", r"INSERT INTO log VALUES ('\x01',1,0,'','notes','write')"),
+            ("passkeys", r"INSERT INTO passkeys VALUES ('\x01','pub','wrapped','card',0,1)"),
+        ):
+            with self.subTest(table=table):
+                self.s.sql(insert)
+                with self.assertRaisesRegex(RuntimeError, "inventory failed"):
+                    self.inventory()
+                self.s.sql(f"SELECT setval('{table}_n_seq', 1, true)")
+                self.inventory()
+
     def test_new_room_or_unrelated_deletion_cannot_mask_a_lost_note(self):
         self.s.cli("capture")
         first = self.pointer.read_bytes()
@@ -113,10 +138,30 @@ class Continuity(unittest.TestCase):
         self.s.sql("UPDATE bases SET shelved_by=4, bytes='snapshot' WHERE seq=2")
         pg.check_continuity(before, self.inventory())
 
+    def test_new_delta_cannot_mask_a_missing_permanent_base(self):
+        self.s.sql(r"""UPDATE accounts SET seq=2;
+            DELETE FROM records;
+            INSERT INTO bases(account,seq,room,vv,bytes,made_by,at,undoable)
+            VALUES ('\x01',2,'notes','version','snapshot','device',1,false)""")
+        self.s.cli("capture")
+        first = self.pointer.read_bytes()
+        self.s.sql(r"""UPDATE accounts SET seq=3;
+            DELETE FROM bases;
+            INSERT INTO records(account,seq,room,peer,span_start,span_end,bytes)
+            VALUES ('\x01',3,'notes',1,1,2,'more')""")
+        self.s.cli("capture", failure="lost permanent base")
+        self.assertEqual(first, self.pointer.read_bytes())
+        self.s.sql(r"""UPDATE accounts SET seq=4;
+            INSERT INTO bases(account,seq,room,vv,bytes,made_by,at,undoable)
+            VALUES ('\x01',4,'notes','version','replacement','device',2,false)""")
+        self.s.cli("capture")
+
     def test_legacy_inventory_still_checks_entire_tables(self):
         self.s.cli("capture")
         archive = self.s.repo / json.loads(self.pointer.read_bytes())["generation"]
         legacy = json.loads((archive / "manifest.json").read_bytes())["postgres"]
+        del legacy["base_floors"]
+        pg.drill(archive, legacy)
         del legacy["room_state"]
         pg.drill(archive, legacy)
         env = {k: os.environ[k] for k in ("HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")

@@ -23,6 +23,27 @@ fn a_mistyped_source_is_not_an_empty_backup() {
 }
 
 #[test]
+fn rejected_backup_destinations_leave_the_live_tree_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let db = Sharded::open(&data).unwrap();
+    for files in [true, false] {
+        for dest in [data.join("accounts"), data.join("blobs/new/copy")] {
+            assert!(db.backup_with(&dest, files).is_err());
+        }
+    }
+    #[cfg(unix)]
+    {
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        assert!(db.backup(&alias.join("accounts/copy")).is_err());
+    }
+    assert!(fs::read_dir(data.join("accounts")).unwrap().next().is_none());
+    assert!(!data.join("blobs").exists());
+    db.backup(&dir.path().join("outside/fresh")).unwrap();
+}
+
+#[test]
 fn a_missing_account_or_broken_file_tree_is_not_a_restorable_backup() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
@@ -290,6 +311,66 @@ fn a_valid_but_incomplete_catalog_cannot_hide_a_shard_from_backup() {
     drop(sql);
     assert!(!backup(&data, &root.path().join("backup")).status.success());
     assert!(Sharded::account_path(&data, b"a").unwrap().exists());
+}
+
+#[test]
+fn current_schema_must_not_recreate_missing_tables_or_certify_lost_records() {
+    for (catalog, damage) in [
+        (false, "DROP TABLE records"),
+        (false, "DROP TABLE records; PRAGMA user_version = 0"),
+        (false, "DROP TABLE bases"),
+        (true, "DROP TABLE passwords"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        archive(root.path());
+        let data = root.path().join("source");
+        let path = if catalog { Sharded::directory_path(&data) } else { Sharded::account_path(&data, b"a").unwrap() };
+        rusqlite::Connection::open(path).unwrap().execute_batch(damage).unwrap();
+        assert!(!backup(&data, &root.path().join("second")).status.success(), "{damage}");
+        if catalog {
+            assert!(Sharded::open(&data).is_err());
+        } else {
+            assert!(Sharded::open(&data).unwrap().take_blobs(b"a").is_err(), "{damage}");
+        }
+    }
+}
+
+#[test]
+fn a_valid_sqlite_file_with_inconsistent_room_counters_cannot_be_certified() {
+    for damage in [
+        "UPDATE rooms SET records = 0",
+        "UPDATE meta SET rooms = 0",
+        "UPDATE meta SET seq = 0",
+        "DROP TRIGGER records_out",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        archive(root.path());
+        let data = root.path().join("source");
+        let path = Sharded::account_path(&data, b"a").unwrap();
+        rusqlite::Connection::open(path).unwrap().execute_batch(damage).unwrap();
+        assert!(!backup(&data, &root.path().join("second")).status.success(), "{damage}");
+        let source = carnet_server::sqlite::Locked::open(&data).unwrap();
+        assert!(source.rows(b"a").is_err(), "migration accepted {damage}");
+    }
+}
+
+#[test]
+fn a_backup_from_before_room_counters_keeps_its_history_through_upgrade() {
+    let root = tempfile::tempdir().unwrap();
+    archive(root.path());
+    let data = root.path().join("source");
+    let path = Sharded::account_path(&data, b"a").unwrap();
+    rusqlite::Connection::open(path).unwrap().execute_batch(
+        "DROP TRIGGER records_in; DROP TRIGGER records_out; DROP TRIGGER records_back; DROP TRIGGER records_aside;
+         DROP TRIGGER bases_in; DROP TRIGGER bases_out; DROP TRIGGER bases_back; DROP TRIGGER bases_aside;
+         DROP TABLE rooms; ALTER TABLE meta DROP COLUMN rooms; PRAGMA user_version = 8;"
+    ).unwrap();
+    let copy = root.path().join("older");
+    assert!(backup(&data, &copy).status.success());
+    assert!(verify(&copy).status.success());
+    let db = Sharded::open(&copy).unwrap();
+    assert_eq!(db.spans(b"a", "room")[0].record, b"kept words");
+    assert_eq!(db.room_count(b"a"), 1);
 }
 
 #[test]
