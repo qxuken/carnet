@@ -4,18 +4,45 @@ on:
     paths:
       - .github/workflows/release.yml
       - .github/workflows/release-tests.yml
-      - scripts/release-mac.sh
-      - scripts/test-release-mac.sh
+      - .github/workflows/ci.yml
+      - .github/workflows/restore-drill.yml
+      - rust-toolchain.toml
+      - .cargo/config.toml
+      - xtask/**
+      - packaging/**
+      - assets/icon/**
 
 permissions:
   contents: read
 
 jobs:
+  # Preserve the existing check name while covering the shared runner too.
   mac-retries:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: bash scripts/test-release-mac.sh
+      - run: cargo fmt --manifest-path xtask/Cargo.toml --check
+      - run: cargo test --locked --manifest-path xtask/Cargo.toml
+      - run: cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+      # Exercise the same minimal checkout used by release.yml's publish
+      # job. The coordinator's help path never dispatches or joins a run.
+      - run: git sparse-checkout set --no-cone '/.cargo/config.toml' '/rust-toolchain.toml' '/xtask/'
+      - run: cargo xtask ci release-mac join --help
+      - run: cargo xtask test backup alerts retention
+
+  native-tools:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --manifest-path xtask/Cargo.toml
+      - run: cargo xtask package --help

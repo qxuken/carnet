@@ -1,4 +1,4 @@
-; Carnet's Windows installer. scripts/package.nu runs it as
+; Carnet's Windows installer. cargo xtask package windows runs it as
 ;
 ;   makensis -DVERSION=0.1.0 -DEXE=<carnet.exe> -DOUT=<setup.exe> carnet.nsi
 ;

@@ -5,7 +5,7 @@
 //!
 //! Windows only: the executable's icon and version resource
 //! (`packaging/windows/carnet.rc`). Cross builds from a Mac or Linux take
-//! LLVM's `llvm-rc` from the PATH (`scripts/package.nu` puts Homebrew's
+//! LLVM's `llvm-rc` from the PATH (`cargo xtask package` puts Homebrew's
 //! there); without one the build goes on with no icon in the .exe, and the
 //! window still has its own from `assets/icon/carnet-256.png`.
 

@@ -42,6 +42,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Fuzzing needs nightly even when the repository pins a release toolchain.
+  RUSTUP_TOOLCHAIN: nightly
   SECONDS_PER_TARGET: ${{ inputs.seconds || '300' }}
 
 jobs:
@@ -49,7 +51,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install nightly --profile minimal && rustup default nightly
+      - run: rustup toolchain install nightly --profile minimal
 
       - name: Restore cargo-fuzz and the registry
         uses: actions/cache@v6

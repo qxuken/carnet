@@ -63,7 +63,7 @@ jobs:
       - id: compare
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci-tested-tree.sh ci.yml Cargo.lock web/package-lock.json .github/workflows/ci.yml
+        run: cargo xtask ci tested-tree ci.yml Cargo.lock xtask/Cargo.lock rust-toolchain.toml web/package-lock.json .github/workflows/ci.yml
 
   test:
     needs: previous
@@ -78,7 +78,7 @@ jobs:
       # kui's sound links ALSA.
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev
-      - run: rustup toolchain install stable --profile minimal -c clippy -t wasm32-unknown-unknown && rustup default stable
+      - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -124,7 +124,7 @@ jobs:
       CARNET_S3_SECRET_KEY: carnetsecret
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -149,17 +149,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal -t wasm32-unknown-unknown && rustup default stable
+      - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: web/package-lock.json
       # The CLI's version is the one carnet-web pins (wasm-bindgen =0.2.129).
       - run: cargo install --locked wasm-bindgen-cli --version 0.2.129
+      # Exercise the same precompressed viewer served by the release image.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends brotli
       - name: The viewer
         working-directory: web
         run: |
@@ -168,4 +170,7 @@ jobs:
           npm run wasm
           npm run check
           npm test
-          npx vite build
+          cd ..
+          cargo xtask web bundle
+          gzip -t web/dist/assets/*.wasm.gz
+          brotli -t web/dist/assets/*.wasm.br

@@ -3,3 +3,6 @@
 # CRT's .lib files name PDBs that ship with nobody's SDK.)
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/ignore:4099"]
+
+[alias]
+xtask = "run --quiet --locked --manifest-path xtask/Cargo.toml --"

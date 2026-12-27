@@ -6,11 +6,11 @@
   "description": "Carnet's notes in a browser: read, write, search, tick, offline (docs/SYNC.md §8)",
   "type": "module",
   "scripts": {
-    "wasm": "sh scripts/wasm.sh",
-    "dev": "vite",
-    "build": "sh scripts/wasm.sh && vite build && sh scripts/compress.sh",
-    "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "vitest run"
+    "wasm": "cd .. && cargo xtask web wasm",
+    "dev": "cd .. && cargo xtask web dev --",
+    "build": "cd .. && cargo xtask web build",
+    "check": "cd .. && cargo xtask web check --",
+    "test": "cd .. && cargo xtask web test --"
   },
   "devDependencies": {
     "@codemirror/commands": "6.11.1",

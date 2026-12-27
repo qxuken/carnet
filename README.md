@@ -238,7 +238,7 @@ The first account on a server is its owner's: the owner's devices can invite oth
 
 ## Building from source
 
-You need a recent stable [Rust](https://rustup.rs) (Carnet uses the 2024 edition, so 1.85 or later). On Linux, also install `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu, `alsa-lib-devel` and `hunspell-devel` on Fedora).
+Install [rustup](https://rustup.rs). The checkout selects Rust 1.100.1 through [rust-toolchain.toml](rust-toolchain.toml), matching CI and the build containers. On Linux, also install `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu, `alsa-lib-devel` and `hunspell-devel` on Fedora).
 
 ```bash
 git clone https://github.com/qxuken/carnet.git

@@ -3,7 +3,7 @@
   <!-- A page of a carnet: ruled lines, a margin rule, and a C sitting on a
        line, set in Source Serif 4 Semibold (outlined, so it needs no font).
        Body on Apple's 1024 grid: an 824 px superellipse with a soft shadow.
-       assets/icon/render.sh makes the PNGs, the .icns and the .ico. -->
+       cargo xtask icons makes the PNGs, the .icns and the .ico. -->
   <defs>
     <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#fdfbf8"/>

@@ -1,0 +1,30 @@
+# Example user crontab. Review paths, available space and the schedule before
+# installing. Times use local cron time. The backup window must have quiesced
+# writers and expired signed uploads. These commands do not stop the server.
+# Build once from /opt/carnet with the default target directory:
+# cargo build --locked --release --manifest-path xtask/Cargo.toml
+# Keep that checkout in place. PATH must include Python 3.10+ and the clients.
+SHELL=/bin/sh
+PATH=/usr/local/bin:/usr/bin:/bin
+
+# Use trusted shell assignments in separate mode 0600 files outside the
+# repository. Each job can set CARNET_BACKUP_ALERT_URL and its own
+# CARNET_BACKUP_HEARTBEAT_URL. Monitor missed runs outside the backup host.
+# Allow enough time between jobs to avoid overlapping repository operations.
+#
+# Daily verified copy. Only this job needs access to the live database,
+# source bucket and server data. Include the off-site settings in capture.env.
+15 2 * * * set -ea; . /etc/carnet-backup/capture.env; exec /opt/carnet/xtask/target/release/xtask backup capture /srv/backups/carnet --offsite --server-data /srv/carnet/data
+
+# Independent daily check. Use separate off-site credentials. Run this on a
+# separate host where possible so loss of the first host remains detectable.
+15 7 * * * set -ea; . /etc/carnet-backup/check.env; exec /opt/carnet/xtask/target/release/xtask backup check-offsite /srv/backups/carnet --max-age-hours 36
+
+# Weekly retention preview, on the backup host. Review the output.
+15 9 * * 0 set -ea; . /etc/carnet-backup/rotation.env; exec /opt/carnet/xtask/target/release/xtask backup rotate /srv/backups/carnet --keep 7 --days 30
+
+# Optional independent Object Lock job. Enable only after testing a restore.
+# Run outside the application host. Use a dedicated identity, public recipients
+# and externally protected receipts. Give this job its own monitored heartbeat.
+# The bucket default must exceed 60 days. Escape percent signs for cron.
+# 15 5 * * * set -ea; . /etc/carnet-backup/vault.env; exec /opt/carnet/xtask/target/release/xtask backup seal /srv/backups/carnet --recipients /etc/carnet-backup/recipients --receipt "/srv/custody/$(date -u +\%Y\%m\%dT\%H\%M\%SZ).json" --days 60 --max-age-hours 36

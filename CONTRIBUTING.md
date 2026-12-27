@@ -12,7 +12,7 @@ Security problems should not go in a public issue: see [SECURITY.md](SECURITY.md
 
 ## Building
 
-You need a recent stable [Rust](https://rustup.rs) (the 2024 edition, so 1.85 or later). On Linux, also `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu). Native sound uses ALSA and native spelling uses Hunspell.
+Install [rustup](https://rustup.rs). The checkout selects Rust 1.100.1 through [rust-toolchain.toml](rust-toolchain.toml), matching CI and the build containers. On Linux, also `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu). Native sound uses ALSA and native spelling uses Hunspell.
 
 ```bash
 cargo run --release
@@ -29,9 +29,15 @@ Useful while developing:
 - `CARNET_DIR=/tmp/notes` points the app at another notes folder, and `CARNET_CONFIG=/tmp/carnet.txt` at another settings file, so a development build never touches your own notes. Both together give a second, independent Carnet, with sync keys of its own.
 - `CARNET_THEME=light` or `CARNET_THEME=dark` pins the theme.
 
+### Developer tasks
+
+Run `cargo xtask --help` at the repository root. The [tooling workspace](xtask/README.md)
+has its own lockfile. Run `cargo test --locked --manifest-path xtask/Cargo.toml`
+to test the runner, including the release coordinator and performance analyzer.
+
 ### The web app
 
-The web app in `web/` is Svelte 5 and TypeScript, with the notes handled by `crates/carnet-web` compiled to WebAssembly. It needs Node (CI uses Node 24), Rust's `wasm32-unknown-unknown` target, and `wasm-bindgen-cli` at the version `carnet-web` pins:
+The web app in `web/` is Svelte 5 and TypeScript, with the notes handled by `crates/carnet-web` compiled to WebAssembly. It needs Node (CI uses Node 24.24.0), Rust's `wasm32-unknown-unknown` target, and `wasm-bindgen-cli` at the version `carnet-web` pins:
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -46,7 +52,7 @@ Then, in `web/`:
 | `npm run wasm` | builds `crates/carnet-web` as wasm into `src/wasm/`, and copies the fonts and icon into `public/` |
 | `npm run dev` | Vite's development server; it passes `/v1` (the API and the sync socket) on to a `carnet-server` at `CARNET_SERVER`, or `http://127.0.0.1:8787` |
 | `npm run check` | type-checks the app (`svelte-check`) |
-| `npm run build` | the wasm, then the production build in `dist/`, with Brotli and gzip copies beside each file (needs the `brotli` command) |
+| `npm run build` | the wasm, then the production build in `dist/`, with gzip copies and Brotli when the `brotli` command is available |
 
 For `npm run dev`, run a server beside it whose origin is the page's, since a device signs its login for the address it sees:
 
@@ -60,7 +66,72 @@ To serve a production build the way a self-hoster would:
 cargo run --release -p carnet-server -- --web web/dist
 ```
 
-`web/fonts/` holds the desktop's fonts as WOFF2; `web/scripts/fonts.sh` remakes them when the desktop's fonts change.
+`web/fonts/` holds the desktop's fonts as WOFF2; run `cargo xtask web fonts` from the repository root to regenerate them with Python fontTools and Brotli.
+
+### Offline browser test
+
+After `npm run build` in `web/`, run these commands from the repository root.
+The optional Playwright installation stays under `target/`.
+
+```bash
+npm install --prefix target/browser-tests playwright@1.65.1
+target/browser-tests/node_modules/.bin/playwright install chromium
+cargo xtask test browser
+```
+
+The test pairs three fresh Chromium profiles with a local server in a temporary
+directory. Two edit a note offline, reload, cycle the connection and check
+that both edits arrive exactly once. It exercises multiple tabs, recovery
+after a crash, failed writes, history and deletion. It also imports
+1,000 generated meeting notes offline and reloads immediately. It reports
+import time, browser tasks over 50 ms, reload time and how long the second
+device takes to see the notes. These are local measurements with no timing
+threshold. It then backs up the running server, moves the source aside and
+checks the restored notes, history and exact attachment bytes from the third
+profile. It also flips a byte in a disposable restore, requires
+`verify-backup` to reject it and checks the repaired copy again. Set
+`CHROMIUM` to use an existing Chromium executable.
+
+### PostgreSQL and S3 recovery
+
+After building the web app and installing Playwright as above, use a local
+Docker engine with `postgres:17` and `rustfs/rustfs:latest` already available.
+The tests also need Restic 0.20.0, age and age-keygen 1.3.1, Python 3.10+ on Linux or macOS and curl with
+`--aws-sigv4`. The disposable PostgreSQL container supplies client tools.
+Run from the repository root.
+
+```bash
+cargo xtask test backup
+cargo xtask test browser --storage
+```
+
+The [weekly workflow](.github/workflows/restore-drill.yml) runs the Python and browser suites
+independently on generated data. To check retained backups, [schedule the
+drill on the backup host](crates/carnet-server/README.md#verified-postgresql-and-s3-backups).
+The Python test interrupts a dump, changes a note and an attachment, removes
+data, damages a copy after restore, and checks that the last good generation
+remains usable. The continuity tests check that edits in another room cannot
+hide a lost note or damaged sync metadata. The restore tests verify that
+failed key installation keeps the server stopped. The rotation tests use a
+disposable S3 bucket. The immutable vault test checks retention, denied deletion,
+hidden versions, wrong keys and recovery of a multi-part encrypted archive.
+The alert tests post only to loopback. The Python tests need no
+browser or web build.
+
+Both tests use disposable containers, generated credentials and no host
+mounts. The browser test kills a migration during a file upload, checks startup
+refusal, resumes the migration and compares the results. It then stops
+Carnet abruptly, edits a note during the outage and restarts PostgreSQL
+and RustFS after killing both processes. A second browser checks the edit,
+opens an attachment link while the upload is paused and verifies the file
+after the upload finishes. The test sets a password, backs up to an independent
+RustFS container and removes the original services, data and local archives.
+It recovers from Restic with a spare credential, loses Restic and one vault
+identity, then recovers from the separate locked bucket. It checks that a
+truncated restore rolls back and restores the complete generation on new services. It compares every table
+row, object and server key, downloads the attachments from a third profile
+and signs in with the original password in a fourth. The test removes its
+own containers and temporary backups on exit.
 
 ## Testing
 
@@ -186,7 +257,7 @@ xcrun xctrace export --input /tmp/native.trace --toc --output /tmp/native-perf/m
 xcrun xctrace export --input /tmp/native.trace --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-gpu-intervals" or @schema="displayed-surfaces-interval" or @schema="display-vsyncs-interval"]' --output /tmp/native-perf/metal-data.xml
 ```
 
-`scripts/analyze-native-perf.py ROOT` compares `ROOT/validated-{page,window,scroll}`
+`cargo xtask perf analyze ROOT` compares `ROOT/validated-{page,window,scroll}`
 CSV runs with `ROOT/gpu-{page,window,scroll}` Metal exports and writes
 `ROOT/summary.json`. It filters the target process, reports physical surface
 coverage before trusting cadence, counts gaps between physical presentations
@@ -211,11 +282,11 @@ Metal's built-in CPU-to-display counter starts later and is reported
 separately. Metal recording itself adds overhead; preserve an uninstrumented
 native run too.
 
-For a single native capture and its summary, run the Nushell helper:
+Use Instruments on macOS to record and analyze one native capture.
 
 ```bash
-nu scripts/record-native-perf.nu /path/to/note.md /tmp/native-window window 10
-python3 scripts/analyze-native-perf.py /tmp/native-window --single-case --max-latency-ms 20 --max-missed-refreshes 0
+cargo xtask perf record /path/to/note.md /tmp/native-window window 10
+cargo xtask perf analyze /tmp/native-window --single-case --max-latency-ms 20 --max-missed-refreshes 0
 ```
 
 The second command fails if physical display coverage is insufficient,
@@ -336,7 +407,7 @@ cargo run -p carnet -- --screenshots docs
 
 It takes a few seconds and needs a GPU (a software one does). `docs/web.png`, the web app, is taken by hand. The demo library, the shots and the waiting are in `src/shots.rs`.
 
-The app icon is a page of a small notebook: ruled lines, a clay margin rule, and a C in Source Serif sitting on a line (`assets/icon/carnet.svg`, with a dark twin beside it, and `carnet-small.svg` with fewer, heavier lines for 64 px and under). `assets/icon/render.sh` turns them into the PNGs, the Mac's `.icns` and Windows' `.ico`.
+The app icon is a page of a small notebook: ruled lines, a clay margin rule, and a C in Source Serif sitting on a line (`assets/icon/carnet.svg`, with a dark twin beside it, and `carnet-small.svg` with fewer, heavier lines for 64 px and under). `cargo xtask icons` turns them into the PNGs, the Mac's `.icns` and Windows' `.ico`.
 
 ## Sending a change
 
@@ -358,26 +429,28 @@ GitHub Actions runs the workflows in `.github/workflows/`. Main can reuse a pass
 | `ci.yml` | main, pull requests and manual runs | the tests and clippy; `carnet-core` and `carnet-sync` for wasm; `carnet-server` with Postgres and S3 built in, against a real Postgres and bucket (service containers); the web app's wasm, type check, tests and build |
 | `edge.yml` | every push to main | the server's image as main stands, for amd64, pushed to `ghcr.io/qxuken/carnet-server:main` (and `:<commit>`) |
 | `fuzz.yml` | nightly, and by hand | every fuzz target for a few minutes each |
+| `release-tests.yml` | pull requests touching the runner or release workflows | unit tests and Clippy for the tooling workspace |
+| `restore-drill.yml` | weekly and manual | recovery rehearsals with generated data |
 | `release.yml` | a `v*` tag push or a manual run | a draft release on tag pushes, a signing check or full rehearsal on manual runs |
 | `image.yml` | a `v*` tag | the server's image for amd64 and arm64, on ghcr.io and Docker Hub |
 
 ## Packaging
 
-`scripts/package.nu` (a [Nushell](https://www.nushell.sh) script) builds the installers into `dist/`, each named for the version in `Cargo.toml`:
+`cargo xtask package` builds the installers into `dist/`, each named for the version in `Cargo.toml`:
 
 ```bash
-nu scripts/package.nu mac
+cargo xtask package mac
 ```
 
 ```bash
-nu scripts/package.nu windows
+cargo xtask package windows
 ```
 
 ```bash
-nu scripts/package.nu linux
+cargo xtask package linux
 ```
 
-`all` makes the three from a Mac: the Mac's `.app` (Apple silicon only) and its `.dmg` natively, the Windows `.exe` through cargo-xwin, and the Linux binaries in Docker, against glibc 2.28 through cargo-zigbuild. The Windows installer is NSIS, run in the same Docker image (`packaging/Dockerfile`). The top of the script lists what each one needs.
+`all` makes the three from a Mac: the Mac's `.app` (Apple silicon only) and its `.dmg` natively, the Windows `.exe` through cargo-xwin, and the Linux binaries in Docker, against glibc 2.28 through cargo-zigbuild. The Windows installer is NSIS, run in the same Docker image (`packaging/Dockerfile`). Run `cargo xtask package --help` for the target options.
 
 | File | What |
 |---|---|
@@ -385,7 +458,7 @@ nu scripts/package.nu linux
 | `packaging/windows/carnet.rc` | the `.exe`'s icon and version, compiled in by `build.rs` |
 | `packaging/windows/carnet.nsi` | the per-user installer and its uninstaller |
 | `packaging/linux/` | the menu entry and `install.sh` that go in the tarball |
-| `packaging/build-env.sh` | the Linux and Windows build environment, for the Docker image and CI alike |
+| [`cargo xtask package setup`](xtask/src/package/setup.rs) | the Linux and Windows build environment, for the Docker image and CI alike |
 | `packaging/server/Dockerfile` | the server's container: one binary, one volume, the web app |
 | `packaging/monitoring/` | the server's Grafana dashboard and alert rules, and Prometheus' and Alloy's configs to feed them; its README is the setup |
 | `.cargo/config.toml` | the C runtime linked into the `.exe`, so it needs no Visual C++ Redistributable |
@@ -404,7 +477,7 @@ Windows and Linux build in parallel after the tests. The Mac job runs independen
 
 The tag runs two workflows:
 
-- `release.yml` checks that the tag matches `Cargo.toml`'s version and runs the tests, then builds the Linux tarballs (x64 and arm64) and the Windows installer and `.zip` in `packaging/build-env.sh`'s environment, and the `.dmg` on a macOS runner. It puts them, with `SHA256SUMS`, on a draft release, which is published by hand. Release builds require all six signing secrets listed in the workflow. The `.app` and `.dmg` are signed with Developer ID. The `.dmg` must pass notarization, staple validation, and Gatekeeper assessment. To verify Mac signing from Actions, run the workflow manually and download the Mac artifact from the run.
+- `release.yml` checks that the tag matches `Cargo.toml`'s version and runs the tests, then builds the Linux tarballs (x64 and arm64) and the Windows installer and `.zip` in the shared Debian build environment, and the `.dmg` on a macOS runner. It puts them, with `SHA256SUMS`, on a draft release, which is published by hand. Release builds require all six signing secrets listed in the workflow. The `.app` and `.dmg` are signed with Developer ID. The `.dmg` must pass notarization, staple validation, and Gatekeeper assessment. To verify Mac signing from Actions, run the workflow manually and download the Mac artifact from the run.
 - `image.yml` builds the server's image for amd64 and arm64 and pushes it to `ghcr.io/qxuken/carnet-server` and, with its secrets, to Docker Hub as `qxuken/carnet-server`, tagged with the version, `<major>.<minor>` and `latest` (a prerelease gets only its own tag).
 
 ## Licence
