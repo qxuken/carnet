@@ -887,10 +887,12 @@ dependencies = [
  "proptest",
  "qrcode",
  "resvg",
+ "rustix 1.1.5",
  "serde_json",
  "smallvec",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

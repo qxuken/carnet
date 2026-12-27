@@ -152,6 +152,15 @@ class Retention(unittest.TestCase):
                 remote.select(self.current)
             self.assertEqual(remote.select(self.first).generation, self.first)
 
+    def test_an_impossible_date_cannot_win_offsite_selection(self):
+        impossible = "20990231T000000Z-" + "a" * 32
+        items = [dict(id="a"*64, tree="b"*64, tags=["carnet-ready-v1", name, "c"*64])
+                 for name in [self.first, impossible]]
+        with patch.object(remote, "_run", return_value=json.dumps(items)):
+            with self.assertRaises(ValueError):
+                remote.select(None)
+            self.assertEqual(remote.select(self.first).generation, self.first)
+
     def test_foreign_files_symlinks_and_interrupted_jobs_survive(self):
         foreign = self.repo / "notes"
         foreign.mkdir()

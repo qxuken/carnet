@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Seek},
     path::Path,
@@ -68,13 +68,8 @@ fn check_archive(file: &mut File, name: &str) -> Result<()> {
         );
     } else if let Some(base) = name.strip_suffix(".tar.gz") {
         let mut tar = tar::Archive::new(GzDecoder::new(file));
-        let mut expected = BTreeSet::from([
-            "carnet",
-            "install.sh",
-            "carnet.desktop",
-            "carnet.png",
-            "carnet.svg",
-        ]);
+        let mut expected =
+            BTreeMap::from(super::archive::LINUX_FILES.map(|(name, _, mode)| (name, mode)));
         for entry in tar.entries()? {
             let mut entry = entry?;
             let path = entry.path()?;
@@ -85,16 +80,13 @@ fn check_archive(file: &mut File, name: &str) -> Result<()> {
             if relative.is_empty() && entry.header().entry_type().is_dir() {
                 continue;
             }
+            let mode = expected
+                .remove(relative)
+                .with_context(|| format!("unexpected archive entry {relative}"))?;
             ensure!(
-                entry.header().entry_type().is_file() && expected.remove(relative),
-                "unexpected archive entry {relative}"
+                entry.header().entry_type().is_file() && entry.header().mode()? == mode,
+                "unexpected type or permissions for {relative}"
             );
-            if matches!(relative, "carnet" | "install.sh") {
-                ensure!(
-                    entry.header().mode()? & 0o111 != 0,
-                    "{relative} is not executable"
-                );
-            }
             let n = io::copy(&mut entry, &mut io::sink())?;
             ensure!(
                 n > 0 && n == entry.size(),

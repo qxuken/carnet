@@ -269,11 +269,16 @@
   <div class="loading">
     <div class="stopped">
       <p class="error" role="alert"><Icon name="warning" size={16} /> {sync.removed}</p>
-      <p class="said">{unsentWords}</p>
-      {#if sync.unsentCounts.notes || sync.unsentCounts.files}
-        <button onclick={() => void sync.downloadUnsent()}>Download what wasn’t sent</button>
+      {#if sync.checkingUnsent}
+        <p class="said" role="status">Checking for unsent notes and files…</p>
+      {:else}
+        <p class="said">{unsentWords}</p>
+        {#if sync.error}<p class="error" role="alert">{sync.error}</p>{/if}
+        {#if sync.unsentCounts.notes || sync.unsentCounts.files}
+          <button onclick={() => void sync.downloadUnsent()}>Download what wasn’t sent</button>
+        {/if}
+        <button class="quiet" onclick={() => sync.forgetRemoved()}>Forget this browser</button>
       {/if}
-      <button class="quiet" onclick={() => sync.forgetRemoved()}>Forget this browser</button>
     </div>
   </div>
 {:else}

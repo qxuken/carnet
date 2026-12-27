@@ -5,6 +5,7 @@
 //! ```text
 //! <dir>/index.log        a line per change: key, text hash, version, path
 //! <dir>/notes/<key>.loro each note's doc, history and all
+//! <dir>/notes/<key>.merge pending history while a remote merge writes Markdown
 //! <dir>/vault.loro       the vault doc: where each note lives (vault.rs)
 //! <dir>/vault.applied    the vault's version last applied to the files
 //! <dir>/version          the layout these files are in (LAYOUT)
@@ -97,6 +98,25 @@ pub struct PreparedMerge {
 impl PreparedMerge {
     pub fn text(&self) -> String {
         self.doc.text()
+    }
+
+    /// Stage the actual merged history before publishing the Markdown.
+    /// A retry can then distinguish our merged file from a new outside edit.
+    pub fn publish(self, replica: &mut Replica, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let key = self.key;
+        if replica.checked_doc(key)?.version() != self.before {
+            return Err(io::Error::other("The note changed during the merge"));
+        }
+        let path = replica.merge_path(key);
+        let bytes = self.doc.to_bytes();
+        check_snapshot(&bytes)?;
+        let tmp = path.with_extension(format!("{:016x}.tmp", random_u64()));
+        let mut file = File::create_new(&tmp)?;
+        let stage = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        stage.and_then(|()| fs::rename(&tmp, &path)).inspect_err(|_| { let _ = fs::remove_file(tmp); })?;
+        write().inspect_err(|_| { let _ = fs::remove_file(&path); })?;
+        replica.install_merge(key, self.doc, None)
     }
 
     /// The file write succeeded. Keep the same history and peer that
@@ -315,6 +335,14 @@ impl Replica {
         if let Some(e) = self.entries.get(&key)
             && e.hash == hash
         {
+            // A remote undo can restore the same text with different
+            // operations. Future edits must fork from the restored text.
+            if let Some(doc) = self.cache.get(&key)
+                && !self.unreadable.contains_key(&key)
+                && doc.version() != e.version && doc.text() == text
+            {
+                return self.set(key, Entry { path: path.to_string(), hash, version: doc.version() });
+            }
             return if e.path == path { Ok(()) } else { self.moved(key, path) };
         }
         self.load_doc(key, true);
@@ -366,6 +394,7 @@ impl Replica {
         self.unreadable.remove(&key);
         self.known.remove(&key);
         self.writer.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let _ = fs::remove_file(self.merge_path(key));
         match fs::remove_file(self.doc_path(key)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -391,6 +420,54 @@ impl Replica {
     /// Changes sync brought in, kept: the doc written as it is now.
     pub fn persist(&mut self, key: Key) -> io::Result<()> {
         if self.cache.contains_key(&key) { self.write_doc(key) } else { Ok(()) }
+    }
+
+    fn merge_path(&self, key: Key) -> PathBuf {
+        self.doc_path(key).with_extension("merge")
+    }
+
+    /// Promote a completed merge without letting an older queued write
+    /// replace it afterwards. The index can now safely name this version.
+    fn install_merge(&mut self, key: Key, doc: NoteDoc, combined: Option<&[u8]>) -> io::Result<()> {
+        let _writing = self.writer.writing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = combined {
+            check_snapshot(bytes)?;
+            write_note(&self.doc_path(key), bytes)?;
+        } else {
+            fs::rename(self.merge_path(key), self.doc_path(key))?;
+        }
+        self.writer.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        self.clean.insert(key, doc.version());
+        self.cache.insert(key, doc);
+        Ok(())
+    }
+
+    /// Recover only a published merge. The file may still contain an
+    /// outside edit if we stopped before the Markdown rename.
+    pub fn recover_merge(&mut self, key: Key, path: &str, read: impl FnOnce() -> io::Result<String>) -> io::Result<bool> {
+        let stage = self.merge_path(key);
+        let bytes = match fs::read(&stage) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let file = match read() {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let doc = NoteDoc::load(&bytes, self.peer).map_err(io::Error::other)?;
+        if doc.text() != file { return Ok(false); }
+        let doc = self.check_doc(key, doc)?;
+        let version = doc.version();
+        // Another remote update may have arrived before the retry.
+        doc.import(&self.checked_doc(key)?.to_bytes()).map_err(io::Error::other)?;
+        doc.set_author(self.author.as_deref());
+        let combined = (doc.version() != version).then(|| doc.to_bytes());
+        self.install_merge(key, doc, combined.as_deref())?;
+        self.set(key, Entry { path: path.to_string(), hash: text_hash(&file), version })?;
+        if combined.is_some() { let _ = fs::remove_file(stage); }
+        Ok(true)
     }
 
     /// Apply each local edit from the same file version, in a private
@@ -641,6 +718,7 @@ impl Docs for Replica {
 /// while it waits, so a burst of saves to one note is one write.
 struct Writer {
     dir: PathBuf,
+    writing: Arc<Mutex<()>>,
     waiting: Arc<Mutex<HashMap<Key, Vec<u8>>>>,
     tx: Option<mpsc::Sender<Key>>,
     thread: Option<JoinHandle<()>>,
@@ -651,11 +729,14 @@ impl Writer {
         let waiting: Arc<Mutex<HashMap<Key, Vec<u8>>>> = Arc::default();
         let (tx, rx) = mpsc::channel::<Key>();
         let shared = waiting.clone();
+        let writing = Arc::new(Mutex::new(()));
+        let worker = writing.clone();
         let notes = dir.clone();
         let thread = std::thread::Builder::new()
             .name("carnet-replica".into())
             .spawn(move || {
                 for key in rx {
+                    let _writing = worker.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(bytes) = shared.lock().map_or(None, |w| w.get(&key).cloned()) else {
                         continue;
                     };
@@ -680,7 +761,7 @@ impl Writer {
                 }
             })
             .ok();
-        Writer { dir, waiting, tx: thread.is_some().then_some(tx), thread }
+        Writer { dir, writing, waiting, tx: thread.is_some().then_some(tx), thread }
     }
 
     fn write(&self, key: Key, bytes: Vec<u8>) -> io::Result<()> {

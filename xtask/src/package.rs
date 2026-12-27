@@ -144,11 +144,10 @@ impl Build {
         Ok(cmd)
     }
 
-    fn compile(&self, cargo: &mut Command, triple: &str, binary: &str) -> Result<PathBuf> {
+    fn compile(&self, cargo: &mut Command, triple: &str) -> Result<PathBuf> {
         println!("Building {triple}");
         crate::reproducible(cargo, triple)?;
-        cargo.current_dir(&self.root).run()?;
-        Ok(self.target.join(triple).join("release").join(binary))
+        crate::build_artifact(cargo.current_dir(&self.root), "carnet", None)
     }
 
     fn linux(&self, arch: Arch) -> Result<()> {
@@ -176,7 +175,7 @@ impl Build {
                 .run();
         }
         for &(name, triple) in arch.targets() {
-            let binary = self.compile(&mut zigbuild(triple), triple, "carnet")?;
+            let binary = self.compile(&mut zigbuild(triple), triple)?;
             let out = self.tarball(name, &binary)?;
             publish_binary(&binary, &self.target.join("linux").join(triple))?;
             println!("{}", out.display());
@@ -213,7 +212,7 @@ impl Build {
             command.env("PATH", path);
             command
         };
-        let exe = self.compile(&mut cargo, triple, "carnet.exe")?;
+        let exe = self.compile(&mut cargo, triple)?;
         self.windows_packages(&exe, |staged_exe, staged_setup| {
             let nsis = |cmd: &mut Command, exe: &Path, out: &Path| {
                 cmd.arg("-V2")
@@ -285,7 +284,6 @@ impl Build {
         let binary = self.compile(
             cargo_release(&["build"], triple).env("MACOSX_DEPLOYMENT_TARGET", "11.0"),
             triple,
-            "carnet",
         )?;
         let work = self.dist.join("mac");
         fs::create_dir_all(&work)?;
@@ -456,6 +454,35 @@ fn notarize(dmg: &Path, profile: &std::ffi::OsStr, report: &Path) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_uses_the_executable_reported_by_cargo() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_owned();
+        fs::create_dir(root.join("src"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'carnet'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\n",
+        )?;
+        fs::write(root.join("src/main.rs"), "fn main() {}")?;
+        let build = Build {
+            target: root.join("target"),
+            dist: root.join("dist"),
+            version: "0.1.0".into(),
+            root,
+        };
+        let output = build.root.join("custom build");
+        let triple = Command::new("rustc")
+            .args(["--print", "host-tuple"])
+            .read()?;
+        let mut cargo = Command::new("cargo");
+        cargo
+            .args(["build", "--offline", "--target-dir"])
+            .arg(&output);
+        let exe = build.compile(&mut cargo, &triple)?;
+        assert!(exe.is_file() && exe.canonicalize()?.starts_with(output.canonicalize()?));
+        Ok(())
+    }
 
     #[test]
     fn linux_architectures_select_matching_libraries_and_linker() {

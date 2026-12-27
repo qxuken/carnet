@@ -42,20 +42,21 @@ export default defineConfig({
         runtimeCaching: [{
           urlPattern: ({ url, request, sameOrigin }) => sameOrigin && request.mode === 'navigate'
             && (url.pathname === '/' || url.pathname === '/index.html'),
-          handler: 'NetworkFirst',
+          // Only the active worker's precache has matching JS and wasm.
+          // A host can also serve a landing page at / instead of Carnet.
+          handler: 'NetworkOnly',
           options: {
-            cacheName: 'carnet-page',
-            networkTimeoutSeconds: 2,
             plugins: [{
+              // Bound the wait on a stalled gateway. Workbox's generator
+              // only accepts networkTimeoutSeconds with NetworkFirst.
+              requestWillFetch: async ({ request }) =>
+                new Request(request, { signal: AbortSignal.timeout(2000) }),
               // A gateway outage still needs to open the offline editor.
               fetchDidSucceed: async ({ response }) => {
                 if (response.status >= 500) throw new Error('Server unavailable');
                 return response;
               },
-              // Never retain a separate page for each query string.
-              cacheKeyWillBeUsed: async () => new URL('/', self.location.origin).href,
             }],
-            cacheableResponse: { statuses: [200] },
             precacheFallback: { fallbackURL: 'index.html?offline' },
           },
         }],
