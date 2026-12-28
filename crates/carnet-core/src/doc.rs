@@ -1515,7 +1515,7 @@ pub fn find_picture(folder: &str, src: &str, wiki: bool, files: &Files) -> Optio
 /// `files` is where an Obsidian embed's picture is looked for
 /// ([`find_picture`]).
 pub fn file_paths(folder: &str, md: &str, files: &Files) -> std::collections::BTreeSet<String> {
-    let mut out = linked_paths(folder, md, files);
+    let mut out = scan_links(folder, md, files, true);
     for line in md.lines() {
         match image_line(line) {
             Some(Kind::Image { src, wiki, .. }) => out.extend(find_picture(folder, &src, wiki, files)),
@@ -1538,13 +1538,20 @@ pub fn file_paths(folder: &str, md: &str, files: &Files) -> std::collections::BT
 /// link with no kind (`[[Other note]]`) is to a note. One in code counts
 /// too, as for pictures.
 pub fn linked_paths(folder: &str, md: &str, files: &Files) -> std::collections::BTreeSet<String> {
+    scan_links(folder, md, files, false)
+}
+
+// An ordinary link to an attachment can be the last reference to a
+// picture, even when no note embeds it anymore.
+fn scan_links(folder: &str, md: &str, files: &Files, keep_images: bool) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     let b = md.as_bytes();
     let mut i = 0;
     while let Some(at) = md[i..].find("](") {
         let start = i + at + 2;
         let line_end = md[start..].find('\n').map_or(md.len(), |n| start + n);
-        let rest = &md[start..line_end];
+        let rest = md[start..line_end].trim_start();
+        let start = line_end - rest.len();
         // `<…>`, or up to the `)` that closes it (parentheses in pairs),
         // a title after it left out. The next looked for past what this
         // one read — its end, or the line's when it has none — so a line
@@ -1556,28 +1563,29 @@ pub fn linked_paths(folder: &str, md: &str, files: &Files) -> std::collections::
             },
             None => {
                 let mut depth = 0usize;
-                let close = rest.char_indices().find(|&(_, c)| match c {
-                    '(' => {
-                        depth += 1;
-                        false
+                let mut title_end = 0;
+                let close = rest.char_indices().find(|&(i, c)| {
+                    if i < title_end || !matches!(c, '"' | '\'' | '(' | ')') || inline::escaped(rest, i) { return false; }
+                    match c {
+                        '"' | '\'' if depth == 0 => {
+                            if let Some(end) = inline::quoted_title_end(rest, i) { title_end = end; }
+                        }
+                        '(' => depth += 1,
+                        ')' if depth == 0 => return true,
+                        ')' => depth -= 1,
+                        _ => {}
                     }
-                    ')' if depth == 0 => true,
-                    ')' => {
-                        depth -= 1;
-                        false
-                    }
-                    _ => false,
+                    false
                 });
                 match close {
-                    Some((e, _)) => {
-                        let t = &rest[..e];
-                        (Some(t.find(" \"").or_else(|| t.find(" '")).map_or(t, |s| &t[..s]).trim()), e)
-                    }
+                    Some((e, _)) => (Some(inline::without_title(rest[..e].trim())), e),
                     None => (None, rest.len()),
                 }
             }
         };
-        if let Some(t) = target.map(percent_decoded).filter(|t| !t.starts_with('#') && linked_file(t)) {
+        if let Some(t) = target.map(percent_decoded)
+            && !t.starts_with('#') && (linked_file(&t) || keep_images && is_attachment_path(&t))
+        {
             out.extend(resolve_picture(folder, &t));
         }
         i = (start + read).min(b.len());
@@ -1627,6 +1635,11 @@ pub struct FileLink {
 /// file of any kind, a Markdown file picked among them too, but not a
 /// picture, which is the pictures' to draw.
 pub fn is_file_target(path: &str) -> bool {
+    is_attachment_path(path) && linked_file(path.trim())
+}
+
+/// The address editor also accepts links to pictures in this folder.
+pub(crate) fn is_attachment_path(path: &str) -> bool {
     let t = path.trim();
     if t.is_empty() || t.starts_with(['#', '/', '\\']) || t.contains("://") {
         return false;
@@ -1635,7 +1648,7 @@ pub fn is_file_target(path: &str) -> bool {
     let parts = t.split(['/', '\\']).all(|p| matches!(p, "" | "." | "..") || crate::name::is_plain_name(p));
     let mut named = t.split(['/', '\\']).filter(|p| !matches!(*p, "" | "." | ".."));
     let kept = named.next().is_some_and(|p| p.eq_ignore_ascii_case("attachments")) && named.next().is_some();
-    !scheme && parts && kept && linked_file(t)
+    !scheme && parts && kept
 }
 
 /// A line of the page's that is links to files the note keeps and nothing
@@ -2336,6 +2349,9 @@ mod tests {
             ]
         );
         assert_eq!(percent_decoded("a%20b%2"), "a b%2");
+        for link in [r#"[Read](attachments/a.pdf "Use :)")"#, r#"[Read](attachments/a.pdf "press \) now")"#, "[Read](attachments/a.pdf (press \\) now))"] {
+            assert!(file_paths("", link, &files).contains("attachments/a.pdf"), "{link}");
+        }
     }
 
     /// Found by fuzzing: a line led by wide whitespace was cut inside a

@@ -1128,7 +1128,7 @@ impl Carnet {
             turn.push(d);
             turn
         };
-        let mut styles = Vec::with_capacity(7);
+        let mut styles = Vec::with_capacity(8);
         let caret_style = self.writing.style_at(self.doc(), self.caret);
         for (key, icon, name, spec, which) in [
             ("t-bold", Icon::Bold, "Bold", keys::BOLD, 0),
@@ -1152,6 +1152,10 @@ impl Carnet {
             });
             styles.push(d);
         }
+        let mut d = def("t-link", Icon::Link, "Link", keys::hint("Link", keys::LINK), Msg::EditLink);
+        d.spec = Some(keys::LINK);
+        d.toggle = Some(caret_style.link);
+        styles.push(d);
         let mut d = def("t-mark", Icon::Highlight, "Highlight", keys::shortcut_hint("Highlight", keys::HIGHLIGHT, " for yellow"), Msg::TintMenu { ink: 0 });
         d.spec = Some(keys::HIGHLIGHT);
         d.toggle = Some(self.tint_open.is_some_and(|(ink, _)| !ink));

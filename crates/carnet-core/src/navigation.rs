@@ -60,16 +60,30 @@ pub fn folder(path: &str) -> &str { path.rsplit_once('/').map_or("", |(f, _)| f)
 
 /// Pasting an address into the note search can use the address tab.
 pub fn typed_address(text: &str) -> bool {
-    if text.contains("://") || text.starts_with("mailto:") || text.contains('@') { return true; }
+    let text = text.trim();
+    if text.contains("://") || text.contains('@') || doc::is_note_link(text) || doc::is_attachment_path(&doc::percent_decoded(text)) { return true; }
+    if text.starts_with("mailto:") || text.starts_with('#') && text.len() > 1 { return true; }
     if text.chars().any(char::is_whitespace) { return false; }
-    let host = text.split('/').next().unwrap_or("");
+    let host = text.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match host.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => {
+            if name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::Ipv4Addr>().is_ok() { return true; }
+            name
+        }
+        _ => host,
+    };
     host.rsplit_once('.').is_some_and(|(name, suffix)| !name.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// A destination relative to its source, encoded for a Markdown URL.
 pub fn href(source: &str, target: &str, fragment: Option<&str>) -> String {
     if source == target && let Some(fragment) = fragment { return fragment.to_string(); }
-    let from: Vec<_> = folder(source).split('/').filter(|p| !p.is_empty()).collect();
+    href_from_folder(folder(source), target, fragment)
+}
+
+/// A link to another note, when the picker already knows the two notes differ.
+pub fn href_from_folder(source_folder: &str, target: &str, fragment: Option<&str>) -> String {
+    let from: Vec<_> = source_folder.split('/').filter(|p| !p.is_empty()).collect();
     let to: Vec<_> = target.split('/').collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
     let path = std::iter::repeat_n("..", from.len() - common).chain(to[common..].iter().copied()).collect::<Vec<_>>().join("/");
@@ -160,7 +174,7 @@ fn destination(source: &str, url: &str) -> Option<(String, Option<String>)> {
     let dir = folder(source);
     if let Some(note) = doc::note_link(dir, url) { return Some(note); }
     let path = doc::percent_decoded(url);
-    if !doc::is_file_target(&path) { return None; }
+    if !doc::is_attachment_path(&path) { return None; }
     let target = doc::join_path(dir, &path)?;
     let (root, _) = target.split_once('/')?;
     root.eq_ignore_ascii_case("attachments").then_some((target, None))
@@ -172,22 +186,17 @@ pub fn rewrite(md: &str, source_before: &str, source_after: &str, moved: &HashMa
     let mut edits = Vec::new();
     for (offset, line) in prose_blocks(md) {
         for p in inline::pairs(line).into_iter().filter(|p| p.kind == inline::Kind::Link && line.get(p.close.0..p.close.0 + 2) == Some("](")) {
-            let start = p.close.0 + 2;
-            let inner = &line[start..p.close.1 - 1];
-            let (from, to) = if let Some(rest) = inner.strip_prefix('<') {
-                let Some(end) = rest.find('>') else { continue };
-                (start + 1, start + 1 + end)
-            } else {
-                (start, start + inner.find(char::is_whitespace).unwrap_or(inner.len()))
-            };
-            let url = &line[from..to];
+            let range = inline::destination_range(line, &p);
+            let url = &line[range.clone()];
+            // Embedded pictures have their own move handling.
+            if line[..p.open.0].ends_with('!') && doc::is_picture_name(&doc::percent_decoded(url)) { continue; }
             let Some((target, fragment)) = destination(source_before, url) else { continue };
             let target = moved.get(&target).unwrap_or(&target);
             let new = href(source_after, target, fragment.as_deref());
             // Preserve the original spelling if the relative destination
             // did not change, including ./ and existing URL escapes.
             if destination(source_after, url).as_ref().map(|(p, _)| p) != Some(target) {
-                edits.push((offset + from..offset + to, new));
+                edits.push((offset + range.start..offset + range.end, new));
             }
         }
     }
@@ -217,6 +226,16 @@ pub fn rewrite_doc(doc: &mut Doc, before: &str, after: &str, moved: &HashMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_to_attachment_images_keep_their_files_and_follow_moves() {
+        let md = r#"[Photo](attachments/Photo%201.png) and [Plan]( <attachments/My plan.pdf> 'v2') and [Other](attachments/other.pdf (Summary))"#;
+        let files = doc::file_paths("", md, &doc::Files::default());
+        assert_eq!(files.into_iter().collect::<Vec<_>>(), ["attachments/My plan.pdf", "attachments/Photo 1.png", "attachments/other.pdf"]);
+        let moved = rewrite(md, "A.md", "Work/A.md", &HashMap::new()).unwrap();
+        assert_eq!(moved, md.replace("attachments/", "../attachments/").replace("My plan", "My%20plan"));
+        assert_eq!(rewrite("![Photo](attachments/photo.png)", "A.md", "Work/A.md", &HashMap::new()), None);
+    }
 
     #[test]
     fn moves_leave_multiline_code_examples_alone() {

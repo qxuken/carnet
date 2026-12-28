@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { EditorState } from '@codemirror/state';
 import { type EditorView } from '@codemirror/view';
-import { initSync, link_hand, link_opens, PageEditor } from '../../wasm/carnet_web.js';
+import { initSync, link_hand, link_opens, link_preview, note_href, typed_link_address, PageEditor } from '../../wasm/carnet_web.js';
 
 // No window here: a store for the setting, as a browser keeps it.
 const kept = vi.hoisted(() => {
@@ -23,6 +23,42 @@ beforeAll(async () => {
 });
 
 describe('how links open', () => {
+  it('keeps the original Markdown when confirming an unchanged address', () => {
+    for (const link of ['[plan](docs/plan.pdf)', 'www.example.com', '<me@x.test>']) {
+      const pe = new PageEditor('# Title\n\nRead ' + link);
+      pe.select(1, 6, 1, 6);
+      const before = pe.markdown();
+      const address = pe.link_here();
+      expect(address).toBeTruthy();
+      pe.set_link(address);
+      expect(pe.markdown()).toBe(before);
+      pe.free();
+    }
+  });
+
+  it('keeps the filename when linking to a different note named source.md', () => {
+    expect(note_href('Work', 'Work/source.md', '#next')).toBe('source.md#next');
+  });
+
+  it('recognizes pasted local addresses, ports and attachments', () => {
+    for (const address of ['localhost:8080/foo', 'www.x.org:88', 'attachments/Photo%201.png']) {
+      expect(typed_link_address(address)).toBe(true);
+    }
+    expect(link_preview('attachments/Photo%201.png')).toBe('attachments/Photo%201.png');
+  });
+
+  it('previews the edited destination with the same address rules as insertion', () => {
+    expect(link_preview('example.org/a b')).toBe('https://example.org/a%20b');
+    expect(link_preview('me@x.test')).toBe('mailto:me@x.test');
+    expect(link_preview('docs/plan.pdf', 'docs/plan.pdf')).toBe('docs/plan.pdf');
+    expect(link_preview('Plan.md#next')).toBe('Plan.md#next');
+    expect(link_preview('attachments/plan.pdf')).toBe('attachments/plan.pdf');
+    expect(link_preview('#here')).toBe('#here');
+    expect(link_preview('javascript:alert(1)')).toBeUndefined();
+    expect(link_preview('me@x.test?attach=test')).toBeUndefined();
+    expect(link_preview('  ')).toBeUndefined();
+  });
+
   it('scrolls to a same-note anchor without opening a tab', () => {
     const pe = new PageEditor('# T\n\n[section](#section-1)\n<a id="section-1"></a>\n## A different heading');
     const dispatch = vi.fn();
