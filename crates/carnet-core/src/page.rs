@@ -3167,7 +3167,7 @@ pub fn make_link(doc: &mut Doc, c: &mut Caret, url: &str) -> bool {
         }
         let p = c.head;
         let _r = reading(doc, p.slot);
-        let link = format!("[{}]({})", url.trim(), inline::link_target(url));
+        let link = format!("[{}]({})", inline::literal(url.trim()), inline::link_target(url));
         if let Some(t) = text_mut(doc, p.slot) {
             t.insert_str(p.byte, &link);
             let v = Visible::of(t);
@@ -5340,6 +5340,16 @@ mod tests {
     fn bold(t: &mut Typing, d: &Doc, c: Caret) {
         let (pre, post) = t.switch(d, c, inline::Kind::Bold);
         t.pend(c, "bold", pre, post);
+    }
+
+    #[test]
+    fn pasted_link_addresses_are_literal_labels() {
+        for url in ["https://example.org/?filter[]=a", "https://example.org/a*b*c"] {
+            let (mut d, mut c) = para("see ", 4);
+            assert!(make_link(&mut d, &mut c, url));
+            assert_eq!(inline::plain(text(&d, c.head.slot)), format!("see {url}"));
+            assert_eq!(link_at(&d, at(&d, 0, 7)).map(|l| l.2).as_deref(), Some(url));
+        }
     }
 
     /// Typed at the end of a link's words — where a click just after it

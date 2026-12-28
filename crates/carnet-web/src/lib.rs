@@ -1453,11 +1453,17 @@ pub fn is_note_link(href: &str) -> bool {
 
 #[wasm_bindgen]
 pub fn note_href(folder: &str, target: &str, fragment: Option<String>) -> String {
-    carnet_core::navigation::href(format!("{folder}/source.md").trim_start_matches('/'), target, fragment.as_deref())
+    carnet_core::navigation::href_from_folder(folder, target, fragment.as_deref())
 }
 
 #[wasm_bindgen]
 pub fn typed_link_address(text: &str) -> bool { carnet_core::navigation::typed_address(text) }
+
+/// Open the address being edited under the same rules as a saved link.
+#[wasm_bindgen]
+pub fn link_preview(address: &str, original: Option<String>) -> Option<String> {
+    carnet_core::inline::link_preview(address, original.as_deref())
+}
 
 /// The widths a picture is given from a menu, as JSON: `[[name, percent
 /// of the text's width]]`.

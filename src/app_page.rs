@@ -2992,6 +2992,7 @@ impl Carnet {
                 // selection holds it, which the menu then acts on.
                 let tile = self.tile_under(core, x, y);
                 let pos = self.hit(core, x, y);
+                self.menu_link = pos.filter(|&p| tile.is_none() && page::link_at(self.doc(), Caret::at(p)).is_some());
                 self.spelling_menu = if tile.is_none() {
                     pos.and_then(|p| self.spelling_at(core, p, at))
                 } else { None };
@@ -3198,7 +3199,7 @@ impl Carnet {
                 item(super::reveal_label(), "reveal-file").enabled(here),
                 MenuItem::separator(),
             ]);
-        } else if let Some((_, _, url)) = page::link_at(doc, self.caret) {
+        } else if let Some((_, _, url)) = page::link_at(doc, self.menu_link.map_or(self.caret, Caret::at)) {
             // Only a link a note may follow is offered to open (export.rs
             // `safe_href`): a `javascript:` one isn't, as on the web.
             items.extend([
@@ -3273,7 +3274,7 @@ impl Carnet {
             item("Strikethrough", "style:2").accel("mod+shift+x"),
             item("Underline", "style:4").accel(keys::UNDERLINE),
             item("Code", "style:3").accel("mod+e"),
-            item(if page::link_at(doc, self.caret).is_some() { "Edit link\u{2026}" } else { "Link\u{2026}" }, "link")
+            item(if self.menu_link.is_some() || page::link_at(doc, self.caret).is_some() { "Edit link\u{2026}" } else { "Link\u{2026}" }, "link")
                 .accel("mod+k"),
             item("Highlight", "highlight").accel(keys::HIGHLIGHT),
             item("Text colour\u{2026}", "tint-menu:1"),
@@ -3344,6 +3345,11 @@ impl Carnet {
 
     /// What the page's menu (or its shortcuts) asked for.
     pub(super) fn page_action(&mut self, action: &str) {
+        self.page_action_at(action, None);
+    }
+
+    pub(super) fn page_action_at(&mut self, action: &str, link: Option<Pos>) {
+        let link_caret = link.map_or(self.caret, Caret::at);
         if action == "history" {
             self.show_history();
             return;
@@ -3415,20 +3421,24 @@ impl Carnet {
                 let all = page::select_all(self.doc());
                 self.move_to(all);
             }
-            "link" => self.open_link_editor(),
+            "link" => {
+                self.caret = link_caret;
+                self.open_link_editor();
+            }
             "open-link" if page::tile_at(self.doc(), self.caret).is_some() => self.file_tool(super::chrome::FILE_OPEN),
             "open-link" => {
-                if let Some((_, _, url)) = page::link_at(self.doc(), self.caret) {
+                if let Some((_, _, url)) = page::link_at(self.doc(), link_caret) {
                     self.open_url(&url);
                 }
             }
             "copy-link" => {
-                if let Some((_, _, url)) = page::link_at(self.doc(), self.caret) {
-                    self.clip_out = Some((url, None));
+                if let Some((_, _, url)) = page::link_at(self.doc(), link_caret) {
+                    self.copy_link_address(url);
                 }
             }
             "unlink" => {
-                if let Some((slot, at, _)) = page::link_at(self.doc(), self.caret) {
+                if let Some((slot, at, _)) = page::link_at(self.doc(), link_caret) {
+                    self.caret = link_caret;
                     self.edit(Step::Other, |d, _| page::set_link(d, slot, at, None));
                 }
             }
@@ -3909,6 +3919,42 @@ impl Carnet {
             .is_some_and(|i| matches!(self.doc().blocks()[i].kind, Kind::Image { width: Some(_), .. }))
     }
 
+    pub(super) fn copy_link_address(&mut self, url: String) {
+        self.clip_out = Some((url, None));
+        self.say = Some("Link address copied".into());
+    }
+
+    pub(super) fn link_changed(&mut self, text: String) {
+        let Some(le) = &mut self.link_edit else { return };
+        if !le.notes {
+            le.url = text;
+            return;
+        }
+        le.query = text;
+        le.pick = 0;
+        le.section = None;
+        if !carnet_core::navigation::typed_address(&le.query) { return; }
+        let query = le.query.trim().to_string();
+        // Keep incremental searches (#dec, Node.j) in the selected note.
+        if !self.pasting && !query.contains("://") {
+            if le.target.is_some() {
+                let rows = self.link_sections();
+                if !rows.is_empty() {
+                    if rows.iter().any(|s| s.fragment == query) && let Some(le) = &mut self.link_edit {
+                        le.section = Some(query);
+                    }
+                    return;
+                }
+            } else if !self.link_notes(&query).is_empty() {
+                return;
+            }
+        }
+        if let Some(le) = &mut self.link_edit {
+            le.notes = false;
+            le.url = std::mem::take(&mut le.query);
+        }
+    }
+
     /// Notes offered by title, with the file's location for duplicates.
     pub(super) fn link_notes(&self, query: &str) -> Vec<carnet_core::navigation::Note> {
         let current = self.store.notes[self.current].id;
@@ -3941,14 +3987,19 @@ impl Carnet {
             if !w.is_empty() { self.caret = w; }
         }
         let existing = page::link_at(self.doc(), self.caret);
-        let url = existing.as_ref().map(|l| inline::without_bidi(&l.2)).unwrap_or_default();
+        let original = existing.map(|l| inline::without_bidi(&l.2));
+        let url = original.clone().unwrap_or_default();
         let target = if url.starts_with('#') { Some(self.store.notes[self.current].id) }
         else { carnet_core::doc::note_link(&self.store.notes[self.current].folder, &url).and_then(|(p, _)| self.link_notes("").into_iter().find(|n| n.path == p).and_then(|n| n.id.parse().ok())) };
-        let section = url.find('#').map(|i| url[i..].to_string());
-        self.link_edit = Some(LinkEdit { caret: self.caret, before: self.doc().clone(), notes: url.starts_with('#') || carnet_core::doc::is_note_link(&url), url, existing: existing.is_some(), query: String::new(), target, section, pick: 0, at: None, field_fresh: true });
-        let sections = self.link_sections();
-        if let Some(le) = &mut self.link_edit {
-            le.pick = sections.iter().position(|s| Some(s.fragment.as_str()) == le.section.as_deref()).unwrap_or(0);
+        let section = target.map(|_| url.find('#').map_or("", |i| &url[i..]).to_string());
+        self.link_edit = Some(LinkEdit { caret: self.caret, before: self.doc().clone(), notes: target.is_some(), url, original, query: String::new(), target, section, pick: 0, at: None, field_fresh: true });
+        // Keep a missing heading editable without substituting the first section.
+        if target.is_some() {
+            let sections = self.link_sections();
+            if let Some(le) = &mut self.link_edit && !sections.iter().any(|s| Some(&s.fragment) == le.section.as_ref()) {
+                le.notes = false;
+                le.section = None;
+            }
         }
         self.focus(Field::Link);
     }
@@ -3956,15 +4007,24 @@ impl Carnet {
     pub(super) fn link_move(&mut self, down: bool) {
         let Some(le) = &self.link_edit else { return };
         if !le.notes { return; }
-        let len = if le.target.is_some() { self.link_sections().len() } else { self.link_notes(&le.query).len().min(6) };
-        if let Some(le) = &mut self.link_edit && len > 0 { le.pick = (le.pick.min(len - 1) + if down { 1 } else { len - 1 }) % len; }
+        let sections = le.target.map(|_| self.link_sections());
+        let (len, pick) = if let Some(rows) = &sections {
+            (rows.len(), rows.iter().position(|s| Some(&s.fragment) == le.section.as_ref()).unwrap_or(0))
+        } else {
+            (self.link_notes(&le.query).len().min(6), le.pick)
+        };
+        if let Some(le) = &mut self.link_edit && len > 0 {
+            let next = (pick.min(len - 1) + if down { 1 } else { len - 1 }) % len;
+            if let Some(rows) = sections { le.section = Some(rows[next].fragment.clone()); }
+            else { le.pick = next; }
+        }
     }
 
     pub(super) fn link_choose(&mut self, row: usize) {
-        let Some(le) = self.link_edit.clone() else { return };
+        let Some(le) = &self.link_edit else { return };
         if le.target.is_some() {
             if let Some(s) = self.link_sections().get(row) && let Some(le) = &mut self.link_edit {
-                le.section = (!s.fragment.is_empty()).then(|| s.fragment.clone()); le.pick = row;
+                le.section = Some(s.fragment.clone());
             }
         } else if let Some(note) = self.link_notes(&le.query).get(row) && let Some(le) = &mut self.link_edit {
             le.target = note.id.parse().ok(); le.query.clear(); le.pick = 0; le.section = None; le.field_fresh = true;
@@ -3984,9 +4044,9 @@ impl Carnet {
         if what == 6 { self.link_edit = None; self.focus_page = true; return; }
         if matches!(what, 3..=5) {
             if let Some(le) = &mut self.link_edit {
-                if what == 5 { le.target = None; le.query.clear(); le.section = None; }
+                if what == 5 { le.target = None; le.query.clear(); le.pick = 0; le.section = None; }
                 else { le.notes = what == 3; }
-                le.pick = 0; le.field_fresh = true;
+                le.field_fresh = true;
             }
             self.focus(Field::Link); return;
         }
@@ -3995,26 +4055,32 @@ impl Carnet {
         if le.notes && what != 2 {
             let Some(id) = le.target else { self.link_choose(le.pick); return };
             let Some(i) = self.store.notes.iter().position(|n| n.id == id) else { self.link_act(5); return };
+            let sections = self.link_sections();
+            let Some(chosen) = (match &le.section {
+                Some(fragment) => sections.iter().find(|s| s.fragment == *fragment),
+                None => sections.first(),
+            }) else { return };
             let local = i == self.current;
             if !local && self.store.notes[i].path.is_none() && let Err(e) = self.store.save(i, true) { self.error = Some(format!("Couldn't save the note: {e}")); return; }
             let Some(note) = self.link_notes("").into_iter().find(|n| n.id == id.to_string()) else { return };
-            let source = self.link_notes("").into_iter().find(|n| n.id == self.store.notes[self.current].id.to_string()).map(|n| n.path).unwrap_or_else(|| {
-                let folder = &self.store.notes[self.current].folder;
-                if folder.is_empty() { "source.md".into() } else { format!("{folder}/source.md") }
-            });
-            let sections = self.link_sections();
-            let chosen = sections.get(le.pick);
-            let section = chosen.map(|s| s.fragment.clone()).filter(|s| !s.is_empty());
-            if local && section.is_none() { return; }
-            url = carnet_core::navigation::href(&source, &note.path, section.as_deref());
-            title = Some(if local { chosen.map(|s| s.name.clone()).unwrap_or(note.title) } else { note.title });
+            let section = (!chosen.fragment.is_empty()).then_some(chosen.fragment.as_str());
+            let folder = &self.store.notes[self.current].folder;
+            if local {
+                url = chosen.fragment.clone();
+            } else if carnet_core::doc::note_link(folder, &url).as_ref().is_none_or(|(path, f)| path != &note.path || f.as_deref() != section) {
+                url = carnet_core::navigation::href_from_folder(folder, &note.path, section);
+            }
+            title = Some(if local { chosen.name.clone() } else { note.title });
         }
         self.caret = carnet_core::compare::carry(&le.before, self.doc(), le.caret);
         match what {
-            1 => { if !url.is_empty() { self.open_url(&url); } return; }
+            1 => {
+                if let Some(href) = inline::link_preview(&url, le.original.as_deref()) { self.open_url(&href); }
+                return;
+            }
             2 => { if let Some((slot, at, _)) = page::link_at(self.doc(), self.caret) { self.edit(Step::Other, |d, _| page::set_link(d, slot, at, None)); } }
             _ if url.is_empty() => return,
-            _ if le.existing => { if let Some((slot, at, _)) = page::link_at(self.doc(), self.caret) { self.edit(Step::Other, |d, _| page::set_link(d, slot, at, Some(&url))); } }
+            _ if le.original.is_some() => { if let Some((slot, at, _)) = page::link_at(self.doc(), self.caret) { self.edit(Step::Other, |d, _| page::set_link(d, slot, at, Some(&url))); } }
             _ => { self.edit(Step::Other, |d, c| match &title { Some(title) => page::make_named_link(d, c, &url, title), None => page::make_link(d, c, &url) }); }
         }
         self.link_edit = None;
@@ -4166,10 +4232,18 @@ impl Carnet {
                 let hint = if !le.notes { "https://example.com" } else if le.target == Some(self.store.notes[self.current].id) { "Find a section" } else if le.target.is_some() { "Find a section (optional)" } else { "Search notes by title" };
                 ui.with_keyed("link-input", NodeSpec::row().grow_width().pad_xy(10.0, 7.0).radius(radius::CONTROL).bg(t.sunken), |ui| {
                     let k = ui.text_edit_value("link-url", value, &EditOptions { style: TextStyle::new(Type::UI.size).color(t.fg), placeholder: Some(hint.into()), ..Default::default() }, Field::Link.on(NodeSpec::row().grow_width().label(if le.notes { hint } else { "Link address" })));
-                    if fresh { ui.set_edit_text(k, value); }
+                    if fresh {
+                        ui.set_edit_text(k, value);
+                        if !le.notes && !value.is_empty() {
+                            ui.core().edit.set_selection(k, (0, 0), (0, value.len()));
+                        }
+                    }
                     field = Some(k);
+                    if !le.notes && !value.trim().is_empty() {
+                        chrome::Tool::new("link-copy", Glyph::Copy, "Copy link address", "Copy link address", Msg::CopyLinkAddress).draw(ui, &t);
+                    }
                 });
-                if le.notes {
+                let can_submit = if le.notes {
                     let rows = if le.target.is_some() {
                         self.link_sections().into_iter().map(|s| (s.name, s.fragment)).collect::<Vec<_>>()
                     } else {
@@ -4178,18 +4252,22 @@ impl Carnet {
                             (n.title, detail)
                         }).collect()
                     };
+                    let pick = match &le.section {
+                        Some(fragment) => rows.iter().position(|(_, f)| f == fragment),
+                        None => Some(le.pick).filter(|i| *i < rows.len()),
+                    };
                     ui.with_keyed("link-results", NodeSpec::column().grow_width().max_height(220.0).scroll_y().gap(2.0), |ui| {
                         if rows.is_empty() { ui.text(if le.target == Some(self.store.notes[self.current].id) { "No sections match. Add a heading or /anchor to this note." } else { "No matches. Try a different title or folder." }, TextStyle::new(Type::SMALL.size).color(t.muted)); }
                         for (i, (name, detail)) in rows.iter().enumerate() {
-                            let k = ui.with_indexed(i as u64, NodeSpec::column().grow_width().pad_xy(8.0, 6.0).gap(3.0).radius(radius::CONTROL).bg(if i == le.pick { t.sunken } else { Color::TRANSPARENT }).hover_bg(t.hover).on_click(Msg::LinkChoose { row: i as u64 }).focusable().role(Role::Button).label(format!("{name}, {detail}")), |ui| {
+                            let k = ui.with_indexed(i as u64, NodeSpec::column().grow_width().pad_xy(8.0, 6.0).gap(3.0).radius(radius::CONTROL).bg(if Some(i) == pick { t.sunken } else { Color::TRANSPARENT }).hover_bg(t.hover).on_click(Msg::LinkChoose { row: i as u64 }).focusable().role(Role::Button).label(format!("{name}, {detail}")), |ui| {
                                 ui.text_in(NodeSpec::row().grow_width(), name, TextStyle::new(Type::UI.size).color(t.fg).ellipsis());
                                 if !detail.is_empty() { ui.text_in(NodeSpec::row().grow_width(), detail, TextStyle::new(Type::SMALL.size).color(t.muted).ellipsis()); }
                             });
-                            if i == le.pick { ui.reveal(k); }
+                            if Some(i) == pick { ui.reveal(k); }
                         }
                     });
-                }
-                let no_section = le.notes && le.target == Some(self.store.notes[self.current].id) && self.link_sections().is_empty();
+                    pick.is_some()
+                } else { !le.url.trim().is_empty() };
                 ui.with(NodeSpec::row().grow_width().gap(6.0).cross_align(Align::Center), |ui| {
                     let button = |ui: &mut Ui<'_>, key: &str, name: &str, what: u64, primary: bool| {
                         ui.text_in(
@@ -4200,23 +4278,23 @@ impl Carnet {
                                 .border(1.0, if primary { l.c.primary } else { t.border })
                                 .hover_bg(if primary { l.c.primary } else { t.hover })
                                 .on_click(Msg::LinkAct { what })
-                                .disabled(no_section && matches!(what, 0 | 1))
+                                .disabled(!can_submit && matches!(what, 0 | 1))
                                 .role(Role::Button)
                                 .label(key),
                             name,
                             TextStyle::new(Type::SMALL.size).color(if primary { l.c.on_accent } else { t.fg }).nowrap(),
                         );
                     };
-                    if le.existing {
+                    if le.original.is_some() {
                         button(ui, "link-remove", "Remove link", 2, false);
                     }
                     // Only a link a note may follow (export.rs `safe_href`).
-                    if (le.notes && le.target.is_some()) || (!le.notes && !le.url.trim().is_empty() && carnet_core::export::safe_href(&le.url).is_some()) {
+                    if (le.notes && le.target.is_some()) || (!le.notes && inline::link_preview(&le.url, le.original.as_deref()).is_some()) {
                         button(ui, "link-open", "Open", 1, false);
                     }
                     ui.leaf(NodeSpec::row().grow_width());
                     button(ui, "link-cancel", "Cancel", 6, false);
-                    button(ui, "link-done", if le.notes && le.target.is_none() { "Choose note" } else if le.existing { "Change link" } else { "Insert link" }, 0, true);
+                    button(ui, "link-done", if le.notes && le.target.is_none() { "Choose note" } else if le.original.is_some() { "Change link" } else { "Insert link" }, 0, true);
                 });
             },
         );

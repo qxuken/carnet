@@ -418,8 +418,13 @@ fn read_counting(text: &str, count: Count) -> Read {
     // the line, and a link whose `(` has none is no link.
     let mut paren: HashMap<usize, usize> = HashMap::new();
     let mut opened: Vec<usize> = Vec::new();
+    let mut title_end = 0;
     for k in 0..b.len() {
+        if k < title_end { continue; }
         match b[k] {
+            b'"' | b'\'' if !quiet[k] && opened.last().is_some_and(|&o| o > 0 && b[o - 1] == b']') => {
+                if let Some(end) = quoted_title_end(text, k) { title_end = end; }
+            }
             b'(' if !quiet[k] => opened.push(k),
             b')' if !quiet[k] => {
                 if let Some(o) = opened.pop() {
@@ -786,12 +791,7 @@ fn file_links_of(text: &str, r: &Read) -> Option<Vec<FileLink>> {
                 _ => return None,
             }
         }
-        // Inside the brackets: `<…>`, or the address with any title after.
-        let raw = text[p.close.0 + 2..p.close.1 - 1].trim();
-        let target = match raw.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
-            Some(t) => t,
-            None => raw.find(" \"").or_else(|| raw.find(" '")).map_or(raw, |s| raw[..s].trim_end()),
-        };
+        let target = &text[destination_range(text, p)];
         let path = doc::percent_decoded(target);
         if name.trim().is_empty() || !doc::is_file_target(&path) {
             return None;
@@ -2305,6 +2305,54 @@ fn retag(text: &mut String, t: &Tint, ink: Option<u32>, mark: Option<u32>) {
     text.replace_range(t.open.0..t.open.1, &o);
 }
 
+/// Only the address in an inline Markdown link, leaving its optional
+/// title, surrounding whitespace and angle brackets in the document.
+pub(crate) fn destination_range(text: &str, p: &Pair) -> std::ops::Range<usize> {
+    let start = p.close.0 + 2;
+    let inner = &text[start..p.close.1 - 1];
+    let raw = inner.trim();
+    let start = start + inner.len() - inner.trim_start().len();
+    if let Some(rest) = raw.strip_prefix('<') && let Some(end) = rest.find('>') {
+        return start + 1..start + 1 + end;
+    }
+    start..start + without_title(raw).len()
+}
+
+/// Backslash escapes can themselves be escaped.
+pub(crate) fn escaped(text: &str, at: usize) -> bool {
+    text.as_bytes()[..at].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+}
+
+/// Parentheses in a quoted title, such as "Use :)", are not delimiters.
+pub(crate) fn quoted_title_end(text: &str, at: usize) -> Option<usize> {
+    if !text[..at].ends_with(char::is_whitespace) { return None; }
+    let quote = text.as_bytes()[at] as char;
+    let start = at + 1;
+    let (i, ch) = text[start..].match_indices([quote, '\n']).find(|(i, _)| !escaped(text, start + i))?;
+    let end = start + i + 1;
+    (ch != "\n" && text[end..].trim_start().starts_with(')')).then_some(end)
+}
+
+/// Exports can leave spaces in file names. Only split at whitespace
+/// immediately before a delimited title, even after a multi-word path.
+pub(crate) fn without_title(raw: &str) -> &str {
+    let Some(last @ ('"' | '\'' | ')')) = raw.chars().next_back() else { return raw };
+    if escaped(raw, raw.len() - 1) { return raw; }
+    let mut depth = 1;
+    for (i, c) in raw.char_indices().rev().skip(1) {
+        if c != last && !(last == ')' && c == '(') { continue; }
+        if escaped(raw, i) { continue; }
+        if last == ')' {
+            if c == ')' { depth += 1; }
+            if c == '(' { depth -= 1; }
+            if depth != 0 { continue; }
+        }
+        if raw[..i].ends_with(char::is_whitespace) { return raw[..i].trim_end(); }
+        break;
+    }
+    raw
+}
+
 /// The link the caret at `at` is in: its pair and its address.
 pub fn link_at(text: &str, at: usize) -> Option<(Pair, String)> {
     // A tile, the caret beside it or the tile chosen: its link, as any
@@ -2326,7 +2374,7 @@ pub fn link_at(text: &str, at: usize) -> Option<(Pair, String)> {
             } else if is_autolink(text, &p) {
                 autolink_href(&text[p.open.1..p.close.0])
             } else {
-                text[p.close.0 + 2..p.close.1 - 1].to_string()
+                text[destination_range(text, &p)].to_string()
             };
             (p, url)
         })
@@ -2344,7 +2392,7 @@ pub fn with_scheme(url: &str) -> String {
             && cs.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
             && !rest.starts_with(|c: char| c.is_ascii_digit())
     });
-    if url.is_empty() || scheme.is_some() || url.starts_with(['/', '.', '#', '~', '\\']) || doc::is_note_link(url) {
+    if url.is_empty() || scheme.is_some() || url.starts_with(['/', '.', '#', '~', '\\']) || doc::is_note_link(url) || doc::is_attachment_path(&doc::percent_decoded(url)) {
         url.to_string()
     } else if url.contains('@') && !url.contains('/') {
         format!("mailto:{url}")
@@ -2383,9 +2431,21 @@ pub fn link_target(url: &str) -> String {
     out
 }
 
+/// Preview an edit with the same destination as saving. An unchanged
+/// relative path in existing Markdown may point at a local file.
+pub fn link_preview(address: &str, original: Option<&str>) -> Option<String> {
+    let address = address.trim();
+    if address.is_empty() { return None; }
+    if original == Some(address) { return crate::export::safe_href(address); }
+    crate::export::safe_href(&link_target(address))
+}
+
 /// The link at `at` given another address.
 pub fn set_link(text: &str, at: usize, url: &str) -> Option<String> {
-    let (p, _) = link_at(text, at)?;
+    let (p, old) = link_at(text, at)?;
+    // Confirming an unchanged link keeps relative paths and the visible
+    // spelling of automatic links such as www.example.org and <me@x.org>.
+    if old == url.trim() { return None; }
     let mut out = text.to_string();
     let target = link_target(url);
     if is_bare(&p) {
@@ -2396,7 +2456,7 @@ pub fn set_link(text: &str, at: usize, url: &str) -> Option<String> {
         } else if autolink_end(&format!("<{target}>"), 0).is_some() {
             format!("<{target}>")
         } else {
-            format!("[{target}]({target})")
+            format!("[{}]({target})", literal(&target))
         };
         out.replace_range(p.open.0..p.close.1, &link);
         return Some(out);
@@ -2405,11 +2465,11 @@ pub fn set_link(text: &str, at: usize, url: &str) -> Option<String> {
         // Its words are its address: the new one, as an autolink still
         // where it can be one, else as words and address both.
         let link = format!("<{target}>");
-        let link = if autolink_end(&link, 0).is_some() { link } else { format!("[{target}]({target})") };
+        let link = if autolink_end(&link, 0).is_some() { link } else { format!("[{}]({target})", literal(&target)) };
         out.replace_range(p.open.0..p.close.1, &link);
         return Some(out);
     }
-    out.replace_range(p.close.0 + 2..p.close.1 - 1, &target);
+    out.replace_range(destination_range(text, &p), &target);
     Some(out)
 }
 
@@ -2417,15 +2477,30 @@ pub fn set_link(text: &str, at: usize, url: &str) -> Option<String> {
 pub fn unlink(text: &str, at: usize) -> Option<String> {
     let (p, _) = link_at(text, at)?;
     let mut out = text.to_string();
-    // A bare address: a backslash before its first mark (`:`, `.`, `@`)
-    // keeps it words, as GitHub reads it too; the same letters drawn.
-    if is_bare(&p) {
-        let k = text[p.open.1..p.close.0].find(|c: char| c.is_ascii_punctuation())? + p.open.1;
-        out.insert(k, '\\');
-        return Some(out);
+    let label = if is_bare(&p) || is_autolink(text, &p) {
+        literal(&plain(&text[p.open.0..p.close.1])).replace("--", r"\--")
+    } else {
+        text[p.open.1..p.close.0].to_string()
+    };
+    out.replace_range(p.open.0..p.close.1, &label);
+    // Unwrapping a URL can expose another one inside it, for example
+    // https://example.org/(www.other.org). Escape both in one pass.
+    let end = p.open.0 + label.len();
+    let mut escapes = Vec::new();
+    for q in pairs(&out).into_iter().filter(is_bare) {
+        let start = q.open.0;
+        if !(p.open.0..end).contains(&start) { continue; }
+        let address = out[start..q.close.0.min(end)].to_ascii_lowercase();
+        for (i, mark) in address.match_indices([':', '.', '@']) {
+            if mark == "@" || address[i..].starts_with("://") || (mark == "." && address[..i].ends_with("www")) {
+                escapes.push(start + i);
+            }
+        }
     }
-    out.replace_range(p.close.0..p.close.1, "");
-    out.replace_range(p.open.0..p.open.1, "");
+    escapes.sort_unstable();
+    for at in escapes.into_iter().rev() {
+        out.insert(at, '\\');
+    }
     Some(out)
 }
 
@@ -2998,6 +3073,45 @@ mod tests {
     }
 
     #[test]
+    fn editing_the_address_keeps_a_markdown_title() {
+        for (link, address) in [
+            (r#"[Docs](https://example.org "A title")"#, "https://example.org"),
+            ("[Docs]( <https://example.org/a b> 'A title' )", "https://example.org/a b"),
+            ("[Docs](https://example.org (A title))", "https://example.org"),
+            ("[Report](attachments/My report.pdf)", "attachments/My report.pdf"),
+            (r#"[Report](attachments/a.pdf "Use :)")"#, "attachments/a.pdf"),
+            (r#"[Report](attachments/My report.pdf "v2")"#, "attachments/My report.pdf"),
+            ("[Report](attachments/Plan (final).pdf (May))", "attachments/Plan (final).pdf"),
+        ] {
+            assert_eq!(link_at(link, 2).unwrap().1, address);
+            if address.starts_with("attachments/") {
+                assert_eq!(file_line(link).unwrap()[0].target, address);
+            }
+            assert_eq!(set_link(link, 2, "https://new.org").unwrap(), link.replace(address, "https://new.org"));
+        }
+    }
+
+    #[test]
+    fn removing_a_link_does_not_link_its_words_again() {
+        for text in [
+            "[https://example.com](https://example.com)",
+            "<https://example.com>", "<me@x.com>", "first.last@x.com",
+            "https://example.org/a*b*c", "<https://example.org/a*b*c>",
+            "<https://example.org/hello--world>",
+            r"<https://example.org/a\*>", "<https://example.org/path/(www.another.com)>",
+            "[www.example.com](#top) and [stay](#here)",
+        ] {
+            let removed = unlink(text, 2).unwrap();
+            assert_eq!(plain(&removed), plain(text));
+            assert_eq!(Visible::page(&removed).text(&removed), Visible::page(text).text(text));
+            assert!(!pairs(&removed).iter().any(is_bare), "{removed}");
+            if text.contains("stay") {
+                assert_eq!(link_at(&removed, removed.find("stay").unwrap()).unwrap().1, "#here");
+            }
+        }
+    }
+
+    #[test]
     fn links_are_edited_by_their_words() {
         let t = "see [docs](http://a) now";
         let at = t.find("docs").unwrap() + 2;
@@ -3015,7 +3129,7 @@ mod tests {
         assert_eq!(with_scheme("localhost:8080/a"), "https://localhost:8080/a");
         assert_eq!(with_scheme("me@x.test"), "mailto:me@x.test");
         // A scheme of its own, or a path, is kept.
-        for kept in ["http://x", "HTTPS://x", "mailto:me@x.test", "ftp://x", "/a/b", "./a.md", "#top", ""] {
+        for kept in ["http://x", "HTTPS://x", "mailto:me@x.test", "ftp://x", "/a/b", "./a.md", "attachments/plan.pdf", "#top", ""] {
             assert_eq!(with_scheme(kept), kept);
         }
         let (t, _, _) = make_link("go here", 3, 7, "x.test").unwrap();
@@ -3096,7 +3210,7 @@ mod tests {
         // the address as words.
         assert_eq!(set_link(t, 10, "example.org").unwrap(), "see <https://example.org> or <mailto:me@example.com>.");
         assert_eq!(set_link("<https://a.com>", 3, "#top").unwrap(), "[#top](#top)");
-        assert_eq!(unlink("<https://a.com>", 3).unwrap(), "https://a.com");
+        assert_eq!(unlink("<https://a.com>", 3).unwrap(), r"https\://a.com");
         // A letter taken out of its words is taken out of its address.
         assert_eq!(delete("<https://ab.com>", 10, 11).0, "<https://a.com>");
     }
@@ -3117,7 +3231,7 @@ mod tests {
         }
         // Given another address, it's an autolink to that.
         assert_eq!(set_link(t, 12, "you@example.org").unwrap(), "write to <mailto:you@example.org> today");
-        assert_eq!(unlink("<me@x.com>", 3).unwrap(), "me@x.com");
+        assert_eq!(unlink("<me@x.com>", 3).unwrap(), r"me\@x.com");
     }
 
     /// The finding: words with a bidi control in, selected and given an

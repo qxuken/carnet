@@ -321,6 +321,8 @@ pub enum Msg {
     Tint { ink: u64, color: u64 },
     /// The colour picker for the words' colour (`ink` 1) or a highlighter.
     TintMenu { ink: u64 },
+    EditLink,
+    CopyLinkAddress,
     /// The link editor's buttons: 0 done, 1 open, 2 remove the link.
     LinkAct { what: u64 },
     LinkChoose { row: u64 },
@@ -683,6 +685,9 @@ pub struct Carnet {
     watch: Option<crate::watch::Watch>,
     /// What wakes the app from another thread, once the shell gives it.
     waker: Option<Waker>,
+    /// EditChange only carries the new text. Keep the source of this
+    /// input while dispatching its events, including in a note window.
+    pasting: bool,
     /// How many times the folder was caught up with: what a test counts.
     rescans: u64,
     /// The page's key sink, as last declared.
@@ -716,6 +721,8 @@ pub struct Carnet {
     pub open_ask: Option<std::path::PathBuf>,
     /// Where the page's menu last opened.
     menu_at: Vec2,
+    /// The link under a right-click can be anywhere in the selection.
+    menu_link: Option<Pos>,
     /// Each table cell's box as the last frame laid it out: what a click is
     /// matched against.
     cell_rects: HashMap<Slot, Rect>,
@@ -1159,6 +1166,7 @@ editor! {
     link_edit: Option<LinkEdit>,
     open_ask: Option<std::path::PathBuf>,
     menu_at: Vec2 = Vec2::new(0.0, 0.0),
+    menu_link: Option<Pos>,
     cell_rects: HashMap<Slot, Rect>,
     table_columns: crate::table_layout::Cache,
     inline_layouts: HashMap<Slot, Rc<page_view::InlineLayout>>,
@@ -1285,10 +1293,11 @@ pub struct LinkEdit {
     pub caret: Caret,
     pub before: Doc,
     pub url: String,
-    pub existing: bool,
+    pub original: Option<String>,
     pub notes: bool,
     pub query: String,
     pub target: Option<u64>,
+    /// Follow a chosen heading if the note changes while the picker is open.
     pub section: Option<String>,
     pub pick: usize,
     /// Under the caret, found when it is first drawn.
@@ -1402,6 +1411,7 @@ impl Carnet {
             update_to_tell: None,
             watch: None,
             waker: None,
+            pasting: false,
             rescans: 0,
             page_key: None,
             focus_page: false,
@@ -1415,6 +1425,7 @@ impl Carnet {
             link_edit: None,
             open_ask: None,
             menu_at: Vec2::new(0.0, 0.0),
+            menu_link: None,
             cell_rects: HashMap::new(),
             table_columns: crate::table_layout::Cache::default(),
             inline_layouts: HashMap::new(),
@@ -2871,7 +2882,10 @@ impl Carnet {
             }
             Act::TrashPicked => return self.trash_picked(),
             Act::MovePicked { folder } => return self.move_picked(&folder),
-            Act::Page { what } => return self.page_action(&what),
+            Act::Page { what } => {
+                let link = self.menu_link.take();
+                return self.page_action_at(&what, link);
+            }
             Act::Folder { folder, what } => return self.folder_action(&folder, &what),
             Act::MoveNote { note, folder } => {
                 if let Some(i) = self.store.notes.iter().position(|n| n.id == note) {
@@ -4283,6 +4297,12 @@ impl Carnet {
                     }
                 };
             }
+            Msg::EditLink => self.page_action("link"),
+            Msg::CopyLinkAddress => {
+                if let Some(le) = &self.link_edit {
+                    self.copy_link_address(le.url.trim().to_string());
+                }
+            }
             Msg::LinkAct { what } => self.link_act(what),
             Msg::LinkChoose { row } => self.link_choose(row as usize),
             Msg::CloseLink => {
@@ -4731,13 +4751,7 @@ impl Carnet {
     fn on_field_changed(&mut self, field: Field, text: String) {
         match field {
             Field::Find => self.change_find(text),
-            Field::Link => {
-                let address = carnet_core::navigation::typed_address(&text) && self.link_notes(&text).is_empty();
-                if let Some(le) = self.link_edit.as_mut() {
-                    if le.notes && le.target.is_none() && address { le.notes = false; le.url = text; le.query.clear(); }
-                    else if le.notes { le.query = text; le.pick = 0; } else { le.url = text; }
-                }
-            }
+            Field::Link => self.link_changed(text),
             Field::Search => {
                 if self.query != text {
                     // A search is of the notes, not of the trash or a
@@ -5215,6 +5229,11 @@ fn blank_note() -> Note {
 }
 
 impl App for Carnet {
+    fn on_input(&mut self, input: &kui_native::InputEvent) -> bool {
+        self.pasting = matches!(input, kui_native::InputEvent::Paste { .. });
+        false
+    }
+
     fn setup(&mut self, waker: Waker) {
         self.waker = Some(waker.clone());
         // Each thread wakes the window under its own name, so a recording
@@ -5268,6 +5287,7 @@ impl App for Carnet {
     // Pointer and modifier changes must reach the OS cursor before the
     // next rendered frame, using this window's last text geometry.
     fn after_input(&mut self, core: &mut Core) {
+        self.pasting = false;
         if core.env.window.id == kui_native::WindowId::MAIN {
             self.update_link_cursor(core);
         } else {

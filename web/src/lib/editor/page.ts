@@ -618,13 +618,16 @@ export function pageEditor(pe: PageEditor, o: PageOptions) {
 
   /// A command on the page, from CodeMirror's selection (or the cell's,
   /// which the page has already); what it did, shown.
-  const run = (f: () => boolean) => (v: EditorView) => {
-    if (!inCell()) tell(pe, v.state);
-    if (f()) {
+  const run = (f: () => boolean, selection: 'view' | 'page' = 'view') => (v: EditorView) => {
+    // A dialog takes focus from the cell. CodeMirror only knows the
+    // table's position, while the page still knows the exact selection.
+    if (selection === 'view' && !inCell()) tell(pe, v.state);
+    const changed = f();
+    if (changed) {
       v.dispatch(pageSpec(pe, v.state.doc.toString()));
       o.edited();
-      if (pe.cell_caret()) place(tables);
     }
+    if ((changed || selection === 'page') && pe.cell_caret()) place(tables);
     return true;
   };
 

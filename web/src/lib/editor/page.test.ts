@@ -1,4 +1,5 @@
 import { EditorSelection, EditorState, type TransactionSpec } from '@codemirror/state';
+import type { EditorView } from '@codemirror/view';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { initSync, PageEditor, snapped_width } from '../../wasm/carnet_web.js';
 import { looks, pageEditor, roomFor } from './page';
@@ -29,6 +30,22 @@ function open(md: string) {
     line: (n: number) => state.doc.line(n),
   };
 }
+
+it('applies a link from the dialog to the selected table cell', () => {
+  const pe = new PageEditor('# Title\n\n| A | B | C |\n| --- | --- | --- |\n| first | [Read](https://a.test) | last |');
+  const page = pageEditor(pe, { pictures: async () => '', edited: () => {}, moved: () => {} });
+  const state = EditorState.create({ doc: pe.text(), extensions: page.extensions });
+  pe.cell_select(1, 1, 1, 2, 2);
+  expect(pe.link_here()).toBe('https://a.test');
+  vi.stubGlobal('document', { activeElement: null });
+  try {
+    page.run(() => pe.set_link('https://b.test'), 'page')({ state, dispatch: vi.fn() } as unknown as EditorView);
+    expect(pe.markdown()).toContain('first | [Read](https://b.test) | last');
+  } finally {
+    vi.unstubAllGlobals();
+    pe.free();
+  }
+});
 
 /// One on a line of its own, one the words run beside.
 const PICTURES = ['![](a.png)', '![|left|200](a.png)'];

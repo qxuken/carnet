@@ -62,7 +62,7 @@
     if (spellingWord) learnWord(spellingWord);
   }
   let pe: PageEditor | undefined;
-  let run: ((f: () => boolean) => (v: EditorView) => boolean) | undefined;
+  let run: ReturnType<typeof pageEditor>['run'] | undefined;
   let show: ((v: EditorView) => void) | undefined;
   /// The version the page's text was last the note's.
   let base = '';
@@ -88,10 +88,7 @@
   let pic = $state<Picked | null>(null);
   /// The colours' tab: the words' own, or a highlighter.
   let inkTab = $state(true);
-  let linked = $state<string | null>(null);
-  /// Where Open takes it: none for a link a page mustn't follow
-  /// (`javascript:` and the like), which is still there to change.
-  let opens = $state<string | null>(null);
+  let linked = $state<{ address: string | null }>({ address: null });
   /// The words' colour and highlighter at the caret.
   let tint = $state<[number, number]>([0, 0]);
   /// How the caret's column was last sorted: 0 not, 1 A to Z, 2 Z to A.
@@ -253,17 +250,28 @@
   function openLink() {
     if (!pe || !view) return;
     send();
-    linked = pe.link_here() ?? null;
-    opens = pe.link_to_open() ?? null;
+    linked = { address: pe.link_here() ?? null };
     sheet = 'link';
   }
 
-  function applyLink(to: string | null, title?: string) {
+  function applyLink(to?: string | null, title?: string) {
     if (!pe || !view || !run) return;
-    run(() => title && to ? pe!.set_note_link(to, title) : pe!.set_link(to ?? undefined))(view);
+    run(() => {
+      if (to === undefined) return false; // Cancel still restores the cell's focus.
+      return title && to ? pe!.set_note_link(to, title) : pe!.set_link(to ?? undefined);
+    }, 'page')(view);
     sheet = null;
-    view.focus();
+    if (!pe.cell_caret()) view.focus();
     moved();
+  }
+
+  async function copyLink(href: string) {
+    try {
+      await navigator.clipboard.writeText(href);
+      sync.say('Link address copied');
+    } catch {
+      sync.say("Couldn't copy the link address");
+    }
   }
 
   /// A page command from the toolbar, on the note, which keeps the keyboard.
@@ -662,11 +670,13 @@
       </div>
     {:else if sheet === 'link'}
       <div class="sheet link-picker">
-        <LinkDialog source={key} folder={folderOf} initial={linked} revision={sync.version}
-          notes={(q) => sync.linkNotes(q)} sections={(id) => sync.linkSections(id)} resolve={(href) => sync.linkedNote(folderOf, href)}
-          choose={applyLink} remove={() => applyLink(null)} cancel={() => { sheet = null; view?.focus(); }}
-          open={opens ? () => { if (pe && view && followFragment(pe, view, opens!)) return; if (!opener.link(folderOf, opens!)) window.open(opens!, '_blank', 'noopener,noreferrer'); } : undefined}
-        />
+        {#key linked}
+          <LinkDialog source={key} folder={folderOf} initial={linked.address} revision={sync.version}
+            notes={(q) => sync.linkNotes(q)} sections={(id) => sync.linkSections(id)} resolve={(href) => sync.linkedNote(folderOf, href)}
+            choose={applyLink} copy={copyLink} remove={() => applyLink(null)} cancel={() => applyLink()}
+            open={(href) => { if (pe && view && followFragment(pe, view, href)) return; if (!opener.link(folderOf, href)) window.open(href, '_blank', 'noopener,noreferrer'); }}
+          />
+        {/key}
       </div>
     {/if}
     <div class="strip">
@@ -703,7 +713,10 @@
 
 {#if bar && !small}{@render toolbar()}{/if}
 <div class="writing" bind:this={writing}>
-  <div class="editor" class:barred={bar && small} bind:this={host}></div>
+  <!-- Close after the editor has placed its caret. Removing the sheet
+       before mousedown would move the text under the pointer. -->
+  <div class="editor" class:barred={bar && small} bind:this={host}
+    onclickcapture={() => { if (sheet === 'link') sheet = null; }}></div>
   {#if slash && slashAt && focused}
     <!-- The `/` menu: pressed without taking the keyboard from the note. -->
     <div class="slash" role="listbox" aria-label="Blocks" tabindex="-1" style:left="{slashAt.left}px" style:top={slashAt.top !== undefined ? `${slashAt.top}px` : null} style:bottom={slashAt.bottom !== undefined ? `${slashAt.bottom}px` : null} onpointerdown={(e) => e.preventDefault()}>

@@ -3410,11 +3410,163 @@ fn notes_are_picked_by_title_and_section_with_the_keyboard() {
     assert_eq!(app.link_notes("Plan Work").len(), 1);
     key(&mut app, &mut d, "enter");
     assert!(app.link_edit.as_ref().unwrap().target.is_some());
-    type_in(&mut app, &mut d, "Decision");
+    for ch in ["#", "d", "e", "c"] {
+        type_in(&mut app, &mut d, ch);
+        assert!(app.link_edit.as_ref().unwrap().notes);
+    }
     key(&mut app, &mut d, "enter");
     assert!(app.link_edit.is_none());
     assert_eq!(texts(&app)[0], "Read [Plan](Work/Plan.md#decision)");
+    // An existing section stays chosen across a trip to the address field.
+    key_with(&mut app, &mut d, "k", CTRL);
+    app.link_act(4);
+    app.link_act(3);
+    // Another editor can insert a heading before the chosen one.
+    let target = app.link_edit.as_ref().unwrap().target.unwrap();
+    let plan = app.store.notes.iter_mut().find(|n| n.id == target).unwrap();
+    plan.doc = carnet_core::doc::from_markdown("## Earlier\n\n## Decision\n\nDetails").1;
+    d_frame_twice(&mut app, &mut d);
+    key(&mut app, &mut d, "enter");
+    assert_eq!(texts(&app)[0], "Read [Plan](Work/Plan.md#decision)");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn link_picker_no_matching_section_does_not_submit_the_whole_note() {
+    let (mut app, mut d, dir) = body("link-no-section");
+    type_in(&mut app, &mut d, "Read");
+    key_with(&mut app, &mut d, "k", CTRL);
+    app.link_act(3);
+    app.link_choose(1);
+    d_frame_twice(&mut app, &mut d);
+    type_in(&mut app, &mut d, "no such section");
+    key(&mut app, &mut d, "enter");
+    assert!(app.link_edit.is_some());
+    assert_eq!(texts(&app)[0], "Read");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn link_clipboard_paste_from_the_field_menu_after_slash_link() {
+    let (mut app, mut d, dir) = body("link-field-menu");
+    d.core.set_inspect(true);
+    type_in(&mut app, &mut d, "/link");
+    key(&mut app, &mut d, "enter");
+    d_frame_twice(&mut app, &mut d);
+    let field = d.key_of("link-url").unwrap();
+    let at = d.core.nodes().into_iter().find(|n| n.key == field).unwrap().rect.center();
+    d.input(&mut app, InputEvent::CursorMoved(at));
+    d.input(&mut app, InputEvent::MouseDown { button: kui_native::MouseButton::Secondary, clicks: 1 });
+    d.input(&mut app, InputEvent::MouseUp { button: kui_native::MouseButton::Secondary });
+    d_frame_twice(&mut app, &mut d);
+    let row = d.core.nodes().into_iter().find(|n| n.text.as_deref() == Some("Paste")).expect("Paste").rect.center();
+    d.click(&mut app, row.x, row.y);
+    assert!(d.core.awaiting_paste());
+    d.input(&mut app, InputEvent::Paste { text: "https://x.test".into(), marks: Default::default() });
+    d_frame_twice(&mut app, &mut d);
+    assert_eq!(d.core.edit_text(field).as_deref(), Some("https://x.test"));
+    key(&mut app, &mut d, "enter");
+    assert_eq!(texts(&app)[0], "[https://x.test](https://x.test)");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn link_clipboard_from_edit_menu() {
+    let (mut app, mut d, dir) = fresh_mac("link-edit-clipboard");
+    key(&mut app, &mut d, "enter");
+    type_in(&mut app, &mut d, "[Read](https://a.test)");
+    right_click_page(&mut app, &mut d);
+    let row = d.core.nodes().into_iter().find(|n| n.text.as_deref() == Some("Edit link…")).unwrap().rect.center();
+    d.click(&mut app, row.x, row.y);
+    d_frame_twice(&mut app, &mut d);
+    assert_eq!(d.core.edit.focused(), d.key_of("link-url"));
+    choose(&mut app, &mut d, "Edit", "Copy");
+    assert_eq!(copied(&mut d).as_deref(), Some("https://a.test"));
+    choose(&mut app, &mut d, "Edit", "Paste");
+    assert!(d.core.awaiting_paste());
+    d.input(&mut app, InputEvent::Paste { text: "https://b.test".into(), marks: Default::default() });
+    d_frame_twice(&mut app, &mut d);
+    key(&mut app, &mut d, "enter");
+    assert_eq!(texts(&app)[0], "[Read](https://b.test)");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn link_clipboard_replace_existing_address() {
+    for (name, old, new) in [
+        ("web", "https://a.test", "https://b.test"),
+        ("section", "#here", "https://b.test"),
+        ("note", "#here", "Work/Plan.md#decision"),
+        ("fragment", "#here", "#foo"),
+        ("partial", "#here", "#fo"),
+        ("replace-search", "#here", "#fo"),
+        ("missing", "#missing", "https://b.test"),
+    ] {
+        let (mut app, mut d, dir) = body(&format!("link-replace-{name}"));
+        app.store.notes[app.current].doc = carnet_core::doc::from_markdown(&format!("[Read]({old})\n\n## Here\n\n## Foo bar\n\n## Foo\n\n## See https://b.test here")).1;
+        app.caret = Caret::at(Pos { byte: 2, ..page::first(app.doc()) });
+        d.frame(&mut app);
+        key_with(&mut app, &mut d, "k", CTRL);
+        d_frame_twice(&mut app, &mut d);
+        assert_eq!(app.link_edit.as_ref().unwrap().notes, old == "#here");
+        if name == "replace-search" {
+            type_in(&mut app, &mut d, "here");
+            d.input(&mut app, InputEvent::Key(EditKey::SelectAll, kui_native::Mods::default()));
+        }
+        // The native driver calls on_input before dispatch. Drive starts
+        // at dispatch, so run the same input hook explicitly.
+        let paste = InputEvent::Paste { text: new.into(), marks: Default::default() };
+        assert!(!app.on_input(&paste));
+        d.input(&mut app, paste);
+        d_frame_twice(&mut app, &mut d);
+        key(&mut app, &mut d, "enter");
+        assert_eq!(texts(&app)[0], format!("[Read]({new})"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn link_clipboard_toolbar() {
+    let (mut app, mut d, dir) = body("link-toolbar");
+    d.core.set_inspect(true);
+    type_in(&mut app, &mut d, "Read");
+    let k = d.key_of("t-link").expect("link tool");
+    let at = d.core.layout_of(k).unwrap().center();
+    d.click(&mut app, at.x, at.y);
+    d_frame_twice(&mut app, &mut d);
+    d.input(&mut app, InputEvent::Paste { text: "https://b.test".into(), marks: Default::default() });
+    d_frame_twice(&mut app, &mut d);
+    let k = d.key_of("link-copy").expect("copy the field's address");
+    let at = d.core.layout_of(k).unwrap().center();
+    d.click(&mut app, at.x, at.y);
+    d_frame_twice(&mut app, &mut d);
+    assert_eq!(copied(&mut d).as_deref(), Some("https://b.test"));
+    key(&mut app, &mut d, "enter");
+    assert_eq!(texts(&app)[0], "[Read](https://b.test)");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn link_clipboard_from_the_context_menu() {
+    for selected in [false, true] {
+        let (mut app, mut d, dir) = body(&format!("link-copy-address-{selected}"));
+        let url = "https://example.com/a%20b#top";
+        type_in(&mut app, &mut d, &format!("[Read]({url}) and [this](https://b.test)"));
+        if selected {
+            app.caret = page::select_slot(app.doc(), app.caret.head.slot);
+        }
+        let selection = app.caret;
+        right_click_page(&mut app, &mut d);
+        let row = d.core.nodes().into_iter()
+            .find(|n| n.text.as_deref() == Some("Copy link address")).expect("link menu").rect.center();
+        d.click(&mut app, row.x, row.y);
+        d_frame_twice(&mut app, &mut d);
+        assert_eq!(copied(&mut d).as_deref(), Some(url));
+        if selected {
+            assert_eq!(app.caret, selection, "ordinary Copy still has the full selection");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[test]
@@ -3426,7 +3578,7 @@ fn a_link_is_made_and_edited_in_its_editor() {
     key_with(&mut app, &mut d, "k", CTRL);
     d.frame(&mut app);
     d.frame(&mut app);
-    assert!(app.link_edit.as_ref().is_some_and(|l| !l.existing && !l.notes), "new links start in the web address field");
+    assert!(app.link_edit.as_ref().is_some_and(|l| l.original.is_none() && !l.notes), "new links start in the web address field");
     type_in(&mut app, &mut d, "http://x.test/a b");
     key(&mut app, &mut d, "enter");
     assert_eq!(texts(&app)[0], "see [docs](http://x.test/a%20b)");
@@ -3437,7 +3589,7 @@ fn a_link_is_made_and_edited_in_its_editor() {
     click_drawn(&mut app, &mut d, slot, 6);
     key_with(&mut app, &mut d, "k", CTRL);
     d.frame(&mut app);
-    assert_eq!(app.link_edit.as_ref().map(|l| (l.existing, l.url.as_str())), Some((true, "http://x.test/a%20b")));
+    assert_eq!(app.link_edit.as_ref().map(|l| (l.original.is_some(), l.url.as_str())), Some((true, "http://x.test/a%20b")));
     app.link_act(2);
     assert_eq!(texts(&app)[0], "see docs", "Remove link keeps the words");
     let _ = std::fs::remove_dir_all(dir);
@@ -3546,6 +3698,9 @@ fn a_ctrl_click_opens_only_a_link_a_note_may_follow() {
     assert!(app.link_edit.as_ref().is_some_and(|l| l.url.starts_with("mailto:")));
     app.link_act(1);
     assert_eq!(opened(), Vec::<String>::new(), "from the link editor");
+    app.link_changed("localhost:8080/plan".into());
+    app.link_act(1);
+    assert_eq!(opened(), ["https://localhost:8080/plan"]);
     key(&mut app, &mut d, "escape");
     click_drawn(&mut app, &mut d, slots[3], 2);
     app.page_action("open-link");
@@ -13649,7 +13804,7 @@ fn a_link_has_edit_in_its_primary_context_menu() {
     assert!(menu.iter().any(|item| item.label == "Edit link\u{2026}"));
     app.page_action("link");
     d.frame(&mut app);
-    assert!(app.link_edit.as_ref().is_some_and(|link| link.existing && link.url == "https://example.com"));
+    assert!(app.link_edit.as_ref().is_some_and(|link| link.original.is_some() && link.url == "https://example.com"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -13678,7 +13833,7 @@ fn this_note_picker_inserts_only_a_fragment_and_keeps_the_label() {
         assert_eq!(texts(&app)[0], format!("[Read here]({expected})"));
         app.page_action("link");
         d.frame(&mut app);
-        assert!(app.link_edit.as_ref().is_some_and(|le| le.existing && le.notes && le.url == expected));
+        assert!(app.link_edit.as_ref().is_some_and(|le| le.original.is_some() && le.notes && le.url == expected));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
