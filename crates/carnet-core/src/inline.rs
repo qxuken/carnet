@@ -123,6 +123,38 @@ pub struct Style {
     pub file: bool,
 }
 
+impl Style {
+    pub(crate) fn color(self, ink: bool) -> u32 {
+        if ink { self.ink } else { self.mark }
+    }
+
+    /// What both stretches of words have, within a line or across lines.
+    pub(crate) fn common(self, other: Self) -> Self {
+        Self {
+            bold: self.bold && other.bold,
+            italic: self.italic && other.italic,
+            strike: self.strike && other.strike,
+            underline: self.underline && other.underline,
+            code: self.code && other.code,
+            link: self.link && other.link,
+            mark: if self.mark == other.mark { self.mark } else { 0 },
+            ink: if self.ink == other.ink { self.ink } else { 0 },
+            marker: false,
+            picture: self.picture && other.picture,
+            file: self.file && other.file,
+        }
+    }
+}
+
+/// Pictures and file tiles can sit among the words but don't take
+/// inline code. Only the words decide the selection's shared style.
+pub(crate) fn range_style(text: &str, a: usize, b: usize) -> Option<Style> {
+    read(text).letters(text, a, b)
+        .map(|(_, s)| s)
+        .filter(|s| !s.picture && !s.file)
+        .reduce(Style::common)
+}
+
 /// The plain highlighter, `==…==` or a `<mark>` with no colour: the
 /// theme's own yellow wash. (A real colour always has alpha, so is never 1.)
 pub const HIGHLIGHT: u32 = 1;
@@ -1281,7 +1313,8 @@ fn tag_colors(tag: &str) -> (Option<u32>, Option<u32>) {
             _ => {}
         }
     }
-    if tag.starts_with("<mark") && mark.is_none() {
+    // A plain highlight shares a span with ink as its explicit CSS colour.
+    if mark == Some(HIGHLIGHT_VALUE) || (tag.starts_with("<mark") && mark.is_none()) {
         mark = Some(HIGHLIGHT);
     }
     (ink, mark)
@@ -1600,6 +1633,28 @@ impl Read {
         Visible { len: self.styles.len(), runs, atoms, dashes }
     }
 
+    /// Selected letters and their source ranges, ignoring hidden
+    /// marks and whitespace, including the gaps between styled runs.
+    fn letters<'a>(&'a self, text: &'a str, a: usize, b: usize) -> impl DoubleEndedIterator<Item = (std::ops::Range<usize>, Style)> {
+        let (a, b) = (a.min(b), a.max(b).min(text.len()));
+        text.get(a..b).unwrap_or_default().char_indices().filter_map(move |(i, ch)| {
+            let i = a + i;
+            let s = self.styles[i];
+            (!ch.is_whitespace() && !s.marker).then(|| (i..i + ch.len_utf8(), s))
+        })
+    }
+
+    fn tighten(&self, a: usize, b: usize) -> (usize, usize) {
+        let (mut a, mut b) = (a.min(b), a.max(b).min(self.styles.len()));
+        while a < b && self.styles[a].marker {
+            a += 1;
+        }
+        while b > a && self.styles[b - 1].marker {
+            b -= 1;
+        }
+        (a, b)
+    }
+
     /// A collapsed caret reads the preceding visible byte. A selection
     /// starts at the next visible byte. Both ignore formatting marks.
     pub(crate) fn letter_style(&self, byte: usize, collapsed: bool) -> Style {
@@ -1781,15 +1836,7 @@ impl Visible {
 /// `a..b` held in from the marks at its ends, so it starts and ends on a
 /// word's letters.
 pub fn tighten(text: &str, a: usize, b: usize) -> (usize, usize) {
-    let st = styles(text);
-    let (mut a, mut b) = (a.min(b), a.max(b).min(text.len()));
-    while a < b && st[a].marker {
-        a += 1;
-    }
-    while b > a && st[b - 1].marker {
-        b -= 1;
-    }
-    (a, b)
+    read(text).tighten(a, b)
 }
 
 // ------------------------------------------------------------ edits
@@ -1825,6 +1872,11 @@ fn literal_mark(b: u8) -> bool {
     matches!(b, b'*' | b'_' | b'~' | b'=' | b'`' | b'[' | b']' | b'<' | b'\\')
 }
 
+fn stray_mark(src: &[u8], st: &[Style], i: usize) -> bool {
+    let escaped = i > 0 && src[i - 1] == b'\\' && st[i - 1].marker;
+    literal_mark(src[i]) && !st[i].marker && !st[i].code && !st[i].file && !escaped
+}
+
 pub(crate) fn literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -1847,9 +1899,23 @@ fn cut_keeping(text: &str, a: usize, b: usize, mode: Cut) -> (String, usize, usi
     // ones after it; each with its pair's start, for the nesting order.
     let mut closing: Vec<Vec<(usize, String)>> = vec![Vec::new(); len + 1];
     let mut opening: Vec<Vec<(usize, String)>> = vec![Vec::new(); len + 1];
+    let changing = |p: &Pair| matches!(mode, Cut::Change(k) if k == p.kind)
+        && matches!(p.kind, Kind::Bold | Kind::Italic | Kind::Strike | Kind::Underline);
+    let split: Vec<_> = r.pairs.iter().filter(|p| {
+        let inside = p.open.1..=p.close.0;
+        changing(p) && (inside.contains(&a) || inside.contains(&b))
+    }).collect();
     for p in &r.pairs {
         let (o0, o1) = p.open;
         let (c0, c1) = p.close;
+        // Drop redundant emphasis inside a pair we split, even if only
+        // the outer one crosses the selection. Reopening it against an
+        // inner italic pair would turn two italics into bold.
+        if changing(p) && split.iter().any(|q| q.open.1 <= o0 && c1 <= q.close.0) {
+            drop[o0..o1].fill(true);
+            drop[c0..c1].fill(true);
+            continue;
+        }
         let crosses = |x: usize| o1 <= x && x <= c0;
         if clear {
             if matches!(p.kind, Kind::Link | Kind::Picture | Kind::File | Kind::Break) || a >= c0 || b <= o1 {
@@ -1875,8 +1941,16 @@ fn cut_keeping(text: &str, a: usize, b: usize, mode: Cut) -> (String, usize, usi
         if matches!(mode, Cut::Change(k) if k != p.kind) && !matches!(p.kind, Kind::Code | Kind::Picture | Kind::File) && o1 <= a && b <= c0 {
             continue;
         }
-        let mut at = vec![o1, c0];
-        at.extend([a, b].into_iter().filter(|&x| crosses(x)));
+        // Where two styles wrap the same words, split the changing
+        // one inside the other. Removing strike from "fo" in ~~**foo**~~
+        // leaves **fo~~o~~**, with the bold pair still whole.
+        let (start, end) = if changing(p) && o1 <= a && b <= c0 {
+            innermost(&r.pairs, (o1, c0))
+        } else {
+            (o1, c0)
+        };
+        let mut at = vec![start, end];
+        at.extend([a, b].into_iter().filter(|&x| start <= x && x <= end));
         at.sort_unstable();
         at.dedup();
         drop[o0..o1].fill(true);
@@ -1908,6 +1982,14 @@ fn cut_keeping(text: &str, a: usize, b: usize, mode: Cut) -> (String, usize, usi
                 // A piece of code takes the marks its own words need.
                 let (o, c) = if p.kind == Kind::Code {
                     code_marks(&text[s..e])
+                } else if matches!(mode, Cut::Change(k) if k == p.kind) && text[o0..o1].starts_with('_')
+                    && ((s == b && text[..s].chars().next_back().is_some_and(char::is_alphanumeric))
+                        || (e == a && text[e..].chars().next().is_some_and(char::is_alphanumeric)))
+                {
+                    // An underscore can't open or close inside a word.
+                    // The piece outside the selection needs stars there.
+                    let stars = p.kind.marker();
+                    (stars.to_string(), stars.to_string())
                 } else {
                     (text[o0..o1].to_string(), text[c0..c1].to_string())
                 };
@@ -1936,8 +2018,18 @@ fn cut_keeping(text: &str, a: usize, b: usize, mode: Cut) -> (String, usize, usi
             out.extend_from_slice(m.as_bytes());
         }
         if i < len && !drop[i] {
-            if clear && a <= i && i < b && r.styles[i].code && !r.styles[i].marker && literal_mark(src[i]) {
-                out.push(b'\\');
+            if a <= i && i < b {
+                // A literal underscore in _name_suffix can become italic
+                // when _name_ is cut out. Protect each literal according
+                // to the whole line before as_code reads the pieces.
+                let escape = match mode {
+                    Cut::ClearStyles => r.styles[i].code && !r.styles[i].marker && literal_mark(src[i]),
+                    Cut::Change(Kind::Code) => stray_mark(src, &r.styles, i),
+                    _ => false,
+                };
+                if escape {
+                    out.push(b'\\');
+                }
             }
             out.push(src[i]);
         }
@@ -2108,6 +2200,18 @@ pub fn delete(text: &str, a: usize, b: usize) -> (String, usize) {
 fn edit_range(text: &str, a: usize, b: usize, kind: Kind, f: impl Fn(&str) -> String) -> Option<(String, usize, usize)> {
     let words = |t: &str| if kind == Kind::Link { without_bidi(&plain(t)) } else { plain(t) };
     let was = words(text);
+    // Backticks inside <address> would become part of the address.
+    // Give selected autolinks a separate label that can take the code.
+    let expanded;
+    let (text, a, b) = if kind == Kind::Code && text.contains('<')
+        && let Some(line) = expand_autolinks(text, a.min(b), a.max(b))
+    {
+        expanded = line;
+        let (old, new) = (Visible::of(text), Visible::of(&expanded));
+        (expanded.as_str(), new.at(old.drawn(a)), new.at(old.drawn(b)))
+    } else {
+        (text, a, b)
+    };
     let once = edit_once(text, a, b, kind, &f)?;
     if words(&once.0) == was {
         return Some(once);
@@ -2115,6 +2219,27 @@ fn edit_range(text: &str, a: usize, b: usize, kind: Kind, f: impl Fn(&str) -> St
     let (escaped, at) = escape_strays(text);
     let again = edit_once(&escaped, at[a.min(text.len())], at[b.min(text.len())], kind, &f)?;
     (words(&again.0) == was).then_some(again)
+}
+
+fn expand_autolinks(text: &str, a: usize, b: usize) -> Option<String> {
+    let r = read(text);
+    // A bracketed destination in [words](<address>) is hidden, even
+    // when the selection spans its source. Only expand visible labels.
+    let mut links: Vec<_> = r.pairs.into_iter().filter(|p| {
+        let (from, to) = (a.max(p.open.1), b.min(p.close.0));
+        from < to && is_autolink(text, p) && r.styles[from..to].iter().any(|s| !s.marker)
+    }).collect();
+    if links.is_empty() {
+        return None;
+    }
+    links.sort_by_key(|p| std::cmp::Reverse(p.open.0));
+    let mut line = text.to_string();
+    for p in links {
+        let address = &text[p.open.1..p.close.0];
+        let target = escape_target(&autolink_href(address));
+        line.replace_range(p.open.0..p.close.1, &format!("[{}]({target})", literal(address)));
+    }
+    Some(line)
 }
 
 /// Marks that are no pair's — a stray `*`, `_`, `~`, `=`, `` ` ``, `[`,
@@ -2129,8 +2254,7 @@ fn escape_strays(text: &str) -> (String, Vec<usize>) {
     let mut at = Vec::with_capacity(b.len() + 1);
     for (i, &c) in b.iter().enumerate() {
         at.push(out.len());
-        let escaped = i > 0 && b[i - 1] == b'\\' && st[i - 1].marker;
-        if literal_mark(c) && !st[i].marker && !st[i].code && !escaped {
+        if stray_mark(b, &st, i) {
             out.push(b'\\');
         }
         out.push(c);
@@ -2141,13 +2265,31 @@ fn escape_strays(text: &str) -> (String, Vec<usize>) {
 }
 
 fn edit_once(text: &str, a: usize, b: usize, kind: Kind, f: &impl Fn(&str) -> String) -> Option<(String, usize, usize)> {
-    let (a, b) = tighten(text, a, b);
+    let r = read(text);
+    let (a, b) = r.tighten(a, b);
     if a >= b {
         return None;
     }
-    let v = Visible::of(text);
+    let v = r.visible(Vec::new());
     let (da, db) = (v.drawn(a), v.drawn(b));
-    let (t, na, nb) = cut_keeping(text, a, b, Cut::Change(kind));
+    // Keep the selection's original extent, even where the marks must
+    // sit inside its spaces (`**word **` won't close). Spaces selected
+    // alone can still be made code.
+    let (a, b) = match kind {
+        Kind::Link | Kind::Tint => (a, b),
+        _ => {
+            let mut words = r.letters(text, a, b);
+            match words.next() {
+                Some((first, _)) => (first.start, words.next_back().map_or(first.end, |(last, _)| last.end)),
+                None if kind == Kind::Code => (a, b),
+                None => return None,
+            }
+        }
+    };
+    // The escape belongs to its letter. Left before the opening marks,
+    // it would escape the new style instead.
+    let escaped = a > 0 && text.as_bytes()[a - 1] == b'\\' && r.styles[a - 1].marker && text.as_bytes()[a].is_ascii_punctuation();
+    let (t, na, nb) = cut_keeping(text, a - usize::from(escaped), b, Cut::Change(kind));
     let mid = f(&t[na..nb]);
     let out = merge(&join(&join(&t[..na], &mid), &t[nb..]));
     let w = Visible::of(&out);
@@ -2156,6 +2298,27 @@ fn edit_once(text: &str, a: usize, b: usize, kind: Kind, f: &impl Fn(&str) -> St
     // bidi controls.
     let hidden = v.text(text).len().saturating_sub(w.text(&out).len());
     Some((out.clone(), start.min(out.len()), w.at(db.saturating_sub(hidden)).max(start)))
+}
+
+/// Take off code marks, keeping backticks inside link destinations.
+/// Prefer the original spelling so bare links stay clickable. Escape
+/// literal marks only if Markdown would otherwise change the words.
+fn remove_code(text: &str, escape: bool) -> String {
+    let mut out = text.to_string();
+    let r = read(text);
+    let mut spans: Vec<_> = r.pairs.into_iter().filter(|p| {
+        p.kind == Kind::Code && r.styles[p.open.1..p.close.0].iter().any(|s| !s.marker)
+    }).collect();
+    spans.sort_by_key(|p| std::cmp::Reverse(p.open.0));
+    for p in spans {
+        let words = &text[p.open.1..p.close.0];
+        if escape {
+            out.replace_range(p.open.0..p.close.1, &literal(words));
+        } else {
+            out.replace_range(p.open.0..p.close.1, words);
+        }
+    }
+    out
 }
 
 /// The marks of every pair of `kind` in `text` taken out.
@@ -2173,20 +2336,19 @@ fn unwrap_all(text: &str, kind: Kind) -> String {
     out
 }
 
-/// Where to wrap all of `text` in a new pair: inside the pairs that
+/// Where to wrap a range in a new pair: inside the pairs that
 /// already wrap all of it (not inside code), so new marks sit next to the
 /// words and runs on either side can join theirs.
-fn innermost(text: &str) -> (usize, usize) {
-    wrapping(&pairs(text), text.len()).last().map_or((0, text.len()), |p| (p.open.1, p.close.0))
+fn innermost(ps: &[Pair], range: (usize, usize)) -> (usize, usize) {
+    wrapping(ps, range).last().map_or(range, |p| (p.open.1, p.close.0))
 }
 
-/// The pairs of `ps` that wrap all of a text `len` long, outermost first,
+/// The pairs of `ps` that wrap all of a range, outermost first,
 /// each just inside the one before: those a new pair over all of it goes
 /// inside. Not code, a picture or a break, whose insides are not words to
 /// wrap; nor a pair with no marks (a bare address), whose inside is its
 /// outside. Each step takes off marks, so it ends.
-fn wrapping(ps: &[Pair], len: usize) -> Vec<&Pair> {
-    let (mut s, mut e) = (0, len);
+fn wrapping(ps: &[Pair], (mut s, mut e): (usize, usize)) -> Vec<&Pair> {
     let mut out = Vec::new();
     while let Some(p) = ps.iter().find(|p| {
         p.open.0 == s
@@ -2204,39 +2366,75 @@ fn wrap(text: &str, at: (usize, usize), open: &str, close: &str) -> String {
     format!("{}{open}{}{close}{}", &text[..at.0], &text[at.0..at.1], &text[at.1..])
 }
 
+/// Code can't contain other marks. Put it inside each styled run, leaving
+/// the surrounding marks (in particular a link's address) in place.
+fn as_code(text: &str) -> String {
+    let r = read(text);
+    let mut keep = Vec::new();
+    for p in &r.pairs {
+        match p.kind {
+            Kind::Code => {}
+            Kind::Picture | Kind::File | Kind::Break => keep.push((p.open.0, p.close.1)),
+            _ => keep.extend([p.open, p.close].into_iter().filter(|(a, b)| a < b)),
+        }
+    }
+    keep.sort_unstable();
+    let mut out = String::new();
+    let mut from = 0;
+    for (a, b) in keep.into_iter().chain([(text.len(), text.len())]) {
+        if a < from {
+            continue;
+        }
+        // Bidi controls in a link label are hidden, but stay in the file.
+        let words: String = text[from..a].char_indices().filter_map(|(i, ch)| {
+            (!r.styles[from + i].marker || is_bidi_control(ch)).then_some(ch)
+        }).collect();
+        // Spaces next to a delimiter must remain outside the code
+        // so the delimiter still opens or closes on the same side.
+        let (s, e) = if from == 0 && a == text.len() {
+            (0, words.len())
+        } else {
+            (words.len() - words.trim_start().len(), words.trim_end().len())
+        };
+        if s >= e {
+            out.push_str(&words);
+        } else {
+            let (o, c) = code_marks(&words[s..e]);
+            out.push_str(&wrap(&words, (s, e), &o, &c));
+        }
+        out.push_str(&text[a..b]);
+        from = b;
+    }
+    out
+}
+
 /// Bold, italic, struck, underlined or code on `a..b`: off where all of it has it
 /// already, else on for all of it. `None` when there are no words there,
 /// or no marks that say it (see `edit_range`).
 pub fn emphasis(text: &str, a: usize, b: usize, kind: Kind) -> Option<(String, usize, usize)> {
-    // Spaces at the ends stay outside: `**word **` would not close. Code
-    // could hold them, but a word chosen with the space after it is the
-    // word; spaces alone are still made code.
-    let (mut a, mut b) = tighten(text, a, b);
-    let st = styles(text);
-    let white = |i: usize| text.as_bytes()[i].is_ascii_whitespace();
-    let space = |i: usize| (kind != Kind::Code && st[i].marker) || white(i);
-    if kind != Kind::Code || (a..b).any(|i| !white(i)) {
-        while a < b && space(a) {
-            a += 1;
-        }
-        while b > a && space(b - 1) {
-            b -= 1;
-        }
+    let style = range_style(text, a, b).unwrap_or_else(|| read(text).letter_style(a.min(b), false));
+    set_emphasis(text, a, b, kind, !kind.on(&style))
+}
+
+/// The selection has one target style, even across paragraphs and cells.
+pub(crate) fn set_emphasis(text: &str, a: usize, b: usize, kind: Kind, on: bool) -> Option<(String, usize, usize)> {
+    if on && range_style(text, a, b).is_some_and(|s| kind.on(&s)) {
+        return None;
+    }
+    if !on && kind == Kind::Code {
+        let remove = |escape| edit_range(text, a, b, kind, |mid| remove_code(mid, escape));
+        return remove(false).or_else(|| remove(true));
     }
     edit_range(text, a, b, kind, |mid| {
-        let st = styles(mid);
-        let all = st.iter().filter(|s| !s.marker).all(|s| kind.on(s));
-        let m = unwrap_all(mid, kind);
-        if all {
-            return m;
+        if !on {
+            return unwrap_all(mid, kind);
         }
         if kind == Kind::Code {
-            let m = plain(&m);
-            let (o, c) = code_marks(&m);
-            return format!("{o}{m}{c}");
+            return as_code(mid);
         }
+        let m = unwrap_all(mid, kind);
         let (open, close) = kind.marks();
-        wrap(&m, innermost(&m), open, close)
+        wrap(&m, innermost(&pairs(&m), (0, m.len())), open, close)
     })
 }
 
@@ -2245,16 +2443,17 @@ pub fn emphasis(text: &str, a: usize, b: usize, kind: Kind) -> Option<(String, u
 /// A run of colour the range is all of takes the new one beside its own,
 /// in its one tag; a range across runs is cut from them first.
 pub fn tint(text: &str, a: usize, b: usize, ink: bool, color: u32) -> Option<(String, usize, usize)> {
+    let style = range_style(text, a, b).unwrap_or_else(|| read(text).letter_style(a.min(b), false));
+    set_tint(text, a, b, ink, if style.color(ink) == color { 0 } else { color })
+}
+
+/// Apply the colour chosen for the whole selection. Zero clears even
+/// a mixture of several colours.
+pub(crate) fn set_tint(text: &str, a: usize, b: usize, ink: bool, color: u32) -> Option<(String, usize, usize)> {
+    if color != 0 && range_style(text, a, b).is_some_and(|s| s.color(ink) == color) {
+        return None;
+    }
     edit_range(text, a, b, Kind::Tint, |mid| {
-        let field = |s: &Style| if ink { s.ink } else { s.mark };
-        let st = styles(mid);
-        // Spaces at the ends do not count: `==` leaves them outside, so
-        // words highlighted with the space after them are all of it.
-        let letters: Vec<(u8, &Style)> = mid.bytes().zip(&st).filter(|(_, s)| !s.marker).collect();
-        let a = letters.iter().position(|(b, _)| !b.is_ascii_whitespace()).unwrap_or(0);
-        let b = letters.iter().rposition(|(b, _)| !b.is_ascii_whitespace()).map_or(letters.len(), |i| i + 1);
-        let same = color != 0 && letters[a..b].iter().all(|(_, s)| field(s) == color);
-        let target = (!same && color != 0).then_some(color);
         // That colour out of every run in it, the last first, each found
         // again in the text as it is by then: one run can hold another
         // (`<mark>…==…==…</mark>`), and its tags move when the inner's are
@@ -2268,16 +2467,18 @@ pub fn tint(text: &str, a: usize, b: usize, ink: bool, color: u32) -> Option<(St
             let t = Tint { ink: t.ink, mark: t.mark, open: t.open, close: t.close };
             retag(&mut m, &t, i, kk);
         }
-        let Some(c) = target else { return m };
+        if color == 0 {
+            return m;
+        }
         // …then given to the run that is all of it, beside its other
         // colour in its one tag, or to a new run.
         let ps = pairs(&m);
-        let around = wrapping(&ps, m.len());
+        let around = wrapping(&ps, (0, m.len()));
         let (s, e) = around.last().map_or((0, m.len()), |p| (p.open.1, p.close.0));
         let whole = around.iter().rev().find(|p| p.kind == Kind::Tint).map(|p| p.open.0);
         match whole.and_then(|o| tints(&m).into_iter().find(|t| t.open.0 == o)) {
             Some(t) => {
-                let (i, k) = if ink { (Some(c), t.mark) } else { (t.ink, Some(c)) };
+                let (i, k) = if ink { (Some(color), t.mark) } else { (t.ink, Some(color)) };
                 retag(&mut m, &t, i, k);
                 m
             }
@@ -2285,7 +2486,7 @@ pub fn tint(text: &str, a: usize, b: usize, ink: bool, color: u32) -> Option<(St
                 // `==` opens only before a word and closes only after one:
                 // spaces at the ends of the words stay outside (spaces
                 // alone take a `<mark>`).
-                let (ink, mark) = (ink.then_some(c), (!ink).then_some(c));
+                let (ink, mark) = (ink.then_some(color), (!ink).then_some(color));
                 let (mut s, mut e) = (s, e);
                 if tint_tags(ink, mark).is_some_and(|(o, _)| o == "==") && !m[s..e].trim().is_empty() {
                     s += m[s..e].len() - m[s..e].trim_start().len();
@@ -2406,7 +2607,12 @@ pub fn with_scheme(url: &str) -> String {
 /// as a link reads them (`wiki/Mercury_(planet)`); one without its pair
 /// is written `%28` or `%29`.
 pub fn link_target(url: &str) -> String {
-    let url = with_scheme(url).replace(' ', "%20");
+    escape_target(&with_scheme(url))
+}
+
+/// Escape an address whose scheme is already known.
+fn escape_target(url: &str) -> String {
+    let url = url.replace(' ', "%20");
     let b = url.as_bytes();
     let mut lone = vec![false; b.len()];
     let mut opened = Vec::new();

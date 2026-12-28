@@ -2892,6 +2892,9 @@ fn edit_ranges(
         let _r = reading(doc, s);
         let old = text(doc, s).len();
         let Some((t, x, y)) = f(text(doc, s), from, to) else { continue };
+        if t == text(doc, s) {
+            continue;
+        }
         // Across blocks, an end at a slot's start or at its end stays
         // there, outside the marks just put round its words: a block the
         // selection covered whole is covered whole still (`coverage`),
@@ -2936,40 +2939,13 @@ pub fn style_at(doc: &Doc, c: Caret) -> inline::Style {
 /// What every letter of a selection has (spaces aside, and code blocks,
 /// which have no styles); `None` when it holds no letter.
 fn selection_style(doc: &Doc, c: Caret) -> Option<inline::Style> {
-    let cov = coverage(doc, c);
-    let mut all: Option<inline::Style> = None;
-    for (&s, &(f, t)) in &cov.parts {
-        if !styled(doc, s) || is_atomic(doc, s) {
-            continue;
+    coverage(doc, c).parts.into_iter().filter_map(|(s, (a, b))| {
+        if a >= b || !styled(doc, s) {
+            return None;
         }
         let _r = reading(doc, s);
-        let text = text(doc, s);
-        let st = inline::styles(text);
-        let bytes = text.as_bytes();
-        for i in f..t.min(text.len()) {
-            if st[i].marker || bytes[i].is_ascii_whitespace() {
-                continue;
-            }
-            let x = st[i];
-            all = Some(match all {
-                None => x,
-                Some(a) => inline::Style {
-                    bold: a.bold && x.bold,
-                    italic: a.italic && x.italic,
-                    strike: a.strike && x.strike,
-                    underline: a.underline && x.underline,
-                    code: a.code && x.code,
-                    link: a.link && x.link,
-                    mark: if a.mark == x.mark { a.mark } else { 0 },
-                    ink: if a.ink == x.ink { a.ink } else { 0 },
-                    marker: false,
-                    picture: a.picture && x.picture,
-                    file: a.file && x.file,
-                },
-            });
-        }
-    }
-    all
+        inline::range_style(text(doc, s), a, b)
+    }).reduce(inline::Style::common)
 }
 
 /// The letter before the caret's style (the first one selected, with a
@@ -2987,7 +2963,8 @@ fn letter_style(doc: &Doc, c: Caret) -> inline::Style {
 /// Bold, italic, struck, underlined or code on the selection's words: off
 /// where they all have it, else on for all of them.
 pub fn style(doc: &mut Doc, c: &mut Caret, kind: inline::Kind) -> bool {
-    edit_ranges(doc, c, |t, a, b| inline::emphasis(t, a, b, kind))
+    let on = !kind.on(&style_at(doc, *c));
+    edit_ranges(doc, c, |t, a, b| inline::set_emphasis(t, a, b, kind, on))
 }
 
 pub fn clear_styles(doc: &mut Doc, c: &mut Caret) -> bool {
@@ -2997,7 +2974,8 @@ pub fn clear_styles(doc: &mut Doc, c: &mut Caret) -> bool {
 /// Colour on the selection (`inline::tint`): the words' own when `ink`,
 /// else a highlighter; colour 0 takes it away.
 pub fn tint(doc: &mut Doc, c: &mut Caret, ink: bool, color: u32) -> bool {
-    edit_ranges(doc, c, |t, a, b| inline::tint(t, a, b, ink, color))
+    let target = if color != 0 && style_at(doc, *c).color(ink) == color { 0 } else { color };
+    edit_ranges(doc, c, |t, a, b| inline::set_tint(t, a, b, ink, target))
 }
 
 /// The selection's words in `case` (`inline::change_case`), or, with
@@ -4801,6 +4779,179 @@ mod tests {
         assert_eq!(texts(&d)[..3], ["Text:intro ", "[ ]a", "[ ]bafter"]);
         assert_eq!(text(&d, c.head.slot), "bafter");
         assert_eq!(c.head.byte, 1);
+    }
+
+    #[test]
+    fn a_style_toggles_once_across_the_selection() {
+        use inline::Kind::*;
+        for (kind, marked) in [
+            (Bold, "__one__"),
+            (Italic, "_one_"),
+            (Strike, "~~one~~"),
+            (Underline, "<ins>one</ins>"),
+            (Code, "`one`"),
+        ] {
+            let raw = "```\nraw\n```";
+            let mut d = doc(vec![Block::text(marked), Block::new(Kind::Raw(raw.into())), Block::text("two")]);
+            let mut c = select_all(&d);
+            assert!(!kind.on(&style_at(&d, c)));
+            assert!(style(&mut d, &mut c, kind));
+            assert!(kind.on(&style_at(&d, c)), "{kind:?}: {:?}", texts(&d));
+            assert_eq!(text(&d, c.anchor.slot), marked, "keep the original spelling");
+            assert!(style(&mut d, &mut c, kind));
+            assert_eq!(text(&d, c.anchor.slot), "one");
+            assert_eq!(text(&d, at(&d, 1, 0).head.slot), raw);
+            assert_eq!(text(&d, c.head.slot), "two");
+        }
+    }
+
+    #[test]
+    fn a_style_can_be_toggled_back_at_a_mid_word_boundary() {
+        let mut d = doc(vec![Block::text("**foo** *bar*")]);
+        let mut c = Caret { anchor: at(&d, 0, 3).head, head: at(&d, 0, 11).head };
+        assert!(style(&mut d, &mut c, inline::Kind::Bold));
+        assert!(style_at(&d, c).bold);
+        assert!(style(&mut d, &mut c, inline::Kind::Bold));
+        assert_eq!(text(&d, c.head.slot), "**f**oo *bar*");
+        // Cutting another style at the same boundary keeps its underscores.
+        let mut d = doc(vec![Block::text("_foo_ **bar**")]);
+        let mut c = Caret { anchor: at(&d, 0, 2).head, head: at(&d, 0, 11).head };
+        assert!(style(&mut d, &mut c, inline::Kind::Bold));
+        assert!(style_at(&d, c).bold);
+        assert!(style(&mut d, &mut c, inline::Kind::Bold));
+        assert_eq!(text(&d, c.head.slot), "_foo_ bar");
+    }
+
+    #[test]
+    fn removing_part_of_an_outer_style_keeps_the_inner_style_whole() {
+        for (line, expected) in [("~~**foo**~~", "**fo~~o~~**"), ("~~[foo](url)~~", "[fo~~o~~](url)")] {
+            let mut d = doc(vec![Block::text(line)]);
+            let start = line.find("foo").unwrap();
+            let mut c = Caret { anchor: at(&d, 0, start).head, head: at(&d, 0, start + 2).head };
+            assert!(style(&mut d, &mut c, inline::Kind::Strike));
+            assert_eq!(text(&d, c.head.slot), expected);
+            assert!(!style_at(&d, c).strike);
+        }
+    }
+
+    #[test]
+    fn duplicate_italics_do_not_make_the_remainder_bold() {
+        for line in ["*_abc_* xyz", "_*abc*_ xyz"] {
+            for (a, b) in [(2, 3), (3, line.len())] {
+                let mut d = doc(vec![Block::text(line)]);
+                let mut c = Caret { anchor: at(&d, 0, a).head, head: at(&d, 0, b).head };
+                assert!(style(&mut d, &mut c, inline::Kind::Italic));
+                let t = text(&d, c.head.slot);
+                let s = inline::styles(t)[t.find(if a == 2 { 'b' } else { 'a' }).unwrap()];
+                assert!(s.italic && !s.bold, "{t}");
+            }
+        }
+        // Only the outer pair crosses the selection. Reopening it
+        // alongside the untouched inner pair would give __def__.
+        let mut d = doc(vec![Block::text("_abc _def__")]);
+        let mut c = Caret { anchor: at(&d, 0, 2).head, head: at(&d, 0, 4).head };
+        assert!(style(&mut d, &mut c, inline::Kind::Italic));
+        let t = text(&d, c.head.slot);
+        let s = inline::styles(t)[t.find("def").unwrap()];
+        assert!(s.italic && !s.bold, "{t}");
+    }
+
+    #[test]
+    fn inline_code_keeps_literal_delimiters_and_nested_styles() {
+        let mut d = doc(vec![Block::text("let _name_suffix = 1")]);
+        let mut c = Caret { anchor: at(&d, 0, 4).head, head: at(&d, 0, 10).head };
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(text(&d, c.head.slot), "let `_name_`suffix = 1");
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(text(&d, c.head.slot), "let _name_suffix = 1");
+
+        let mut d = doc(vec![Block::text(r"a \* _name_suffix")]);
+        let mut c = Caret { anchor: at(&d, 0, 0).head, head: at(&d, 0, 11).head };
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(text(&d, c.head.slot), "`a * _name_`suffix");
+
+        let mut d = doc(vec![Block::text("~~a ~~b~~ c~~")]);
+        let mut c = select_all(&d);
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        let s = style_at(&d, c);
+        assert!(s.strike && s.code);
+    }
+
+    #[test]
+    fn inline_code_restores_bare_links() {
+        let line = "https://example.org/?a=b or someone_here@example.org";
+        let mut d = doc(vec![Block::text(line)]);
+        let mut c = select_all(&d);
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(text(&d, c.head.slot), line);
+    }
+
+    #[test]
+    fn inline_code_keeps_other_styles_and_link_addresses() {
+        let line = "one **two** [th\u{202e}ree](https://example.org/`x`)";
+        let mut d = doc(vec![Block::text(line)]);
+        let mut c = select_all(&d);
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert!(style_at(&d, c).code);
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(text(&d, c.head.slot), line);
+    }
+
+    #[test]
+    fn inline_code_on_an_autolink_keeps_the_address() {
+        let site = r#"[site](<https://example.org> "Use :)")"#;
+        let mut d = doc(vec![Block::text(site), Block::text("see <https://example.org> and <123@example.org>")]);
+        let mut c = select_all(&d);
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert!(style_at(&d, c).code);
+        assert_eq!(inline::link_at(text(&d, c.anchor.slot), 2).unwrap().1, "https://example.org");
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(text(&d, c.anchor.slot), site);
+        assert_eq!(text(&d, c.head.slot), "see [https://example.org](https://example.org) and [123@example.org](mailto:123@example.org)");
+    }
+
+    #[test]
+    fn switching_code_keeps_its_literal_words() {
+        let mut d = doc(vec![Block::text("`**one**` two")]);
+        let mut c = select_all(&d);
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(text(&d, c.head.slot), "`**one** two`");
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(inline::plain(text(&d, c.head.slot)), "**one** two");
+        assert_eq!(style_at(&d, c), inline::Style::default());
+        assert!(style(&mut d, &mut c, inline::Kind::Code));
+        assert_eq!(text(&d, c.head.slot), "`**one** two`");
+    }
+
+    #[test]
+    fn toggling_keeps_the_selected_spaces_outside_the_marks() {
+        let line = "x\u{a0}~~one~~  ~~two~~\u{2009}y";
+        let mut d = doc(vec![Block::text(line)]);
+        let mut c = Caret { anchor: at(&d, 0, 1).head, head: at(&d, 0, line.len() - 1).head };
+        for expected in ["x\u{a0}one  two\u{2009}y", "x\u{a0}~~one  two~~\u{2009}y"] {
+            assert!(style(&mut d, &mut c, inline::Kind::Strike));
+            assert_eq!(text(&d, c.head.slot), expected);
+            assert_eq!((c.anchor.byte, c.head.byte), (1, expected.len() - 1));
+        }
+    }
+
+    #[test]
+    fn a_colour_toggles_once_and_keeps_the_other_colour() {
+        let mut d = doc(vec![Block::text("==one== ==two=="), Block::text("three")]);
+        let mut c = select_all(&d);
+        let red = 0xff0000ff;
+        assert!(tint(&mut d, &mut c, false, inline::HIGHLIGHT));
+        assert_eq!(texts(&d), ["Text:==one== ==two==", "Text:==three=="]);
+        let mut first = select_blocks(&d, 0, 0);
+        assert!(tint(&mut d, &mut first, true, red));
+        let mut c = select_all(&d);
+        assert!(tint(&mut d, &mut c, true, red));
+        assert_eq!(style_at(&d, c).ink, red);
+        assert!(tint(&mut d, &mut c, false, inline::HIGHLIGHT));
+        assert_eq!(style_at(&d, c).ink, red);
+        assert!(tint(&mut d, &mut c, true, red));
+        assert_eq!(texts(&d), ["Text:one two", "Text:three"]);
     }
 
     #[test]

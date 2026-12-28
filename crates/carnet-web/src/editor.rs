@@ -2100,6 +2100,18 @@ mod tests {
         assert!(e.markdown().contains("| a |"), "{}", e.markdown());
     }
 
+    #[test]
+    fn inline_code_toggles_around_a_picture_in_a_cell() {
+        let md = "# T\n\n| before ![pic](photo.png) after |\n| --- |\n| k |\n";
+        let mut e = Editor::open(md);
+        assert!(e.cell_select(1, 0, 0, 0, "before ! after".len()));
+        assert!(e.style(inline::Kind::Code));
+        assert!(e.style_here().code);
+        assert_eq!(e.look(1).cells[0][0].pictures[0].src, "photo.png");
+        assert!(e.style(inline::Kind::Code));
+        assert_eq!(e.markdown(), md);
+    }
+
     /// A picture in a cell: drawn as one letter of the cell's words, with
     /// what it shows; the caret steps over it, Backspace takes it whole,
     /// and one put in from the toolbar goes into the cell.
@@ -2230,6 +2242,21 @@ mod tests {
         assert_ne!(e.style_here().mark, 0);
         e.select(1, 6, 1, 14);
         assert_eq!(e.style_here().mark, 0);
+    }
+
+    #[test]
+    fn a_backwards_selection_toggles_once_across_the_table_and_its_neighbours() {
+        let mut e = Editor::open("# T\n\nkeep **one**\n\n| Day | **Plan** |\n| --- | --- |\n| **Sat** | Beach |\n\ntwo more\n");
+        // Include both outer spaces. The marks stay inside the selection.
+        e.select(3, 4, 1, 4);
+        assert!(!e.style_here().bold);
+        assert!(e.style(inline::Kind::Bold));
+        assert_eq!(e.markdown(), "# T\n\nkeep **one**\n\n| **Day** | **Plan** |\n| --- | --- |\n| **Sat** | **Beach** |\n\n**two** more\n");
+        assert!(e.style_here().bold);
+        assert_eq!(e.caret_lc(), (3, 4, 1, 4));
+        assert!(e.style(inline::Kind::Bold));
+        assert_eq!(e.markdown(), "# T\n\nkeep one\n\n| Day | Plan |\n| --- | --- |\n| Sat | Beach |\n\ntwo more\n");
+        assert_eq!(e.caret_lc(), (3, 4, 1, 4));
     }
 
     /// As on the desktop: pictures one after another on a line are a row
