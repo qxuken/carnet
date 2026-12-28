@@ -1071,6 +1071,41 @@ fn a_style_shows_on_only_when_all_the_selection_has_it() {
 }
 
 #[test]
+fn strikethrough_toggles_the_whole_selection_as_one_edit() {
+    let (mut app, mut d, dir) = body("mixed-strike");
+    type_in(&mut app, &mut d, "one");
+    key(&mut app, &mut d, "enter");
+    type_in(&mut app, &mut d, "~~two~~");
+    key(&mut app, &mut d, "enter");
+    type_in(&mut app, &mut d, "three");
+    key_with(&mut app, &mut d, "up", CTRL_SHIFT);
+    let checked = |d: &mut Drive| {
+        d.core.access_tree().nodes.iter().find(|n| n.name.as_deref() == Some("Strikethrough")).and_then(|n| n.checked)
+    };
+    let backwards = |app: &Carnet| Caret { anchor: page::last(app.doc()), head: page::first(app.doc()) };
+    assert_eq!(app.caret, backwards(&app));
+    assert_eq!(checked(&mut d), Some(false));
+
+    key_with(&mut app, &mut d, "x", CTRL_SHIFT);
+    assert_eq!(texts(&app), ["~~one~~", "~~two~~", "~~three~~"]);
+    assert_eq!(app.caret, backwards(&app));
+    assert_eq!(checked(&mut d), Some(true));
+    key_with(&mut app, &mut d, "z", CTRL);
+    assert_eq!(texts(&app), ["one", "~~two~~", "three"]);
+    key_with(&mut app, &mut d, "y", CTRL);
+    assert_eq!(texts(&app), ["~~one~~", "~~two~~", "~~three~~"]);
+    assert_eq!(app.caret, backwards(&app));
+
+    let strike = d.key_of("t-strike").unwrap();
+    d.click_key(&mut app, strike);
+    d.frame(&mut app);
+    assert_eq!(texts(&app), ["one", "two", "three"]);
+    assert_eq!(app.caret, backwards(&app));
+    assert_eq!(checked(&mut d), Some(false));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn folders_hold_notes_and_the_library_shows_one_at_a_time() {
     let (mut app, mut d, dir) = fresh("folders");
     d.text(&mut app, "Loose");

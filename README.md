@@ -126,6 +126,8 @@ On a Mac every shortcut below is the same with ⌘ for Ctrl and ⌥ for Alt; too
 | Ctrl+K | add, change or remove a link |
 | Ctrl+click a link | open it (or a click, or a double-click: Settings → Writing → Open links with) |
 
+Formatting works across the whole selection, including paragraphs and table cells. If every selected word is struck through, Ctrl+Shift+X removes strikethrough. Otherwise it strikes through all the selected words. Bold, italic, underline, inline code, highlighting and text colour work the same way.
+
 The toolbar's highlighter and text-colour buttons offer ten calm hues. They are written as HTML any Markdown viewer shows (`<span style="color: #C0553F">`, `<mark style="background: #F8EBA6CC">`), and Carnet draws each hue in the current theme's own colours. Underline is HTML too, `<u>…</u>`; one written `<ins>…</ins>` in another app is read as underline and kept as it was written.
 
 ### Moving around and editing blocks
