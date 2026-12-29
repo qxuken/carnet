@@ -7532,7 +7532,9 @@ fn the_recovery_code_is_replaced_only_when_asked() {
     let data = std::env::temp_dir().join(format!("carnet-app-recovery-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     let invite = server::invite(&mut carnet_server::Sharded::open(&data).unwrap(), false).unwrap();
-    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Drive the server only while waiting for a reply. Otherwise the frame
+    // that checks “Making one…” can process the reply before drawing it.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -7544,7 +7546,7 @@ fn the_recovery_code_is_replaced_only_when_asked() {
         while !done(app) {
             assert!(t0.elapsed() < Duration::from_secs(20), "timed out: {what}");
             d.frame(app);
-            std::thread::sleep(Duration::from_millis(5));
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
         }
     };
 
