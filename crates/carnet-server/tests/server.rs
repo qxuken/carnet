@@ -2,6 +2,9 @@
 //! enrolling, WebSockets for syncing, SQLite on disk, a restart in the
 //! middle. The devices are `Session`s, driven over real sockets.
 
+#[path = "common/socket.rs"]
+mod socket;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -96,24 +99,12 @@ impl Device {
         ws
     }
 
-    /// Frames both ways until the session is idle and the socket quiet
-    /// (or the socket closes).
+    async fn until(&mut self, ws: &mut Socket, done: impl Fn(&Session, &Notes, &[Event]) -> bool) {
+        self.events.extend(crate::socket::until(ws, &mut self.session, &mut self.notes, |s, n, events| done(s, n, events)).await);
+    }
+
     async fn settle(&mut self, ws: &mut Socket) {
-        loop {
-            for out in self.session.take_out() {
-                ws.send(Message::Binary(out.into())).await.unwrap();
-            }
-            match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
-                Ok(Some(Ok(Message::Binary(b)))) => {
-                    self.session.receive(&b, &mut self.notes, &mut OsRandom);
-                    self.events.extend(self.session.take_events());
-                }
-                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return,
-                Ok(Some(Ok(_))) => {}
-                Err(_) if self.session.is_idle() || !self.session.is_ready() => return,
-                Err(_) => {}
-            }
-        }
+        self.until(ws, |s, _, _| s.is_idle() && s.has_caught_up()).await;
     }
 
     fn write(&mut self, text: &str) {
@@ -168,7 +159,7 @@ async fn two_devices_sync_through_the_binary_and_a_restart() {
 
     // Device B, paired from A over the sockets: A shows a code, B types it.
     a.session.pair_open(&mut OsRandom);
-    a.settle(&mut ws_a).await;
+    a.until(&mut ws_a, |_, _, events| events.iter().any(|e| matches!(e, Event::PairCode(_)))).await;
     let code = a.events.iter().find_map(|e| match e {
         Event::PairCode(c) => PairCode::parse(c),
         _ => None,
@@ -206,7 +197,7 @@ async fn two_devices_sync_through_the_binary_and_a_restart() {
     );
     b.session.connected();
     b.session.receive(&admitted.challenge, &mut b.notes, &mut OsRandom);
-    b.settle(&mut ws_b).await;
+    b.until(&mut ws_b, |s, notes, _| s.has_caught_up() && notes.docs.contains_key(ROOM)).await;
     assert_eq!(b.text().as_deref(), Some("# Shop\n\n- [ ] milk\n"), "B, paired, found the note by the feed, and got it");
 
     // The server stops and starts again on the same disk.
@@ -224,14 +215,14 @@ async fn two_devices_sync_through_the_binary_and_a_restart() {
     // Live: A writes, B has it.
     a.write("# Shop\n\n- [ ] milk\n- [ ] eggs\n");
     a.settle(&mut ws_a).await;
-    b.settle(&mut ws_b).await;
+    b.until(&mut ws_b, |_, _, events| events.contains(&Event::Changed(ROOM.into()))).await;
     assert_eq!(b.text(), a.text());
     assert!(b.text().unwrap().contains("eggs"));
 
     // A device that signs for another origin is turned away.
     let mut wrong = Device::new(Identity { origin: "https://elsewhere.example".into(), ..id(b"\x0b", b_key) }, 3);
     let mut ws_w = wrong.connect(srv_addr).await;
-    wrong.settle(&mut ws_w).await;
+    wrong.until(&mut ws_w, |_, _, events| events.iter().any(|e| matches!(e, Event::Denied(_)))).await;
     assert!(wrong.events.iter().any(|e| matches!(e, Event::Denied(_))), "{:?}", wrong.events);
 
     // What is on disk is sealed: every file of the data folder, the
@@ -390,7 +381,7 @@ async fn health_and_metrics_say_how_the_server_is() {
     };
     let mut s = Device::new(stranger, 2);
     let mut ws_s = s.connect(addr).await;
-    s.settle(&mut ws_s).await;
+    s.until(&mut ws_s, |_, _, events| events.iter().any(|e| matches!(e, Event::Removed { .. } | Event::Denied(_)))).await;
 
     let (status, head, page) = get(maddr, "/metrics", "").await;
     let page = String::from_utf8(page).unwrap();
@@ -565,7 +556,7 @@ async fn a_file_goes_by_its_links_over_http() {
     let pic: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     let id = a.session.blob_id(&pic);
     a.session.offer_blobs(vec![(id, pic.len())]);
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.contains(&Event::BlobWanted(id))).await;
     assert!(a.events.contains(&Event::BlobWanted(id)), "{:?}", a.events);
     assert!(a.session.put_blob(&pic, &mut OsRandom));
     let [Transfer::Put { url, sealed, .. }] = &a.session.take_transfers()[..] else { panic!("a put") };
@@ -607,14 +598,14 @@ async fn a_file_goes_by_its_links_over_http() {
 
     // Offered again: there already.
     a.session.offer_blobs(vec![(id, pic.len())]);
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.contains(&Event::BlobStored(id))).await;
     assert_eq!(a.events.last(), Some(&Event::BlobStored(id)), "there already");
 
     // Fetched by its link: whole, and a range of it.
     a.events.clear();
     a.session.get_blob(id);
-    a.settle(&mut ws).await;
-    let [Transfer::Get { url, .. }] = &a.session.take_transfers()[..] else { panic!("a get") };
+    let transfers = socket::transfers(&mut ws, &mut a.session, &mut a.notes).await;
+    let [Transfer::Get { url, .. }] = &transfers[..] else { panic!("a get") };
     let get_path = path_of(url);
     assert_eq!(request(srv.addr, "PUT", &get_path, &len(sealed.len()), &sealed).await.0, 403, "a get link doesn't put");
     let (status, head, body) = request(srv.addr, "GET", &get_path, "", b"").await;
@@ -847,7 +838,7 @@ async fn the_data_is_private_and_a_deleted_accounts_link_puts_nothing() {
     // One put, kept: its folder and file the server's alone.
     let first: Vec<u8> = vec![1; 5000];
     let id = offer(&mut a, &first);
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.contains(&Event::BlobWanted(id))).await;
     assert!(a.session.put_blob(&first, &mut OsRandom));
     let [Transfer::Put { url, sealed, .. }] = &a.session.take_transfers()[..] else { panic!("a put") };
     assert_eq!(request(addr, "PUT", &path_of(url), &len(sealed.len()), sealed).await.0, 204);
@@ -869,8 +860,8 @@ async fn the_data_is_private_and_a_deleted_accounts_link_puts_nothing() {
 
     // A second file's link, then the account deleted.
     let second: Vec<u8> = vec![2; 7000];
-    offer(&mut a, &second);
-    a.settle(&mut ws).await;
+    let id = offer(&mut a, &second);
+    a.until(&mut ws, |_, _, events| events.contains(&Event::BlobWanted(id))).await;
     assert!(a.session.put_blob(&second, &mut OsRandom));
     let [Transfer::Put { url, sealed, .. }] = &a.session.take_transfers()[..] else { panic!("a put") };
     let (put_path, sealed) = (path_of(url), sealed.clone());

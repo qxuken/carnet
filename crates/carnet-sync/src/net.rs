@@ -324,7 +324,8 @@ mod tests {
 
         let wary = Link::start(url, || {}).unwrap();
         let seen = wait(&wary);
-        assert!(matches!(&seen[..], [NetEvent::Disconnected(why)] if why.to_lowercase().contains("certificate")), "{seen:?}");
+        // The link may already have retried by the time we poll.
+        assert!(!seen.is_empty() && seen.iter().all(|e| matches!(e, NetEvent::Disconnected(why) if why.to_lowercase().contains("certificate"))), "{seen:?}");
     }
 
     #[test]
@@ -354,26 +355,25 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let url = format!("ws://{}/v1/sync", listener.local_addr().unwrap());
-        // Takes the socket, then never reads from it again: no pong.
-        let server = std::thread::spawn(move || {
-            rt.block_on(async move {
+        // Hold the peer open until the client gives up. A delayed test
+        // thread must not close it first or count as time spent waiting.
+        let (wake, wakes) = mpsc::channel();
+        let link = Link::start_timed(url, Vec::new(), (Duration::from_millis(100), Duration::from_millis(300)), move || {
+            let _ = wake.send(std::time::Instant::now());
+        }).unwrap();
+        let peer = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                drop(ws);
-            })
+                tokio_tungstenite::accept_async(tcp).await.unwrap()
+            }).await.expect("the socket opens")
         });
-        let link = Link::start_timed(url, Vec::new(), (Duration::from_millis(100), Duration::from_millis(300)), || {}).unwrap();
-        let t0 = std::time::Instant::now();
-        let mut seen = Vec::new();
-        while t0.elapsed() < Duration::from_secs(4) && !seen.iter().any(|e| matches!(e, NetEvent::Disconnected(_))) {
-            seen.extend(link.poll());
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        drop(listener);
+        let connected = wakes.recv_timeout(Duration::from_secs(5)).expect("connected");
+        let dropped = wakes.recv_timeout(Duration::from_secs(5)).expect("disconnected");
+        let seen = link.poll();
         assert_eq!(seen.first(), Some(&NetEvent::Connected));
-        assert!(seen.contains(&NetEvent::Disconnected(NO_ANSWER.into())), "{seen:?}");
-        assert!(t0.elapsed() < Duration::from_secs(2), "dropped once a ping went unanswered");
-        drop(link);
-        server.join().unwrap();
+        assert_eq!(seen.get(1), Some(&NetEvent::Disconnected(NO_ANSWER.into())));
+        assert!(dropped.duration_since(connected) < Duration::from_secs(2), "dropped once a ping went unanswered");
+        drop(peer);
     }
 }

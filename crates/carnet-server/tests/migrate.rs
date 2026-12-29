@@ -13,6 +13,10 @@
 
 mod common;
 
+#[cfg(feature = "s3")]
+#[path = "common/socket.rs"]
+mod socket;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -371,12 +375,12 @@ async fn migrate_to_postgres_and_a_bucket_serves_what_it_kept() {
     a.write(device::OTHER, "a note to delete");
     a.settle(&mut ws).await;
     a.session.remove_room(device::OTHER);
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.contains(&Event::RoomRemoved(device::OTHER.into()))).await;
     assert!(a.events.contains(&Event::RoomRemoved(device::OTHER.into())), "{:?}", a.events);
 
     // A second device, paired, then removed by the first: a new key epoch.
     a.session.pair_open(&mut OsRandom);
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.iter().any(|e| matches!(e, Event::PairCode(_)))).await;
     let pair = a.events.iter().find_map(|e| match e {
         Event::PairCode(c) => PairCode::parse(c),
         _ => None,
@@ -405,20 +409,20 @@ async fn migrate_to_postgres_and_a_bucket_serves_what_it_kept() {
     assert!(matches!(joiner.state, Joining::In(_)), "{:?}", joiner.state);
     drop(ws_b);
     a.session.list_devices();
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.iter().any(|e| matches!(e, Event::Devices(list) if list.iter().any(|d| d.id == b"\x0b")))).await;
     a.session.revoke(b"\x0b", &mut OsRandom).unwrap();
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.iter().any(|e| matches!(e, Event::Rekeyed(_)))).await;
     a.write(device::ROOM, "# Shop\n\n- [ ] milk\n- [ ] eggs\n");
     a.settle(&mut ws).await;
 
     // A password, and a file put at the server's own link.
     a.session.set_password("ann@example.com", "correct horse battery", &mut OsRandom).unwrap();
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.contains(&Event::PasswordSet)).await;
     assert!(a.events.contains(&Event::PasswordSet), "{:?}", a.events);
     let pic: Vec<u8> = (0..200_000u32).map(|i| (i % 249) as u8).collect();
     let id = a.session.blob_id(&pic);
     a.session.offer_blobs(vec![(id, pic.len())]);
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.contains(&Event::BlobWanted(id))).await;
     assert!(a.session.put_blob(&pic, &mut OsRandom));
     let http = carnet_sync::http::Http::start(Vec::new(), || {}).unwrap();
     let transfers = a.session.take_transfers();
@@ -454,13 +458,12 @@ async fn migrate_to_postgres_and_a_bucket_serves_what_it_kept() {
     // the one deleted, and the file by the bucket's link.
     let mut again = Device::new(Identity { ring: a.session.ring().clone(), ..identity.clone() }, 3);
     let mut ws = again.connect(second.addr).await;
-    again.settle(&mut ws).await;
+    again.until(&mut ws, |s, _, events| s.has_caught_up() && events.contains(&Event::Changed(device::ROOM.into()))).await;
     assert!(again.events.contains(&Event::LoggedIn), "{:?}", again.events);
     assert_eq!(again.text(device::ROOM).as_deref(), Some("# Shop\n\n- [ ] milk\n- [ ] eggs\n"));
     assert_eq!(again.text(device::OTHER), None, "deleted for good");
     again.session.get_blob(id);
-    again.settle(&mut ws).await;
-    let transfers = again.session.take_transfers();
+    let transfers = socket::transfers(&mut ws, &mut again.session, &mut again.notes).await;
     let [Transfer::Get { url: link, .. }] = &transfers[..] else { panic!("a fetch: {transfers:?}") };
     assert!(link.starts_with(s3_config.url.split("/migrate-e2e").next().unwrap()) && link.contains("X-Amz-Signature"), "the bucket's link: {link}");
     let done = device::transfer(&http, transfers).await;
@@ -468,7 +471,7 @@ async fn migrate_to_postgres_and_a_bucket_serves_what_it_kept() {
     assert!(again.session.take_events().contains(&Event::BlobGot(id, pic.clone())));
     // Writing to the deleted note: refused still.
     again.write(device::OTHER, "back from the dead?");
-    again.settle(&mut ws).await;
+    again.until(&mut ws, |_, _, events| events.contains(&Event::RoomRemoved(device::OTHER.into()))).await;
     assert!(again.events.contains(&Event::RoomRemoved(device::OTHER.into())), "{:?}", again.events);
 
     // The password lets a new device in, with every epoch's key.
@@ -490,7 +493,7 @@ async fn migrate_to_postgres_and_a_bucket_serves_what_it_kept() {
     let mut c = Device::new(Identity { origin: origin.clone(), account: admitted.account, device: b"\x0c".to_vec(), key, ring: admitted.ring, name: String::new() }, 4);
     c.session.connected();
     c.session.receive(&admitted.challenge, &mut c.notes, &mut OsRandom);
-    c.settle(&mut ws_c).await;
+    c.until(&mut ws_c, |s, _, events| s.has_caught_up() && events.contains(&Event::Changed(device::ROOM.into()))).await;
     assert_eq!(c.text(device::ROOM).as_deref(), Some("# Shop\n\n- [ ] milk\n- [ ] eggs\n"), "signed in by password, the notes too");
 
     // A server has run on them now: `migrate` copies over neither.
@@ -553,7 +556,7 @@ async fn migrate_files_first_while_the_server_runs() {
     async fn offer(a: &mut Device, ws: &mut Socket, file: &[u8]) -> ([u8; 32], String, Vec<u8>) {
         let id = a.session.blob_id(file);
         a.session.offer_blobs(vec![(id, file.len())]);
-        a.settle(ws).await;
+        a.until(ws, |_, _, events| events.contains(&Event::BlobWanted(id))).await;
         assert!(a.session.put_blob(file, &mut OsRandom));
         let [Transfer::Put { url, sealed, .. }] = &a.session.take_transfers()[..] else { panic!("a put") };
         (id, url.clone(), sealed.clone())
@@ -569,7 +572,7 @@ async fn migrate_files_first_while_the_server_runs() {
     }
     // The third, marked to go by the device's word.
     a.session.drop_blobs(&[ids[2]]);
-    a.settle(&mut ws).await;
+    a.until(&mut ws, |_, _, events| events.iter().any(|e| matches!(e, Event::BlobsDropped(gone) if gone.contains(&ids[2])))).await;
     let files = BlobFiles { root: data.join("blobs"), spool: data.join("spool") };
     assert!(files.path(&account, &ids[2]).with_extension("drop").exists(), "marked");
 
@@ -763,23 +766,12 @@ mod device {
             ws
         }
 
-        /// Frames both ways until the session is idle and the socket quiet.
+        pub async fn until(&mut self, ws: &mut Socket, done: impl Fn(&Session, &Notes, &[Event]) -> bool) {
+            self.events.extend(crate::socket::until(ws, &mut self.session, &mut self.notes, |s, n, events| done(s, n, events)).await);
+        }
+
         pub async fn settle(&mut self, ws: &mut Socket) {
-            loop {
-                for out in self.session.take_out() {
-                    ws.send(Message::Binary(out.into())).await.unwrap();
-                }
-                match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
-                    Ok(Some(Ok(Message::Binary(b)))) => {
-                        self.session.receive(&b, &mut self.notes, &mut OsRandom);
-                        self.events.extend(self.session.take_events());
-                    }
-                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return,
-                    Ok(Some(Ok(_))) => {}
-                    Err(_) if self.session.is_idle() || !self.session.is_ready() => return,
-                    Err(_) => {}
-                }
-            }
+            self.until(ws, |s, _, _| s.is_idle() && s.has_caught_up()).await;
         }
 
         pub fn write(&mut self, room: &str, text: &str) {
