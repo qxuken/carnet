@@ -900,15 +900,26 @@ impl Session {
         if self.joined.get(room) != Some(&Join::Joined) {
             return;
         }
-        // A local edit can already be in the doc when Compact arrives,
-        // before the app reports the save. Queue its delta first: once
-        // the snapshot covers it the server would discard the delta as
-        // redundant, leaving a gap if that snapshot is rolled back.
-        self.saved(room, docs, rng);
         let doc = docs.doc(room);
-        let plain = doc.to_bytes();
+        let mut vv = doc.version_vector();
+        // A local edit can already be in the doc before the app reports
+        // the save. Leave it out of the snapshot: the server would
+        // discard its delta as redundant, or refuse it before packing
+        // if the room was full. Either leaves a gap on rollback.
+        let plain = if let Some(held) = self.held.get(room)
+            && !covers(held, &vv)
+        {
+            vv.retain_mut(|(peer, end)| {
+                *end = (*end).min(held.get(peer).copied().unwrap_or(0));
+                *end > 0
+            });
+            let Some(plain) = doc.snapshot_at(&vv) else { return };
+            plain
+        } else {
+            doc.to_bytes()
+        };
         let (epoch, vault) = self.id.ring.current();
-        let header = Header::Snapshot { vv: doc.version_vector(), epoch };
+        let header = Header::Snapshot { vv, epoch };
         let max = self.max_snapshot;
         let record = (plain.len() <= max).then(|| elo::seal(vault, room, &header, &plain, rng)).filter(|r| r.len() <= max);
         let Some(record) = record else {

@@ -265,7 +265,7 @@ On login the desktop joins the vault first, then the rooms for notes present in 
   2. **Nobody else is writing.** The device is the account's only one connected, or the room has had no new record for 5 minutes. Or the room is halfway to what it keeps uncompacted (below: 5,000 records, or 32 MiB): then the device writing to it is asked whoever else is online. A device that writes on and on while another is connected (a big import with a browser tab open, the vault taking a record for every note) would otherwise never be asked, and its room would fill and stop taking writes.
   3. **One lease.** The server sends `Compact { room }` to that one device, which holds the lease for 10 minutes. No other device is asked meanwhile, so two snapshots never race.
 
-  A device is asked when it joins or writes to a room. It queues pending local deltas before the snapshot so the server can set them aside for rollback. An edit made after the snapshot stays live because the snapshot's version vector doesn't cover it.
+  A device is asked when it joins or writes to a room. If a local save is already in the document but hasn't gone to sync yet, the device packs the earlier version. The save follows as a live delta, just like an edit made after the snapshot, so rolling back the snapshot keeps it.
 
 **Accepting the snapshot.** The server takes it only from the lease holder, alone in its update, and only if its version vector covers the current base's. The deltas it covers and the old base are then *set aside*, not deleted: new devices no longer download them, but the server keeps them for 30 days so the snapshot can be rolled back (§9). Snapshots are sealed under the newest epoch, so compaction also retires records under keys a removed device knew.
 

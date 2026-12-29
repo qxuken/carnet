@@ -185,6 +185,17 @@ impl NoteDoc {
         self.doc.export(ExportMode::Snapshot).unwrap_or_default()
     }
 
+    /// Full history through a version of this doc. A cut across peers
+    /// must include every change its operations depend on.
+    pub(crate) fn snapshot_at(&self, vv: &[(u64, u64)]) -> Option<Vec<u8>> {
+        let version = vv.iter().map(|&(peer, end)| (peer, end as i32)).collect();
+        let frontiers = self.doc.vv_to_frontiers(&version);
+        if self.doc.frontiers_to_vv(&frontiers)? != version {
+            return None;
+        }
+        self.doc.export(ExportMode::snapshot_at(&frontiers)).ok()
+    }
+
     pub fn text(&self) -> String {
         self.doc.get_text(TEXT).to_string()
     }
