@@ -80,6 +80,34 @@ fn a_room_past_its_limits_becomes_a_base_a_new_device_starts_from() {
     }
 }
 
+#[test]
+fn a_save_just_before_compaction_survives_rollback() {
+    for store in stores() {
+        let (mut net, vault) = net(38, store);
+        let a = net.first_device(&vault);
+        write_lines(&mut net, a, 0, 4);
+        // The fifth save asks for compaction. The next save is already
+        // in the doc when the app drains replies, before it calls saved.
+        let Net { peers, rng, .. } = &mut net;
+        let Some(Peer::Device(d)) = peers.get_mut(&a) else { panic!() };
+        d.notes.doc(ROOM).record("five", carnet_sync::Origin::Save);
+        d.session.saved(ROOM, &mut d.notes, rng);
+        d.notes.doc(ROOM).record("five and six", carnet_sync::Origin::Save);
+        net.pump();
+        assert!(net.hub.store().base(ACCOUNT, ROOM).is_some());
+        let Net { peers, rng, .. } = &mut net;
+        let Some(Peer::Device(d)) = peers.get_mut(&a) else { panic!() };
+        d.session.saved(ROOM, &mut d.notes, rng);
+        net.pump();
+
+        net.device(a).session.roll_back(ROOM);
+        net.pump();
+        assert!(net.hub.store().base(ACCOUNT, ROOM).is_none());
+        let b = net.pair(a, b"laptop", 2);
+        assert_eq!(text(&mut net, b), "five and six");
+    }
+}
+
 /// A snapshot that doesn't hold what its header says (a buggy client):
 /// the next device to open it finds out before taking it in, says so, and
 /// the server puts back what it stood for; that device then gets it all.

@@ -900,6 +900,11 @@ impl Session {
         if self.joined.get(room) != Some(&Join::Joined) {
             return;
         }
+        // A local edit can already be in the doc when Compact arrives,
+        // before the app reports the save. Queue its delta first: once
+        // the snapshot covers it the server would discard the delta as
+        // redundant, leaving a gap if that snapshot is rolled back.
+        self.saved(room, docs, rng);
         let doc = docs.doc(room);
         let plain = doc.to_bytes();
         let (epoch, vault) = self.id.ring.current();
