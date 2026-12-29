@@ -8167,7 +8167,9 @@ fn the_app_learns_at_once_its_account_can_write_again() {
     a.on_plain(Msg::SyncStart);
     until("online", &mut a, &mut da, &|x| x.sync.status == crate::sync::Status::Online);
     a.settings_open = true;
-    until("the plan shown", &mut a, &mut da, &|x| x.sync.usage.as_ref().is_some_and(|u| u.plan == "Personal"));
+    until("the plan shown and initial writes complete", &mut a, &mut da, &|x| {
+        x.sync.usage.as_ref().is_some_and(|u| u.plan == "Personal") && x.sync.is_idle() && x.sync.due().is_none() && x.sync.usage_settled()
+    });
     let hub = handle.lock().unwrap().clone().unwrap();
     let account = rt.block_on(async move { hub.run(|hub, _| hub.store().account_list()[0].0.clone()).await.unwrap() });
     let tell = || {
@@ -8409,7 +8411,12 @@ fn a_device_paired_late_gets_every_note() {
         let i = a.store.notes.len() - 1;
         a.store.save(i, true).unwrap();
     }
-    until("A has sent them all", &mut [(&mut a, &mut da)], &|x| x[0].0.sync.due().is_none() && x[0].0.sync.is_idle() && x[0].0.store.notes.iter().filter(|n| n.key.is_some()).count() > MANY);
+    // Let sync see the saves before checking whether it has finished.
+    da.frame(&mut a);
+    let settled = |app: &Carnet| app.sync.caught_up() && app.sync.is_idle() && app.sync.due().is_none();
+    until("A has sent them all", &mut [(&mut a, &mut da)], &|x| {
+        settled(x[0].0) && x[0].0.store.notes.iter().filter(|n| n.key.is_some()).count() > MANY
+    });
     a.on_plain(Msg::SyncPair);
     until("a code", &mut [(&mut a, &mut da)], &|x| x[0].0.sync.code.is_some());
 
@@ -8425,16 +8432,12 @@ fn a_device_paired_late_gets_every_note() {
         t.sort();
         t
     };
-    until("B has every note", &mut [(&mut a, &mut da), (&mut b, &mut db)], &|x| titles(&x[0].0.store) == titles(&x[1].0.store));
+    until("B has every note", &mut [(&mut a, &mut da), (&mut b, &mut db)], &|x| {
+        settled(x[0].0) && settled(x[1].0) && !x[1].0.sync.welcome_dropped && titles(&x[0].0.store) == titles(&x[1].0.store)
+    });
     assert_eq!(titles(&b.store).len(), MANY + 1);
     // B's own welcome note simply went: in nobody's Deleted.
-    for _ in 0..100 {
-        da.frame(&mut a);
-        db.frame(&mut b);
-        std::thread::sleep(Duration::from_millis(10));
-    }
     let trashed = |dir: &std::path::Path| std::fs::read_dir(dir.join(".trash")).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".md")).collect::<Vec<_>>()).unwrap_or_default();
-    eprintln!("A trash {:?} / B trash {:?}", trashed(&dir_a), trashed(&dir_b));
     assert!(trashed(&dir_a).is_empty(), "B's welcome note in A's Deleted");
     assert!(trashed(&dir_b).is_empty(), "B's welcome note in B's Deleted");
     b.refresh_trash();
@@ -8486,7 +8489,8 @@ fn two_apps_sync_through_a_server() {
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let served = rt.spawn(server::serve(Config { data: data.clone(), origin: origin.clone(), compact_after: 4, web: None, trusted: Vec::new(), client_header: Default::default(), tls: None }, listener, async {
+    const COMPACT_AFTER: usize = 4;
+    let served = rt.spawn(server::serve(Config { data: data.clone(), origin: origin.clone(), compact_after: COMPACT_AFTER, web: None, trusted: Vec::new(), client_header: Default::default(), tls: None }, listener, async {
         let _ = stopped.await;
     }));
     #[allow(clippy::type_complexity)]
@@ -8539,11 +8543,12 @@ fn two_apps_sync_through_a_server() {
     // The new note fresh() opened is B's own: it stays.
     let mine = b.store.notes[b.current].id;
     b.on_plain(Msg::SyncStart);
-    // B may have the note before A has heard the pairing is done: wait
-    // for both.
-    until("B has the note, and A says a device is in", &mut [(&mut a, &mut da), (&mut b, &mut db)], &|x| {
+    // The pairing notice may expire before the note arrives.
+    until("A says a device is in", &mut [(&mut a, &mut da), (&mut b, &mut db)], &|x| {
+        x[0].0.notice.as_ref().is_some_and(|n| n.text.starts_with("A new device is in"))
+    });
+    until("B has the note", &mut [(&mut a, &mut da), (&mut b, &mut db)], &|x| {
         x[1].0.store.notes.iter().any(|n| n.title == "Ferry times")
-            && x[0].0.notice.as_ref().is_some_and(|n| n.text.starts_with("A new device is in"))
     });
     assert!(b.sync.is_on());
     assert!(b.sync_code.is_empty(), "the code doesn't stay on screen once used");
@@ -8714,30 +8719,38 @@ fn two_apps_sync_through_a_server() {
         x[1].0.store.notes.iter().any(|n| n.doc.blocks().iter().any(|b| b.text_ref() == Some("and the 21:00, the last")))
     });
     assert!(!b.store.notes.iter().any(|n| n.doc.blocks().iter().any(|b| b.text_ref() == Some("and the 21:00, the last"))));
-    a.settings_open = false;
     c.on_plain(Msg::SyncOff);
     c.on_plain(Msg::SyncOff);
     drop(c);
     remove_test_dir(dir_c);
+    until("A alone online", &mut [(&mut a, &mut da)], &|x| {
+        x[0].0.sync.devices.as_ref().is_some_and(|list| list.iter().all(|d| d.you || !d.online))
+    });
+    a.settings_open = false;
 
     // A alone now: saves past the server's limit (four records here) make
     // the note a snapshot. The inspector shows it, and rolls it back,
     // asked twice.
-    for k in 0..5 {
-        let i = a.store.notes.iter().position(|n| n.title == "Ferry times").unwrap();
-        let note = &mut a.store.notes[i];
+    let key = a.store.notes[a.current].key.unwrap();
+    for k in 0..=COMPACT_AFTER {
+        let note = &mut a.store.notes[a.current];
         note.doc.push(Block::text(format!("note {k}")));
         note.touch();
         a.save_current();
-        until("saved", &mut [(&mut a, &mut da)], &|x| x[0].0.sync.status == crate::sync::Status::Online);
+        // A save reaches sync on the next frame. Otherwise the five edits
+        // can travel in one record and never reach the packing threshold.
+        da.frame(&mut a);
+        until("save acknowledged", &mut [(&mut a, &mut da)], &|x| x[0].0.sync.has_synced_note(key) && x[0].0.sync.is_idle());
     }
     a.settings_open = true;
     a.on_plain(Msg::SyncInspector);
-    let ferry = a.store.notes.iter().find(|n| n.title == "Ferry times").and_then(|n| n.key).unwrap().to_string();
-    // Asked again until the server has it (the snapshot goes after the
-    // saves; the first answer may come before it).
+    let ferry = key.to_string();
+    // An earlier snapshot may still have enough live records to trigger
+    // another one. Wait for the server to finish packing before undoing.
     let t0 = Instant::now();
-    while !a.sync.inspection.as_ref().is_some_and(|(rooms, _)| rooms.iter().any(|r| r.room == ferry && r.base.is_some())) {
+    while !a.sync.inspection.as_ref().is_some_and(|(rooms, _)| {
+        rooms.iter().any(|r| r.room == ferry && r.base.is_some() && r.live < COMPACT_AFTER as u64)
+    }) {
         assert!(t0.elapsed() < Duration::from_secs(15), "timed out: a snapshot in the inspector");
         if a.sync.inspection.is_some() {
             a.on_plain(Msg::SyncInspectorRefresh);
@@ -8757,13 +8770,21 @@ fn two_apps_sync_through_a_server() {
     assert!(drawn(&mut da, &mut a, "Cancel"), "asked first");
     a.on_plain(Msg::SyncInspectCancel);
     assert!(a.sync_inspect_armed.is_none());
+    // Undo restores the previous records, which can include an older
+    // snapshot if the earlier edits already filled one.
+    let packed = a.sync.inspection.as_ref().unwrap().0[at as usize].clone();
+    assert_eq!(packed.room, ferry);
     a.on_plain(Msg::SyncRollBack { at });
     a.on_plain(Msg::SyncInspectConfirm);
     until("rolled back", &mut [(&mut a, &mut da)], &|x| {
-        x[0].0.sync.inspection.as_ref().is_some_and(|(rooms, log)| {
-            rooms.iter().any(|r| r.room == ferry && r.base.is_none()) && log.first().is_some_and(|l| l.what == "rolled back")
+        x[0].0.sync.inspection.as_ref().is_some_and(|(_, log)| {
+            log.first().is_some_and(|l| l.room == ferry && l.what == "rolled back")
         })
     });
+    let restored = a.sync.inspection.as_ref().unwrap().0.iter().find(|r| r.room == ferry).unwrap();
+    assert_ne!(restored.base, packed.base, "the selected snapshot was undone");
+    assert!(restored.live > packed.live, "the original records are live again");
+    assert_eq!(restored.held, packed.held, "the same edits are still available");
     let _ = drawn(&mut da, &mut a, "");
     assert!(shows(&da, "Lately"));
     // Every line it draws has the card's width to wrap in, not a letter's.
@@ -8901,7 +8922,6 @@ fn a_wait_already_long_is_said_as_settings_opens() {
         d.frame(&mut a);
     }
     a.on_plain(Msg::ShowSettings);
-    d.frame(&mut a);
     let line = crate::app::settings_view::waiting_words(a.sync.waiting(), a.sync.files_waiting());
     assert!(drawn(&mut d, &mut a, &line), "said from the first frame: {line}");
     drop(a);
@@ -9514,8 +9534,8 @@ fn another_devices_own_picture_says_it_is_on_that_device() {
     app.sync_code = invite.text();
     app.on_plain(Msg::SyncStart);
     let t0 = Instant::now();
-    while app.sync.status != crate::sync::Status::Online {
-        assert!(t0.elapsed() < Duration::from_secs(15), "timed out: online");
+    while !app.sync.caught_up() {
+        assert!(t0.elapsed() < Duration::from_secs(15), "timed out: initial sync");
         d.frame(&mut app);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -9594,8 +9614,8 @@ fn a_tile_for_a_file_not_here_says_where_it_is() {
     app.sync_code = invite.text();
     app.on_plain(Msg::SyncStart);
     let t0 = Instant::now();
-    while app.sync.status != crate::sync::Status::Online {
-        assert!(t0.elapsed() < Duration::from_secs(15), "timed out: online");
+    while !app.sync.caught_up() {
+        assert!(t0.elapsed() < Duration::from_secs(15), "timed out: initial sync");
         d.frame(&mut app);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -9751,6 +9771,7 @@ fn a_joining_device_leaves_the_account_one_welcome_note() {
             a.reorder();
             a.refresh_trash();
         }
+        da.frame(&mut a);
         until("A caught up", &mut [(&mut a, &mut da)], &|x| x[0].0.sync.caught_up() && x[0].0.sync.waiting() == 0);
         a.on_plain(Msg::SyncPair);
         until("a code", &mut [(&mut a, &mut da)], &|x| x[0].0.sync.code.is_some());
@@ -11410,16 +11431,22 @@ fn the_inspector_knows_the_vault_and_keeps_up() {
     a.sync_server = origin.clone();
     a.sync_code = invite.text();
     a.on_plain(Msg::SyncStart);
-    until("online", &mut a, &mut da, &|a| a.sync.status == crate::sync::Status::Online);
+    // Login can precede the vault. Until it joins, incoming frames wake
+    // the app. Start from idle so the timer below belongs to this save.
+    let settled = |a: &Carnet| a.sync.caught_up() && a.sync.is_idle() && a.sync.due().is_none();
+    until("initial sync settled", &mut a, &mut da, &settled);
     type_in(&mut a, &mut da, "Ferry times");
     a.save_current();
     da.frame(&mut a);
     assert!(a.sync.due().is_some(), "a turn asked for after a save");
-    until("all sent and done", &mut a, &mut da, &|a| a.sync.due().is_none() && a.sync.is_idle());
+    let ferry = a.store.notes[a.current].key.unwrap();
+    until("all sent and done", &mut a, &mut da, &|a| settled(a) && a.sync.has_synced_note(ferry));
     a.settings_open = true;
     a.on_plain(Msg::SyncInspector);
     until("inspected", &mut a, &mut da, &|a| {
-        a.sync.inspection.as_ref().is_some_and(|(rooms, _)| rooms.len() >= 2 && rooms.iter().any(|r| r.room == carnet_sync::vault::ROOM))
+        a.sync.inspection.as_ref().is_some_and(|(rooms, _)| {
+            rooms.iter().any(|r| r.room == ferry.to_string()) && rooms.iter().any(|r| r.room == carnet_sync::vault::ROOM)
+        })
     });
     let shows = |d: &Drive, s: &str| d.core.nodes().iter().any(|n| n.text.as_deref().is_some_and(|t| t.contains(s)));
     let _ = drawn(&mut da, &mut a, "");
@@ -11440,8 +11467,9 @@ fn the_inspector_knows_the_vault_and_keeps_up() {
     type_in(&mut a, &mut da, "Packing");
     a.save_current();
     a.settings_open = true;
+    // Inspect the frame that saw the change, before a refresh can replace it.
+    da.core.set_inspect(true);
     until("changed since", &mut a, &mut da, &|a| a.sync.inspection_stale());
-    let _ = drawn(&mut da, &mut a, "");
     assert!(shows(&da, "Changed since"));
     until("checked again, the new note in it", &mut a, &mut da, &|a| {
         !a.sync.inspection_stale() && a.sync.inspection.as_ref().is_some_and(|(rooms, _)| rooms.len() > before)

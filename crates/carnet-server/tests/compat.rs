@@ -23,17 +23,22 @@ fn temp() -> PathBuf {
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
-/// Every Carnet frame until the socket closes or goes quiet.
+/// Read through the refusal, even if it comes well after the challenge.
 async fn frames(ws: &mut Socket) -> Vec<Carnet> {
-    let mut got = Vec::new();
-    while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
-        if let Message::Binary(b) = m
-            && let Ok(Frame::Carnet(c)) = wire::decode(&b)
-        {
-            got.push(c);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut got = Vec::new();
+        while let Some(Ok(m)) = ws.next().await {
+            if let Message::Binary(b) = m
+                && let Ok(Frame::Carnet(c)) = wire::decode(&b)
+            {
+                got.push(c);
+                if matches!(got.last(), Some(Carnet::Denied { .. })) {
+                    break;
+                }
+            }
         }
-    }
-    got
+        got
+    }).await.expect("timed out waiting for the refusal")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -46,7 +51,6 @@ async fn apps_of_other_builds_are_told_where_they_stand() {
     let done = tokio::spawn(server::serve(config, listener, async {
         let _ = rx.await;
     }));
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // An app from before protocols: no `?protocol=`.
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/sync")).await.unwrap();

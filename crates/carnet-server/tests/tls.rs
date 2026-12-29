@@ -5,6 +5,9 @@
 //! all over TLS; a client without one, or with one another CA signed, or
 //! speaking plain HTTP, gets nothing. Without a client CA, TLS alone.
 
+#[path = "common/socket.rs"]
+mod socket;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -147,7 +150,6 @@ async fn start_with(data: &Path, tls: Tls, metrics: Option<TcpListener>) -> (u16
     let done = tokio::spawn(server::serve_with(config, listener, metrics, async {
         let _ = rx.await;
     }));
-    tokio::time::sleep(Duration::from_millis(100)).await;
     (port, stop, done)
 }
 
@@ -167,29 +169,6 @@ impl carnet_sync::session::Docs for NoNotes {
     }
     fn doc(&mut self, _: &str) -> &carnet_sync::NoteDoc {
         unreachable!("no notes here")
-    }
-}
-
-async fn settle(session: &mut Session, ws: &mut Socket) -> Vec<Event> {
-    tokio::time::timeout(Duration::from_secs(10), settle_inner(session, ws)).await.expect("TLS sync session stalled")
-}
-
-async fn settle_inner(session: &mut Session, ws: &mut Socket) -> Vec<Event> {
-    let mut said = Vec::new();
-    loop {
-        for out in session.take_out() {
-            ws.send(Message::Binary(out.into())).await.unwrap();
-        }
-        match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
-            Ok(Some(Ok(Message::Binary(b)))) => {
-                session.receive(&b, &mut NoNotes, &mut OsRandom);
-                said.extend(session.take_events());
-            }
-            Ok(Some(Ok(_))) => {}
-            Ok(_) => return said,
-            Err(_) if session.is_idle() || !session.is_ready() => return said,
-            Err(_) => {}
-        }
     }
 }
 
@@ -230,15 +209,13 @@ async fn over_tls_with_a_client_certificate_a_device_logs_in_and_puts_a_file() {
     let mut session = Session::new(identity, 0);
     let mut ws = socket(port, &pulled).await;
     session.connected();
-    let said = settle(&mut session, &mut ws).await;
-    assert!(said.contains(&Event::LoggedIn), "{said:?}");
+    socket::until(&mut ws, &mut session, &mut NoNotes, |_, _, events| events.contains(&Event::LoggedIn)).await;
 
     // A file, put and fetched by its links, over TLS.
     let pic: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
     let id = session.blob_id(&pic);
     session.offer_blobs(vec![(id, pic.len())]);
-    let said = settle(&mut session, &mut ws).await;
-    assert!(said.contains(&Event::BlobWanted(id)), "{said:?}");
+    socket::until(&mut ws, &mut session, &mut NoNotes, |_, _, events| events.contains(&Event::BlobWanted(id))).await;
     assert!(session.put_blob(&pic, &mut OsRandom));
     let [Transfer::Put { url, sealed, .. }] = &session.take_transfers()[..] else { panic!("a put") };
     assert!(url.starts_with(&format!("https://localhost:{port}/v1/blobs/")), "{url}");
@@ -247,8 +224,8 @@ async fn over_tls_with_a_client_certificate_a_device_logs_in_and_puts_a_file() {
     assert_eq!(request(port, &pulled, "PUT", &path(url), sealed).await.0, 204);
     session.transferred(id, true, Ok(Vec::new()));
     session.get_blob(id);
-    settle(&mut session, &mut ws).await;
-    let [Transfer::Get { url, .. }] = &session.take_transfers()[..] else { panic!("a get") };
+    let transfers = socket::transfers(&mut ws, &mut session, &mut NoNotes).await;
+    let [Transfer::Get { url, .. }] = &transfers[..] else { panic!("a get") };
     let (status, body) = request(port, &pulled, "GET", &path(url), b"").await;
     assert_eq!(status, 200);
     session.transferred(id, false, Ok(body));
